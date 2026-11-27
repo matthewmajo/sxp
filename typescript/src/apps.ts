@@ -6,7 +6,7 @@
  * - Edge-resolved scoped CredentialVault (secrets never enter prompts or envelopes)
  */
 import { EFFECT_RANK, SXPError, type CapabilityToken, type Clearance, type DataPolicy, type EffectClass } from "./types.js";
-import type { ResultProjection } from "./policy.js";
+import { ResultProjection } from "./policy.js";
 
 export class ElicitationNeeded extends Error {
   readonly kind: "disambiguate" | "consent" | "2fa" | "input";
@@ -66,6 +66,9 @@ export class AppConnector {
   }
 
   action(cfg: AppActionConfig): this {
+    if (cfg.resultProjection !== undefined && !(cfg.resultProjection instanceof ResultProjection)) {
+      throw new TypeError("Expected a compiled ResultProjection.");
+    }
     this.actions.set(cfg.name, { effect: "read", untrusted: this.untrusted, ...cfg });
     return this;
   }

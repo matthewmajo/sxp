@@ -295,6 +295,8 @@ class AgentKernel:
         if fn is None:
             raise ValueError("fn is required when registering a tool by name.")
 
+        if result_projection is not None and not isinstance(result_projection, ResultProjection):
+            raise TypeError("Expected a compiled ResultProjection.")
         if result_projection is not None and (effect != EffectClass.READ or auto_reducer is not None or auto_reducer_extractor is not None):
             raise ValueError("Result projections require a read tool without an auto reducer.")
 
@@ -468,20 +470,33 @@ class AgentKernel:
         extract: Callable[[Any], Any] | None = None,
     ) -> RefHandle:
         """Project one reference for another host context under the original data policy."""
+        if not isinstance(projection, ResultProjection):
+            raise TypeError("Expected a compiled ResultProjection.")
         source = self.store.get_handle(ref_or_short)
         if source is None:
+            self._record_audit("handoff.blocked", branch=self.active_branch, target=receiver.agent_id, status="UNKNOWN_REF")
             raise SXPError("UNKNOWN_REF", "Handoff source has no policy-bearing reference.")
 
         reader = self._branch_capabilities[self.active_branch].clearance
         raw = self.store.get_l2(source.ref_id, clearance=reader)
         recipient = receiver._branch_capabilities[receiver.active_branch].clearance
-        recipient.intersect(receiver.substrate_clearance).permits(source.policy, context_label="handoff receiver")
         try:
-            candidate = extract(raw) if extract is not None else raw
-        except Exception:
-            raise SXPError("RESULT_PROJECTION_REJECTED", "Handoff extraction failed.") from None
-        fields = projection.project(candidate)
-        return receiver.store.put(
+            recipient.intersect(receiver.substrate_clearance).permits(source.policy, context_label="handoff receiver")
+            try:
+                candidate = extract(raw) if extract is not None else raw
+            except Exception:
+                raise SXPError("RESULT_PROJECTION_REJECTED", "Handoff extraction failed.") from None
+            fields = projection.project(candidate)
+        except SXPError as error:
+            self._record_audit(
+                "handoff.blocked",
+                branch=self.active_branch,
+                target=receiver.agent_id,
+                status=error.code,
+                ref_id=source.ref_id,
+            )
+            raise
+        handle = receiver.store.put(
             {"source_ref": source.ref_id, "fields": fields},
             label="projected_handoff",
             taint=TaintLevel.TRUSTED_DATA,
@@ -489,6 +504,23 @@ class AgentKernel:
             provenance=source.provenance,
             expires_at_ms=source.expires_at_ms,
         )
+        self._record_audit(
+            "handoff.project",
+            branch=self.active_branch,
+            target=receiver.agent_id,
+            status="ok",
+            ref_id=handle.ref_id,
+            details={"source_ref": source.ref_id},
+        )
+        receiver._record_audit(
+            "handoff.receive",
+            branch=receiver.active_branch,
+            target=self.agent_id,
+            status="ok",
+            ref_id=handle.ref_id,
+            details={"source_ref": source.ref_id},
+        )
+        return handle
 
     def redact(self, ref_or_short: str, *, reducer: Reducer, label: str = "redacted_data") -> RefHandle:
         cap = self._branch_capabilities[self.active_branch]

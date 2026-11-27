@@ -3,7 +3,7 @@ import { attenuateCapability, type AgentKernel } from "../kernel.js";
 import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance } from "../privacy.js";
 import { EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type EffectClass } from "../types.js";
 import { contentHash } from "../canonical.js";
-import type { ResultProjection } from "../policy.js";
+import { ResultProjection } from "../policy.js";
 
 export function mapMcpAnnotationsToEffect(
   annotations?: Record<string, unknown> | null,
@@ -54,6 +54,11 @@ export async function wrapMcpServer(
   const toolsResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-tools", method: "tools/list", params: {} });
   const toolsList = ((toolsResp.result as Record<string, unknown> | undefined)?.tools as Array<Record<string, unknown>> | undefined) ?? [];
   const projections = new Map(Object.entries(opts.resultProjections ?? {}));
+  for (const projection of projections.values()) {
+    if (!(projection instanceof ResultProjection)) {
+      throw new TypeError("Expected a compiled ResultProjection.");
+    }
+  }
   const toolNames = new Set(toolsList.map((tool) => String(tool.name)));
   if ([...projections.keys()].some((name) => !toolNames.has(name))) {
     throw new TypeError("Result projections must name tools advertised by the MCP server.");

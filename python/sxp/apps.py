@@ -143,6 +143,8 @@ class AppConnector:
         result_projection: Optional[ResultProjection] = None,
         preview_requires_effect: bool = False,
     ) -> AppActionSpec:
+        if result_projection is not None and not isinstance(result_projection, ResultProjection):
+            raise TypeError("Expected a compiled ResultProjection.")
         spec = AppActionSpec(
             name=name,
             fn=fn,

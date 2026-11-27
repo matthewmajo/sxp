@@ -10,7 +10,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** in
 
 ## Version 1 compatibility
 
-The 1.x compatibility contract covers the 25 Python `sxp.__all__` exports, documented public SDK and bridge methods, the TypeScript `@sxp/core` and `@sxp/core/bridges` entry points, the core envelope, canonical bytes, and REF formats. Patch and minor releases preserve these interfaces for supported inputs. Additive options, profiles and diagnostic codes may appear in minor releases. Private helpers, stack traces and human-readable error text are implementation details.
+The 1.x compatibility contract covers the 25 Python `sxp.__all__` exports, documented public SDK, policy (`sxp.policy`) and bridge methods, the TypeScript `@sxp/core`, `@sxp/core/policy` and `@sxp/core/bridges` entry points, the core envelope, canonical bytes, and REF formats. Patch and minor releases preserve these interfaces for supported inputs. Additive options, profiles and diagnostic codes may appear in minor releases. Private helpers, stack traces and human-readable error text are implementation details.
 
 Version 1.0 uses the 0.7 wire profile `sxp:core/0.1`, signature input and REF prefixes. Peers negotiate profiles independently of SDK release numbers. The shared vectors pin UTF-8 canonical bytes, including a supplementary-plane key whose order differs under RFC 8785. Implementations MUST preserve these bytes across 1.x. A future incompatible identity encoding requires a new format discriminator. Older policy-bearing REFs retain their identities.
 
@@ -110,6 +110,7 @@ For native HTTP, the v1 reference handlers return an error object of the form `{
 - `.extract_spans(text, fn)`: verifies every extracted field against verbatim `text[start:end]` offsets (`SPAN_OUT_OF_BOUNDS`, `SPAN_GROUNDING_MISMATCH`).
 - `.redact(raw, policy)`: drops `pii_fields` / `drop_fields`, masks `mask_fields`, and scrubs regex PII patterns.
 - `.attest(raw, predicate_name, fn)`: emits zero-exposure boolean predicate attestation bound to `commitment_hash`.
+- **Portable `ResultProjection` & Cross-Context Handoffs:** Compiled version-1 policies validated against [result-projection.schema.json](schema/result-projection.schema.json) allowlist required typed fields (`bool`, bounded `int`, `enum`, bounded ASCII `identifier`) over optional `source` keys on read-only tools before storage, rejecting malformed or incomplete outputs with `RESULT_PROJECTION_REJECTED` without echoing values. Tools may set `preview_requires_effect` / `previewRequiresEffect` when even preview snapshots need full effect authority. `project_handoff` / `projectHandoff` projects one policy-bearing reference into a receiving kernel while preserving source policy, provenance, and expiry, enforcing receiver clearance pre-flight, and recording `handoff.project` / `handoff.receive` / `handoff.blocked` audit events.
 
 ---
 
@@ -130,10 +131,11 @@ Kernels maintain a sequential hash-chained ledger (`export_audit_log()`, `verify
   - `ToolAnnotations` map deterministically: `readOnlyHint: true -> read`, `destructiveHint: true -> irreversible`, `idempotentHint: true -> idempotent`, `readOnlyHint: false -> unverified_write`.
   - Inbound JSON-RPC enforces pre-execution `caller_clearance`, isolates each inbound call in its own branch, defaults to untrusted input, handles notifications (`notifications/*` / omitted `id`) with no response frame, and offers a 2-tool `progressive_facade` (`sxp_inspect`, `sxp_call`).
   - Trusted host integrations can opt in to sending inputs to effectful tools. Capability limits and preview leases still apply.
-  - Tools with missing effect annotations default to `unverified_write`. Operators can allowlist specific legacy read-only tools, while explicit write hints retain their effect.
+  - Tools with missing effect annotations default to `unverified_write`. Operators can allowlist specific legacy read-only tools, while explicit write hints retain their effect. Servers configured with `sxp.resultProjections` validate read-only tool outputs against compiled `ResultProjection` policies before storage and surface projected values on bounded replies.
   - Python stdio and HTTP clients initialize the session and track the negotiated version. Streamable HTTP supports session IDs and SSE replies.
+- **Host Tool Adapter (`ToolHostAdapter`):** Optional `sxp.bridges` / `@sxp/core/bridges` wrapper attaching local and MCP connectors to an `AgentKernel`, routing reads and `approval_required` writes under each connector's declared effects and projections, and ingesting external provider results as ephemeral `untrusted_data`.
 - **A2A JSON-RPC:** Agent cards plus blocking send, get, cancel, and elicitation. Supports A2A 1.0 `SendMessage` and 0.3.0 `message/send`. Standard messages automatically preview authorized writes on trusted-input bridges. An accepted message ID can replay the current task for identical content. The reference bridge supports text and object-valued data parts. The host handles HTTP, authenticates callers, and issues human approvals.
 - **AG-UI:** Emits run start, correlated tool start/arguments/end/result, state deltas, run completion with interrupt outcomes, and run errors. Interrupt metadata can include SXP `ConfirmCard` or `ElicitForm` objects.
 - **OpenAPI / REST & LLM Providers:** `wrap_openapi_spec()`, `wrap_http_endpoint()`, and `export_tools_{openai,anthropic,gemini}`.
 
-See [envelope.schema.json](schema/envelope.schema.json) and [conformance/vectors.json](../conformance/vectors.json) for normative schemas and cross-language test vectors.
+See [envelope.schema.json](schema/envelope.schema.json), [result-projection.schema.json](schema/result-projection.schema.json), [conformance/vectors.json](../conformance/vectors.json), and [conformance/result-projection.json](../conformance/result-projection.json) for normative schemas and cross-language test vectors.

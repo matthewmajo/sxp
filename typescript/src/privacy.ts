@@ -210,7 +210,7 @@ export class Reducer {
     }
     const out: Record<string, unknown> = {};
     for (const [k, rule] of Object.entries(this.schema)) {
-      if (!(k in extracted)) throw new SXPError("REDUCER_SCHEMA", `Missing required field '${k}'.`);
+      if (!Object.hasOwn(extracted, k)) throw new SXPError("REDUCER_SCHEMA", `Missing required field '${k}'.`);
       out[k] = validateRule(k, rule, extracted[k]);
     }
     return out;

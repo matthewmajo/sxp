@@ -1,7 +1,7 @@
 import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
-import type { ResultProjection } from "./policy.js";
+import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
 import { CORE_PROFILE, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
@@ -426,6 +426,9 @@ export class AgentKernel {
   }
 
   registerTool(cfg: TargetConfig): void {
+    if (cfg.resultProjection !== undefined && !(cfg.resultProjection instanceof ResultProjection)) {
+      throw new TypeError("Expected a compiled ResultProjection.");
+    }
     if (cfg.resultProjection && (cfg.effect ?? "read") !== "read") {
       throw new TypeError("Result projections require a read tool.");
     }
@@ -558,27 +561,49 @@ export class AgentKernel {
     projection: ResultProjection,
     extract?: (raw: unknown) => unknown,
   ): Promise<RefHandle> {
+    if (!(projection instanceof ResultProjection)) {
+      throw new TypeError("Expected a compiled ResultProjection.");
+    }
     const source = this.store.getHandle(ref);
-    if (!source) throw new SXPError("UNKNOWN_REF", "Handoff source has no policy-bearing reference.");
+    if (!source) {
+      await this.recordAudit("handoff.blocked", { branch: this.activeBranch, target: receiver.agentId, status: "UNKNOWN_REF" });
+      throw new SXPError("UNKNOWN_REF", "Handoff source has no policy-bearing reference.");
+    }
 
     const raw = this.store.inspect(source.ref_id, "raw", { clearance: this.capability.clearance ?? DEFAULT_CLEARANCE }).data;
     const recipient = intersectClearance(receiver.capability.clearance ?? DEFAULT_CLEARANCE, receiver.substrateClearance);
-    checkClearance(recipient, source.policy, "handoff receiver");
-
-    let candidate = raw;
+    let fields: Record<string, unknown>;
     try {
-      if (extract) candidate = extract(raw);
-    } catch {
-      throw new SXPError("RESULT_PROJECTION_REJECTED", "Handoff extraction failed.");
+      checkClearance(recipient, source.policy, "handoff receiver");
+      let candidate = raw;
+      try {
+        if (extract) candidate = extract(raw);
+      } catch {
+        throw new SXPError("RESULT_PROJECTION_REJECTED", "Handoff extraction failed.");
+      }
+      fields = projection.project(candidate);
+    } catch (err) {
+      if (err instanceof SXPError) {
+        await this.recordAudit("handoff.blocked", {
+          branch: this.activeBranch, target: receiver.agentId, status: err.code, refId: source.ref_id,
+        });
+      }
+      throw err;
     }
-    const fields = projection.project(candidate);
-    return receiver.store.put({ source_ref: source.ref_id, fields }, {
+    const handle = await receiver.store.put({ source_ref: source.ref_id, fields }, {
       label: "projected_handoff",
       taint: "trusted_data",
       policy: source.policy,
       provenance: source.provenance,
       expiresAtMs: source.expires_at_ms,
     });
+    await this.recordAudit("handoff.project", {
+      branch: this.activeBranch, target: receiver.agentId, status: "ok", refId: handle.ref_id, details: { source_ref: source.ref_id },
+    });
+    await receiver.recordAudit("handoff.receive", {
+      branch: receiver.activeBranch, target: this.agentId, status: "ok", refId: handle.ref_id, details: { source_ref: source.ref_id },
+    });
+    return handle;
   }
 
   async redact(refOrShort: string, reducer: Reducer, label = "redacted_data"): Promise<RefHandle> {

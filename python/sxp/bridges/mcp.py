@@ -159,6 +159,9 @@ def wrap_mcp_server(
     )
 
     projections = result_projections or {}
+    for projection in projections.values():
+        if not isinstance(projection, ResultProjection):
+            raise TypeError("Expected a compiled ResultProjection.")
     unseen_projections = set(projections)
     for t in _list_mcp(rpc_fn, "tools", optional=False):
         tname = t["name"]

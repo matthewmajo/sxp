@@ -6,7 +6,7 @@ This repository implements **SXP (Scoped Execution Protocol)** v1.0.0 across Pyt
 
 - `python/sxp/` — Zero-dependency Python 3.10+ SDK, CLI (`python3 -m sxp`), and `sxp.bridges` (`mcp`, `a2a`, `agui`, `http`, `providers`).
 - `python/tests/` — Unit, conformance, async concurrency, bridge, and frontier-AI security audit tests (`unittest`).
-- `typescript/src/` — Zero-dependency strict TypeScript/ESM SDK (`@sxp/core` and `@sxp/core/bridges`).
+- `typescript/src/` — Zero-dependency strict TypeScript/ESM SDK (`@sxp/core`, `@sxp/core/policy`, and `@sxp/core/bridges`).
 - `typescript/test/` — Node.js conformance runner (`conformance.mjs`) and compiled runtime/security test suite (`kernel.mjs`).
 - `spec/` — Normative specification (`spec/SPEC.md`) and JSON Schema (`spec/schema/envelope.schema.json`).
 - `conformance/` — Cross-language test vectors (`conformance/vectors.json`).
@@ -25,6 +25,8 @@ PYTHONPATH=python python3 examples/02_apps_and_mcp_bridge.py
 PYTHONPATH=python python3 examples/03_privacy_a2a_agui.py
 PYTHONPATH=python python3 examples/04_small_system1_and_benchmarks.py
 PYTHONPATH=python python3 -m sxp host-config --host cursor --config .mcp.json
+PYTHONPATH=python python3 -m sxp test examples/ticket-projection.json conformance/result-projection.json
+PYTHONPATH=python python3 conformance/tool_host_adapter.py
 
 # Editable Python install check
 python3 -m pip install --no-deps -e python

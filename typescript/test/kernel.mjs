@@ -170,6 +170,30 @@ function capability(maxEffect, clearance = "internal") {
   assert.notEqual((await source.projectHandoff(other.ref_id, receiver, projection, extract)).ref_id, derived.ref_id);
   const expired = await source.store.put("Ticket T-42.", { policy, expiresAtMs: Date.now() - 1 });
   await assert.rejects(() => source.projectHandoff(expired.ref_id, receiver, projection, extract), /expired/);
+
+  const sourceLog = source.exportAuditLog();
+  const receiverLog = receiver.exportAuditLog();
+  assert.equal(await AgentKernel.verifyAuditChain(sourceLog), true);
+  assert.equal(await AgentKernel.verifyAuditChain(receiverLog), true);
+  assert.equal(JSON.stringify(sourceLog).includes("Private text"), false);
+  const blocked = sourceLog.filter((entry) => entry.event === "handoff.blocked");
+  assert.deepEqual(blocked.map((entry) => entry.status), ["PRIVACY_VIOLATION", "RESULT_PROJECTION_REJECTED"]);
+  const projectedEvents = sourceLog.filter((entry) => entry.event === "handoff.project");
+  const receivedEvents = receiverLog.filter((entry) => entry.event === "handoff.receive");
+  assert.ok(projectedEvents.length > 0 && receivedEvents.length > 0);
+  assert.equal(projectedEvents[0].ref_id, derived.ref_id);
+  assert.equal(receivedEvents[0].details.source_ref, raw.ref_id);
+
+  const rawCfg = { version: 1, fields: { id: { kind: "identifier" } } };
+  assert.throws(() => source.registerTool({ name: "bad", resultProjection: rawCfg, fn: () => ({}) }), TypeError);
+  assert.throws(() => new AppConnector("bad").action({ name: "read", resultProjection: rawCfg, fn: () => ({}) }), TypeError);
+  await assert.rejects(
+    () => wrapMcpServer("bad", { serverOrigin: "fixture", rpcFn: () => ({ result: { tools: [] } }), resultProjections: { x: rawCfg } }),
+    TypeError,
+  );
+  await assert.rejects(() => source.projectHandoff(raw.ref_id, receiver, rawCfg, extract), TypeError);
+  const protoReducer = new Reducer({ schema: { toString: { kind: "regex", pattern: "[a-z]+" } } });
+  assert.throws(() => protoReducer.extract({}, (v) => v), (err) => err instanceof SXPError && err.code === "REDUCER_SCHEMA");
 }
 
 // 1. AgentKernel modes: standard, compact, flat + spawnSystem2Escalation

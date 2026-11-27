@@ -19,7 +19,7 @@ from sxp import (
     TaintLevel,
 )
 from sxp.bridges import ToolHostAdapter
-from sxp.bridges.mcp import connect_mcp_config, handle_inbound_mcp_jsonrpc, map_mcp_annotations_to_effect
+from sxp.bridges.mcp import connect_mcp_config, handle_inbound_mcp_jsonrpc, map_mcp_annotations_to_effect, wrap_mcp_server
 from sxp.budget import BudgetAccount
 from sxp.canonical import canonical_bytes, canonical_json, content_hash
 from sxp.policy import ResultProjection
@@ -315,6 +315,29 @@ class TestResultProjection(unittest.TestCase):
         expired = source.store.put("Ticket T-42.", policy=policy, expires_at_ms=now_ms() - 1)
         with self.assertRaisesRegex(KeyError, "expired"):
             source.project_handoff(expired.ref_id, receiver, projection=projection, extract=extract)
+
+        source_log = source.export_audit_log()
+        receiver_log = receiver.export_audit_log()
+        self.assertTrue(AgentKernel.verify_audit_chain(source_log))
+        self.assertTrue(AgentKernel.verify_audit_chain(receiver_log))
+        self.assertNotIn("Private text", json.dumps(source_log))
+        blocked = [entry for entry in source_log if entry["event"] == "handoff.blocked"]
+        self.assertEqual([entry["status"] for entry in blocked], ["PRIVACY_VIOLATION", "RESULT_PROJECTION_REJECTED"])
+        projected_events = [entry for entry in source_log if entry["event"] == "handoff.project"]
+        received_events = [entry for entry in receiver_log if entry["event"] == "handoff.receive"]
+        self.assertTrue(projected_events and received_events)
+        self.assertEqual(projected_events[0]["ref_id"], derived.ref_id)
+        self.assertEqual(received_events[0]["details"]["source_ref"], raw.ref_id)
+
+        raw_cfg = {"version": 1, "fields": {"id": {"kind": "identifier"}}}
+        with self.assertRaises(TypeError):
+            source.register_tool("bad", lambda _: {}, result_projection=raw_cfg)
+        with self.assertRaises(TypeError):
+            AppConnector("bad").action("read", lambda _: {}, result_projection=raw_cfg)
+        with self.assertRaises(TypeError):
+            wrap_mcp_server("bad", server_origin="fixture", rpc_fn=lambda _: {"result": {"tools": []}}, result_projections={"x": raw_cfg})
+        with self.assertRaises(TypeError):
+            source.project_handoff(raw.ref_id, receiver, projection=raw_cfg, extract=extract)
 
     def test_projected_mcp_results_and_references(self):
         def rpc(request):
