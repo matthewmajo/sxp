@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "SXP (Scoped Execution Protocol)"
+message: "If you use SXP in your research or software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: Matthew
+    family-names: Major
+version: 0.6.0
+date-released: 2026-11-27
+license: MIT
+repository-code: "https://github.com/matthewmajo/sxp"
+url: "https://github.com/matthewmajo/sxp"
+keywords:
+  - ai-agents
+  - sxp
+  - mcp
+  - a2a
+  - ag-ui
+  - agent-protocol
+  - security
+  - privacy
+  - zero-dependencies
+  - prompt-injection
+  - llm-security

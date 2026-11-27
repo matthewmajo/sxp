@@ -5,6 +5,23 @@
   "author": "Matthew Major",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "ai-agents",
+    "sxp",
+    "mcp",
+    "model-context-protocol",
+    "a2a",
+    "agent2agent",
+    "ag-ui",
+    "multi-agent",
+    "prompt-injection",
+    "llm-security",
+    "privacy",
+    "tool-calling",
+    "zero-dependencies",
+    "typescript",
+    "esm"
+  ],
   "homepage": "https://github.com/matthewmajo/sxp#readme",
   "repository": {
     "type": "git",

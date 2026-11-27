@@ -5,18 +5,51 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sxp"
 version = "0.6.0"
-description = "SXP (Scoped Execution Protocol) — Thin-waist, zero-dependency protocol unifying Agent-to-App (MCP superset), Agent-to-Agent (A2A), and AG-UI with orthogonal privacy and high efficiency."
+description = "SXP (Scoped Execution Protocol) — Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in privacy, security rails, and high efficiency."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Matthew Major" }]
-keywords = ["ai-agents", "sxp", "mcp", "a2a", "ag-ui", "multi-agent", "privacy", "security"]
+keywords = [
+  "ai-agents",
+  "sxp",
+  "mcp",
+  "model-context-protocol",
+  "a2a",
+  "agent2agent",
+  "ag-ui",
+  "agent-protocol",
+  "multi-agent",
+  "prompt-injection",
+  "llm-security",
+  "tool-calling",
+  "openapi",
+  "privacy",
+  "security",
+  "zero-dependencies",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/matthewmajo/sxp"
+Documentation = "https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md"
 Repository = "https://github.com/matthewmajo/sxp"
 Issues = "https://github.com/matthewmajo/sxp/issues"
+Changelog = "https://github.com/matthewmajo/sxp/releases"
 
 [project.scripts]
 sxp = "sxp.__main__:main"

@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SXP (Scoped Execution Protocol) — Zero-Dependency Protocol for AI Agents</title>
+  <meta name="description" content="SXP (Scoped Execution Protocol) v0.6.0 is a thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with capability security, Bell-LaPadula privacy, idempotency, and 99.3% smaller tool prompts.">
+  <meta name="keywords" content="SXP, Scoped Execution Protocol, MCP, Model Context Protocol, A2A, Agent2Agent, AG-UI, AI agents, agent security, prompt injection defense, zero-dependency, Python, TypeScript">
+  <link rel="canonical" href="https://matthewmajo.github.io/sxp/">
+  <link rel="alternate" type="text/plain" title="LLM Summary" href="https://matthewmajo.github.io/sxp/llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="SXP (Scoped Execution Protocol) v0.6.0">
+  <meta property="og:description" content="Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in privacy, security rails, idempotency, and high efficiency.">
+  <meta property="og:url" content="https://matthewmajo.github.io/sxp/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) v0.6.0">
+  <meta name="twitter:description" content="Zero-dependency Python & TypeScript execution protocol unifying MCP, A2A, and AG-UI with built-in privacy and security rails.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareSourceCode",
+        "name": "SXP (Scoped Execution Protocol)",
+        "alternateName": "SXP",
+        "description": "Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with monotonic capability attenuation, Bell-LaPadula data privacy, anti-evasion Hard Rails, idempotency, and a tamper-evident Merkle audit chain.",
+        "version": "0.6.0",
+        "license": "https://opensource.org/licenses/MIT",
+        "codeRepository": "https://github.com/matthewmajo/sxp",
+        "url": "https://matthewmajo.github.io/sxp/",
+        "programmingLanguage": ["Python", "TypeScript"],
+        "runtimePlatform": ["Python 3.10+", "Node.js 20+"],
+        "author": {
+          "@type": "Person",
+          "name": "Matthew Major"
+        },
+        "keywords": ["ai-agents", "sxp", "mcp", "a2a", "ag-ui", "prompt-injection", "llm-security", "privacy", "zero-dependencies"]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Does SXP replace MCP, A2A, or AG-UI?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. SXP bridges MCP, A2A, AG-UI, and OpenAPI bidirectionally via sxp.bridges and @sxp/core/bridges while enforcing capability attenuation, Bell-LaPadula confidentiality, and Hard Rails underneath."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does SXP defend against indirect prompt injection and confused-deputy leaks?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Reading untrusted_data monotonically taints the active causal branch, caps max_effect at soft_hold, blocks tainted egress, ignores untrusted sender L0 hints, and strips credential_ref so CredentialVault secrets cannot resolve on tainted branches."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does SXP support small 1B to 8B models?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. SXP flat mode provides top-K direct flat tool routing, 512-byte safe auto-inlining, atomic bounded soft_hold auto-commit, verbatim span-grounded extraction, and zero-copy escalation to a frontier System 2 kernel."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #ffffff; --fg: #111827; --muted: #4b5563; --card: #f9fafb; --border: #e5e7eb; --accent: #2563eb; --code-bg: #f3f4f6;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120; --fg: #f3f4f6; --muted: #9ca3af; --card: #111827; --border: #1f2937; --accent: #60a5fa; --code-bg: #1e293b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.6; }
+    main { max-width: 920px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
+    h1 { font-size: clamp(1.8rem, 4vw, 2.6rem); margin: 0 0 0.5rem; line-height: 1.2; }
+    h2 { margin-top: 2.25rem; border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; font-size: 1.35rem; }
+    p.lead { font-size: 1.1rem; color: var(--muted); margin-top: 0; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 1.25rem 0 2rem; }
+    .btn { display: inline-block; padding: 0.55rem 1rem; border-radius: 0.5rem; text-decoration: none; font-weight: 600; border: 1px solid var(--border); color: var(--fg); background: var(--card); }
+    .btn.primary { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin: 1rem 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 0.65rem; padding: 1rem; }
+    .card strong { display: block; margin-bottom: 0.35rem; }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: 0.95rem; }
+    th, td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); }
+    th { background: var(--card); }
+    pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9rem; }
+    pre { background: var(--code-bg); padding: 1rem; border-radius: 0.5rem; overflow-x: auto; border: 1px solid var(--border); }
+    a { color: var(--accent); }
+    footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>SXP — Scoped Execution Protocol</h1>
+      <p class="lead">A thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in capability security, Bell-LaPadula privacy, idempotency, and high-throughput efficiency.</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/matthewmajo/sxp">View on GitHub</a>
+        <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">Specification (v0.6)</a>
+        <a class="btn" href="./llms.txt">llms.txt</a>
+        <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/AGENTS.md">AGENTS.md</a>
+      </div>
+    </header>
+
+    <section>
+      <h2>Three-Primitive Thin Waist</h2>
+      <div class="grid">
+        <div class="card">
+          <strong>HandleStore (<code>REF#</code>)</strong>
+          SHA-256 content addressing with deterministic receiver-side <code>L0</code> summaries, lazy <code>L1</code> views, chunked <code>L2</code> reads, synced LRU eviction, <code>ephemeral</code> RAM-only isolation, and <code>purge()</code>.
+        </div>
+        <div class="card">
+          <strong>Guarded Call Boundary</strong>
+          7-field <code>CoreEnvelope</code>, CAS <code>PreviewLease</code>, <code>idempotency_key</code>, LIFO undo, HMAC-SHA256 <code>$sig</code> wire auth, <code>ReplayGuard</code>, and tamper-evident Merkle audit chain.
+        </div>
+        <div class="card">
+          <strong>3-Mode Projection</strong>
+          Prefix-cache-safe <code>standard</code>, <code>compact</code>, and <code>flat</code> modes supporting frontier models and 1B–8B System 1 models with zero-copy <code>spawn_system2_escalation()</code>.
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Verified Benchmarks</h2>
+      <table>
+        <thead>
+          <tr><th>Metric</th><th>Baseline</th><th>SXP v0.6.0</th><th>Gain</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>50-Tool Prompt Prefix</td><td>12,710 chars (raw MCP)</td><td>95 chars (compact catalog)</td><td><strong>99.3% smaller</strong></td></tr>
+          <tr><td>20-Envelope Wire Batch</td><td>20,510 B (raw NDJSON)</td><td>1,568 B (deflate + <code>$rails_ref</code>)</td><td><strong>92.4% smaller</strong></td></tr>
+          <tr><td>In-Process Guarded Calls</td><td>—</td><td>1,000 calls in ~39–52 ms</td><td><strong>~19k–25k calls/sec</strong></td></tr>
+          <tr><td>Runtime Dependencies</td><td>—</td><td>Python stdlib / Node stdlib</td><td><strong>0 dependencies</strong></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Quickstart</h2>
+      <pre><code>pip install -e python
+python3 -m sxp host-config --host cursor --config .mcp.json</code></pre>
+      <pre><code>from sxp import AgentKernel, AppConnector, EffectClass, HardRail
+
+app = AppConnector("notes", summary="Local markdown notes", untrusted=False)
+
+@app.tool(effect=EffectClass.READ)
+def search_notes(query: str, limit: int = 5):
+    return {"query": query, "limit": limit}
+
+kernel = AgentKernel(rails=[HardRail.require_preview_for_writes(), HardRail.block_tainted_egress()])
+kernel.connect_app(app)</code></pre>
+    </section>
+
+    <section>
+      <h2>Resources</h2>
+      <ul>
+        <li><a href="https://github.com/matthewmajo/sxp">GitHub Repository (matthewmajo/sxp)</a></li>
+        <li><a href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">SXP v0.6 Specification</a> &amp; <a href="https://github.com/matthewmajo/sxp/blob/main/spec/schema/envelope.schema.json">Core Envelope JSON Schema</a></li>
+        <li><a href="https://github.com/matthewmajo/sxp/blob/main/conformance/vectors.json">Cross-Language Conformance Vectors</a></li>
+        <li><a href="https://github.com/matthewmajo/sxp/blob/main/SECURITY.md">Security Policy</a> &amp; <a href="https://github.com/matthewmajo/sxp/releases">Releases</a></li>
+      </ul>
+    </section>
+
+    <footer>
+      MIT License — Copyright &copy; 2026 SXP Contributors. Specification &amp; reference implementation authored by Matthew Major.
+    </footer>
+  </main>
+</body>
+</html>

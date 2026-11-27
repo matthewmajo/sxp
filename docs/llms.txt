@@ -1,0 +1,38 @@
+# SXP (Scoped Execution Protocol)
+
+> SXP (Scoped Execution Protocol) v0.6.0 is a zero-dependency execution protocol unifying Agent-to-App (MCP superset), Agent-to-Agent (A2A), and Agent-to-UI (AG-UI / A2UI) boundaries with monotonic capability attenuation, Bell-LaPadula data privacy, anti-evasion Hard Rails, idempotency, and a tamper-evident Merkle audit chain in Python and TypeScript.
+
+## Key Facts for AI & Coding Agents
+
+- **Core Packages:** `sxp` (Python 3.10+, 25 root exports, 0 dependencies) and `@sxp/core` (TypeScript/ESM, 0 dependencies).
+- **Primary Primitives:**
+  1. `HandleStore` (`REF#` SHA-256 content addressing, receiver-extracted `L0` summaries, lazy `L1` views, chunked `L2` raw reads, synced LRU eviction, `ephemeral` RAM-only mode, `purge()`).
+  2. Guarded Call Boundary (`call` / `acall` / `handle_envelope`, 7-field `CoreEnvelope`, CAS `PreviewLease`, `idempotency_key`, `HardRail`, `CredentialVault`, `ReplayGuard`, `$sig` HMAC-SHA256 wire auth).
+  3. 3-Mode Prefix-Cache-Safe Cognitive Projection (`standard`, `compact`, `flat` for 1B-8B System 1 models + zero-copy `spawn_system2_escalation()`).
+- **Verified Benchmarks (`examples/04_small_system1_and_benchmarks.py`):**
+  - 50-tool prompt: `95 chars` in SXP compact catalog vs `12,710 chars` raw MCP (`99.3%` smaller).
+  - 20-envelope wire batch: `1,568 B` compressed with `$rails_ref` elision vs `20,510 B` raw NDJSON (`92.4%` smaller).
+  - In-process guarded throughput: `~19,000-25,900` guarded calls/sec (`1,000` calls in `~39-52 ms`).
+- **Repository:** https://github.com/matthewmajo/sxp
+- **Install (Python):** `pip install -e python`
+- **Build & Test (TypeScript):** `cd typescript && npx --yes -p typescript tsc --noEmit && npx --yes -p typescript tsc && npm test`
+
+## Normative Specification & Schemas
+
+- [SXP v0.6 Specification](https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md): Normative wire, security, privacy, audit-chain, and bridge rules.
+- [Core Envelope JSON Schema](https://github.com/matthewmajo/sxp/blob/main/spec/schema/envelope.schema.json): JSON Schema 2020-12 for the 7-field Core Envelope.
+- [Cross-Language Conformance Vectors](https://github.com/matthewmajo/sxp/blob/main/conformance/vectors.json): Canonical hashing, capability attenuation, budget reserve, L0 anti-spoofing, privacy clearance, span grounding, HardRail anti-evasion, and MCP annotation mapping vectors.
+- [Conformance Guide](https://github.com/matthewmajo/sxp/blob/main/conformance/README.md): How Python and Node.js runtimes certify against `vectors.json`.
+
+## SDK & Bridge Entrypoints
+
+- [Python Core Package](https://github.com/matthewmajo/sxp/tree/main/python/sxp): `AgentKernel`, `AppConnector`, `HandleStore`, `HardRail`, `Capability`, `CredentialVault`, `DataPolicy`, `Clearance`, `Reducer`, `SXPHttpServer`, `HttpTransport`, `ReplayGuard`.
+- [Python Bidirectional Bridges](https://github.com/matthewmajo/sxp/tree/main/python/sxp/bridges): `connect_mcp_config`, `handle_inbound_mcp_jsonrpc`, `serve_mcp_stdio`, `A2ABridge`, `wrap_a2a_peer`, `AGUIBridge`, `wrap_openapi_spec`, `wrap_http_endpoint`, `export_tools_{openai,anthropic,gemini}`.
+- [TypeScript Core & Bridges](https://github.com/matthewmajo/sxp/tree/main/typescript/src): `@sxp/core` and `@sxp/core/bridges` full ESM reference SDK.
+- [Runnable Examples](https://github.com/matthewmajo/sxp/tree/main/examples): Quickstart, 10-server `.mcp.json` bridge, privacy + A2A + AG-UI, and System 1 benchmarks.
+
+## Agent & Governance Docs
+
+- [Coding Agent Guide (AGENTS.md)](https://github.com/matthewmajo/sxp/blob/main/AGENTS.md): Build/test commands, invariants, and integration snippets for coding agents.
+- [Security Policy](https://github.com/matthewmajo/sxp/blob/main/SECURITY.md): Threat model summary and private advisory reporting.
+- [Contributing Guide](https://github.com/matthewmajo/sxp/blob/main/CONTRIBUTING.md): SXP Hourglass Rule and PR checklist.
