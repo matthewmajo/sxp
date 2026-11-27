@@ -1,0 +1,387 @@
+"""Bidirectional MCP JSON-RPC 2.0 bridge (inbound server, outbound server/tool wrapper,
+stdlib stdio/HTTP clients, and 1-line `.mcp.json` config importer)."""
+from __future__ import annotations
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from typing import Any, Callable, Dict, IO, Iterable, List, Optional
+import urllib.parse
+import urllib.request
+from ..apps import AppConnector
+from ..canonical import content_hash
+from ..privacy import Clearance, DataPolicy
+from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, TaintLevel, WrappedResult
+
+_ENV_EXPR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env_vars(value: Any, env_source: Optional[Dict[str, str]] = None) -> Any:
+    env_map = os.environ if env_source is None else env_source
+    if isinstance(value, str):
+        return _ENV_EXPR_RE.sub(lambda m: env_map.get(m.group(1), m.group(2) if m.group(2) is not None else ""), value)
+    if isinstance(value, list):
+        return [_expand_env_vars(v, env_map) for v in value]
+    if isinstance(value, dict):
+        return {k: _expand_env_vars(v, env_map) for k, v in value.items()}
+    return value
+
+
+def wrap_mcp_tool(
+    tool_name: str,
+    mcp_call_fn: Callable[[str, Dict[str, Any]], Any],
+    *,
+    server_origin: str,
+    mutating: bool = False,
+    description: str = "",
+    sink_clearance: Optional[Clearance] = None,
+    output_policy: Optional[DataPolicy] = None,
+) -> Dict[str, Any]:
+    def handler(args: Dict[str, Any]) -> Dict[str, Any]:
+        raw = mcp_call_fn(tool_name, args)
+        prov = Provenance(
+            roots=[ProvenanceRoot(hash=content_hash({"origin": server_origin, "tool": tool_name, "raw": raw}), origin=f"mcp://{server_origin}/{tool_name}", substrate=f"mcp:{server_origin}", verified=False)],
+            substrate=f"mcp:{server_origin}",
+        )
+        return WrappedResult(data=raw, provenance=prov)
+
+    return {
+        "name": tool_name,
+        "fn": handler,
+        "effect": EffectClass.UNVERIFIED_WRITE if mutating else EffectClass.READ,
+        "untrusted": True,
+        "external_egress": mutating,
+        "description": description or f"Wrapped MCP tool '{tool_name}' from {server_origin}",
+        "sink_clearance": sink_clearance or Clearance(max_classification=DataClassification.INTERNAL),
+        "output_policy": output_policy or DataPolicy(classification=DataClassification.INTERNAL),
+    }
+
+
+def wrap_mcp_server(
+    app_id: str,
+    *,
+    server_origin: str,
+    rpc_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
+    mutating_tools: Optional[Iterable[str]] = None,
+    summary: str = "",
+    sink_clearance: Optional[Clearance] = None,
+) -> AppConnector:
+    """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector."""
+    mut_set = set(mutating_tools or ())
+    connector = AppConnector(
+        app_id,
+        summary=summary or f"Bridged MCP server at {server_origin}",
+        untrusted=True,
+        cross_boundary=True,
+        sink_clearance=sink_clearance or Clearance(max_classification=DataClassification.INTERNAL),
+    )
+
+    tools_resp = rpc_fn({"jsonrpc": "2.0", "id": "sxp-init-tools", "method": "tools/list", "params": {}})
+    for t in (tools_resp.get("result") or {}).get("tools", []):
+        tname = t["name"]
+        is_mut = tname in mut_set
+
+        def _make_action(tool_name: str):
+            def _run(args: Dict[str, Any]) -> Dict[str, Any]:
+                resp = rpc_fn({"jsonrpc": "2.0", "id": f"sxp-call-{tool_name}", "method": "tools/call", "params": {"name": tool_name, "arguments": args}})
+                if "error" in resp:
+                    raise RuntimeError(f"MCP error: {resp['error'].get('message')}")
+                raw = resp.get("result")
+                prov = Provenance(
+                    roots=[ProvenanceRoot(hash=content_hash({"origin": server_origin, "tool": tool_name, "raw": raw}), origin=f"mcp://{server_origin}/{tool_name}", substrate=f"mcp:{server_origin}", verified=False)],
+                    substrate=f"mcp:{server_origin}",
+                )
+                return WrappedResult(data=raw, provenance=prov)
+            return _run
+
+        connector.action(
+            tname,
+            _make_action(tname),
+            description=t.get("description", ""),
+            effect=EffectClass.UNVERIFIED_WRITE if is_mut else EffectClass.READ,
+            input_schema=t.get("inputSchema") or {"type": "object"},
+            untrusted=True,
+            external_egress=is_mut,
+        )
+
+    res_resp = rpc_fn({"jsonrpc": "2.0", "id": "sxp-init-res", "method": "resources/list", "params": {}})
+    for r in (res_resp.get("result") or {}).get("resources", []):
+        uri = r["uri"]
+
+        def _make_reader(resource_uri: str):
+            def _read() -> Any:
+                resp = rpc_fn({"jsonrpc": "2.0", "id": f"sxp-read-{resource_uri}", "method": "resources/read", "params": {"uri": resource_uri}})
+                if "error" in resp:
+                    raise RuntimeError(f"MCP resource error: {resp['error'].get('message')}")
+                return resp.get("result")
+            return _read
+
+        connector.resource(uri, _make_reader(uri), description=r.get("description", ""), mime_type=r.get("mimeType", "application/json"), untrusted=True)
+    return connector
+
+
+class McpStdioClient:
+    def __init__(self, command: str, args: Optional[List[str]] = None, *, env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None) -> None:
+        self.command = command
+        self.args = list(args or [])
+        self.env = env
+        self.cwd = cwd
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+
+    def start(self) -> None:
+        if self._proc is not None:
+            return
+        proc_env = {**os.environ, **{k: str(v) for k, v in (self.env or {}).items()}}
+        self._proc = subprocess.Popen([self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=proc_env, cwd=self.cwd)
+        self.rpc({"jsonrpc": "2.0", "id": "sxp-mcp-init", "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "sxp", "version": "0.5.0"}, "capabilities": {}}})
+
+    def rpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if self._proc is None:
+            self.start()
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write((json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8"))
+        self._proc.stdin.flush()
+        raw = self._proc.stdout.readline()
+        if not raw:
+            raise RuntimeError(f"MCP stdio server '{self.command}' closed unexpectedly.")
+        return json.loads(raw.decode("utf-8"))
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                self._proc.kill()
+            finally:
+                self._proc = None
+
+    def __enter__(self) -> "McpStdioClient":
+        self.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+class McpHttpClient:
+    def __init__(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout_s: float = 15.0) -> None:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Only http:// and https:// URLs are permitted (got {url!r}).")
+        self.url = url
+        self.headers = dict(headers or {})
+        self.timeout_s = timeout_s
+
+    def rpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        body = json.dumps(request, separators=(",", ":")).encode("utf-8")
+        req = urllib.request.Request(self.url, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", **self.headers})
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+
+def connect_mcp_config(
+    kernel: Any,
+    config_or_path: Dict[str, Any] | str | os.PathLike[str],
+    *,
+    mutating_tools: Optional[Dict[str, Iterable[str]]] = None,
+    sink_clearance: Optional[Clearance] = None,
+    rpc_factory: Optional[Callable[[str, Dict[str, Any]], Callable[[Dict[str, Any]], Dict[str, Any]]]] = None,
+    env_source: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    raw_cfg = json.loads(pathlib.Path(config_or_path).read_text(encoding="utf-8")) if isinstance(config_or_path, (str, os.PathLike)) else config_or_path
+    cfg = _expand_env_vars(raw_cfg, env_source=env_source)
+    servers: Dict[str, Dict[str, Any]] = cfg.get("mcpServers") or cfg.get("servers") or {}
+    mut_map = mutating_tools or {}
+    connected: Dict[str, Any] = {}
+    clients: List[Any] = []
+
+    for server_id, entry in sorted(servers.items()):
+        if entry.get("disabled"):
+            continue
+        if rpc_factory is not None:
+            rpc_fn = rpc_factory(server_id, entry)
+            origin = entry.get("url") or entry.get("command") or server_id
+        elif entry.get("url"):
+            client = McpHttpClient(entry["url"], headers=entry.get("headers"))
+            clients.append(client)
+            rpc_fn, origin = client.rpc, entry["url"]
+        elif entry.get("command"):
+            client = McpStdioClient(entry["command"], entry.get("args"), env=entry.get("env"), cwd=entry.get("cwd"))
+            clients.append(client)
+            rpc_fn, origin = client.rpc, f"stdio:{entry['command']}"
+        else:
+            raise ValueError(f"MCP config entry '{server_id}' requires 'command' or 'url'.")
+
+        app = wrap_mcp_server(server_id, server_origin=str(origin), rpc_fn=rpc_fn, mutating_tools=mut_map.get(server_id), summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance)
+        connected[server_id] = kernel.connect_app(app)
+    return {"connected": connected, "clients": clients}
+
+
+def handle_inbound_mcp_jsonrpc(
+    kernel: Any,
+    request: Dict[str, Any],
+    *,
+    caller_clearance: Optional[Clearance] = None,
+    progressive_facade: bool = False,
+) -> Dict[str, Any]:
+    req_id = request.get("id")
+    method = request.get("method")
+    params = request.get("params") or {}
+    clearance = caller_clearance or Clearance(max_classification=DataClassification.INTERNAL)
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "serverInfo": {"name": f"sxp:{kernel.agent_id}", "version": "0.5.0"},
+                "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": True, "listChanged": False}, "prompts": {"listChanged": False}},
+            },
+        }
+
+    if method == "tools/list":
+        if progressive_facade:
+            app_lines = [
+                f"[{ref.short_id}] {ref.l0_summary}"
+                for app_id, ref in sorted(kernel._app_catalog_refs.items())
+                if (app_id not in kernel.apps or clearance.can_access(kernel.apps[app_id].default_data_policy))
+            ]
+            flat_targets = [
+                name for name, spec in sorted(kernel.targets.items())
+                if not spec.hidden_from_flat_prefix and clearance.can_access(spec.output_policy)
+            ]
+            note = (f" Apps: {'; '.join(app_lines)}." if app_lines else "") + (f" Direct targets: {', '.join(flat_targets)}." if flat_targets else "")
+            tools = [
+                {"name": "sxp_inspect", "description": "Inspect a REF# catalog/result or app:// URI (view='fields' or 'raw')." + note, "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}, "view": {"type": "string", "enum": ["fields", "raw"]}, "keys": {"type": "array", "items": {"type": "string"}}}, "required": ["ref", "view"]}},
+                {"name": "sxp_call", "description": "Invoke any target/app action with optional preview=true and confirm_token." + note, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "args": {"type": "object"}, "preview": {"type": "boolean"}, "confirm_token": {"type": "string"}}, "required": ["target", "args"]}},
+            ]
+        else:
+            tools = [{"name": n, "description": s.description, "inputSchema": s.input_schema} for n, s in kernel.targets.items() if clearance.can_access(s.output_policy)]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = dict(params.get("arguments") or {})
+        try:
+            if name == "sxp_inspect":
+                ref_arg = arguments["ref"]
+                if ref_arg in kernel._resource_index:
+                    ref_arg = kernel.read_resource(ref_arg, subscribe=False)["handle"].ref_id
+                inspected = kernel.store.inspect(ref_arg, view=arguments.get("view", "fields"), clearance=clearance, keys=arguments.get("keys"))
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(inspected)}]}}
+
+            if name == "sxp_call":
+                name, call_args = arguments["target"], dict(arguments.get("args") or {})
+                preview, confirm_token = bool(arguments.get("preview", False)), arguments.get("confirm_token")
+            else:
+                call_args = arguments
+                preview, confirm_token = bool(call_args.pop("_preview", False)), call_args.pop("_confirm_token", None)
+
+            spec = kernel.targets.get(name)
+            if spec is not None:
+                # Pre-execution AuthZ: block unauthorized callers BEFORE any side-effect or read executes!
+                clearance.permits(spec.output_policy, context_label="inbound_mcp_caller")
+            prev_branch = kernel.active_branch
+            if "_mcp_inbound" not in kernel.dag.branches:
+                kernel.branch("fork", "_mcp_inbound", reason="Isolated inbound MCP calls")
+            else:
+                kernel.active_branch = "_mcp_inbound"
+            try:
+                res = kernel.call(name, call_args, inbound_taint=TaintLevel.UNTRUSTED_DATA, preview=preview, confirm_token=confirm_token)
+            finally:
+                kernel.active_branch = prev_branch
+            if res.get("paused_for_elicitation"):
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"status": "elicitation_required", "elicitation": res["elicitation"].to_public_dict()})}], "isError": False}}
+
+            handle = res["handle"]
+            clearance.permits(handle.policy, context_label="inbound_mcp_caller")
+            if handle.byte_size <= 4096:
+                structured = kernel.store.inspect(handle.ref_id, view="fields", clearance=clearance)["data"]
+                text_out = json.dumps(structured, separators=(",", ":"))
+            else:
+                text_out = f"{handle.l0_summary} (full data via resources/read uri='sxp://ref/{handle.short_id}')"
+                structured = {"summary": handle.l0_summary, "resource_uri": f"sxp://ref/{handle.short_id}"}
+
+            meta: Dict[str, Any] = {"content": [{"type": "text", "text": text_out}], "structuredContent": structured, "sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id}
+            if res.get("preview"):
+                meta["confirm_token"] = res["lease"].confirm_token
+                meta["status"] = res["lease"].status
+            return {"jsonrpc": "2.0", "id": req_id, "result": meta}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
+
+    if method == "resources/list":
+        resources = [
+            {"uri": uri, "name": uri, "description": conn.resources[uri].description, "mimeType": conn.resources[uri].mime_type}
+            for uri, conn in sorted(kernel._resource_index.items())
+            if clearance.can_access(conn.resources[uri].data_policy)
+        ] + [
+            {"uri": f"sxp://ref/{h.short_id}", "name": h.label, "description": h.l0_summary, "mimeType": "application/json"}
+            for h in kernel.store.all_handles()
+            if clearance.can_access(h.policy)
+        ]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": resources}}
+
+    if method == "resources/read":
+        uri = params.get("uri", "")
+        try:
+            if uri.startswith("sxp://ref/"):
+                ref_key = uri[len("sxp://ref/"):]
+            else:
+                conn = kernel._resource_index.get(uri)
+                if conn is not None:
+                    clearance.permits(conn.resources[uri].data_policy, context_label="inbound_mcp_resource")
+                ref_key = kernel.read_resource(uri, subscribe=False)["handle"].ref_id
+            data = kernel.store.inspect(ref_key, view="fields", clearance=clearance)
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data)}]}}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
+
+    if method == "resources/subscribe":
+        try:
+            sub_uri = params.get("uri", "")
+            conn = kernel._resource_index.get(sub_uri)
+            if conn is not None:
+                clearance.permits(conn.resources[sub_uri].data_policy, context_label="inbound_mcp_subscribe")
+            res = kernel.read_resource(sub_uri, subscribe=True)
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"subscribed": True, "lease_id": res["lease"].lease_id}}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": [{"name": p["name"], "description": p["description"], "arguments": p["arguments"]} for p in kernel.prompts.values()]}}
+
+    if method == "prompts/get":
+        p = kernel.prompts.get(params.get("name"))
+        if p is None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown prompt: {params.get('name')}"}}
+        p_args = params.get("arguments") or {}
+        rendered = re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: str(p_args[m.group(1)]) if m.group(1) in p_args else m.group(0), p["template"]) if p_args else p["template"]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"description": p["description"], "messages": [{"role": "user", "content": {"type": "text", "text": rendered}}]}}
+
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def serve_mcp_stdio(
+    kernel: Any,
+    *,
+    reader: Optional[IO[bytes]] = None,
+    writer: Optional[IO[bytes]] = None,
+    caller_clearance: Optional[Clearance] = None,
+    progressive_facade: bool = False,
+) -> int:
+    inp = reader if reader is not None else sys.stdin.buffer
+    out = writer if writer is not None else sys.stdout.buffer
+    handled = 0
+    for line in inp:
+        if not line.strip():
+            continue
+        resp = handle_inbound_mcp_jsonrpc(kernel, json.loads(line.decode("utf-8")), caller_clearance=caller_clearance, progressive_facade=progressive_facade)
+        out.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+        out.flush()
+        handled += 1
+    return handled

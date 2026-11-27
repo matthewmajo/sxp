@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sxp"
+version = "0.5.1"
+description = "SXP (Scoped Execution Protocol) — Thin-waist, zero-dependency protocol unifying Agent-to-App (MCP superset), Agent-to-Agent (A2A), and AG-UI with orthogonal privacy and high efficiency."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Matthew Major" }]
+keywords = ["ai-agents", "sxp", "mcp", "a2a", "ag-ui", "multi-agent", "privacy", "security"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/matthewmajo/sxp"
+Repository = "https://github.com/matthewmajo/sxp"
+Issues = "https://github.com/matthewmajo/sxp/issues"
+
+[project.scripts]
+sxp = "sxp.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sxp*"]

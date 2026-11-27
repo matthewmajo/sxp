@@ -1,0 +1,32 @@
+"""Optional bidirectional protocol bridges (MCP, A2A, AG-UI/A2UI, OpenAPI/HTTP, LLM providers)."""
+from .a2a import A2ABridge, wrap_a2a_peer
+from .agui import AGUIBridge
+from .http import wrap_http_endpoint, wrap_openapi_spec
+from .mcp import (
+    McpHttpClient,
+    McpStdioClient,
+    connect_mcp_config,
+    handle_inbound_mcp_jsonrpc,
+    serve_mcp_stdio,
+    wrap_mcp_server,
+    wrap_mcp_tool,
+)
+from .providers import export_tools_anthropic, export_tools_gemini, export_tools_openai
+
+__all__ = [
+    "A2ABridge",
+    "AGUIBridge",
+    "McpHttpClient",
+    "McpStdioClient",
+    "connect_mcp_config",
+    "export_tools_anthropic",
+    "export_tools_gemini",
+    "export_tools_openai",
+    "handle_inbound_mcp_jsonrpc",
+    "serve_mcp_stdio",
+    "wrap_a2a_peer",
+    "wrap_http_endpoint",
+    "wrap_mcp_server",
+    "wrap_mcp_tool",
+    "wrap_openapi_spec",
+]

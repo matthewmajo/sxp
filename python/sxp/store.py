@@ -1,0 +1,525 @@
+"""Content-Addressed Handle Store (REF) with single-pass SHA-256 hashing,
+lazy L1 extraction, synced LRU eviction, ephemeral RAM-only isolation,
+per-REF privacy ACLs, field slicing, L2 chunking, and right-to-erasure purge."""
+from __future__ import annotations
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import json
+import os
+import pathlib
+import re
+import sqlite3
+import tempfile
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from .canonical import canonical_bytes, raw_bytes_hash
+from .privacy import DEFAULT_POLICY, Clearance, DataPolicy
+from .types import Provenance, TaintLevel, now_ms
+
+MAX_L0_PREVIEW_FIELDS = 5
+MAX_L0_TEXT_CHARS = 180
+MAX_L1_SCAN_ITEMS = 50
+MAX_L1_DICT_KEYS = 64
+_VALID_REF_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+@dataclass(slots=True)
+class RefHandle:
+    ref_id: str
+    short_id: str
+    label: str
+    taint: TaintLevel
+    byte_size: int
+    l0_summary: str
+    policy: DataPolicy = field(default_factory=lambda: DEFAULT_POLICY)
+    l0_keys: List[str] = field(default_factory=list)
+    unprojected_fields: List[str] = field(default_factory=list)
+    expires_at_ms: Optional[int] = None
+    provenance: Optional[Provenance] = None
+    created_at_ms: int = field(default_factory=now_ms)
+    anomalies: List[str] = field(default_factory=list)
+
+    def is_expired(self, current_ms: Optional[int] = None) -> bool:
+        t = now_ms() if current_ms is None else current_ms
+        if self.expires_at_ms is not None and t > self.expires_at_ms:
+            return True
+        if self.policy.ttl_ms is not None and t > (self.created_at_ms + self.policy.ttl_ms):
+            return True
+        return False
+
+    def to_metadata(self) -> Dict[str, Any]:
+        return {
+            "ref_id": self.ref_id,
+            "short_id": self.short_id,
+            "label": self.label,
+            "taint": self.taint.value,
+            "byte_size": self.byte_size,
+            "l0_summary": self.l0_summary,
+            "policy": self.policy.to_dict(),
+            "l0_keys": self.l0_keys,
+            "unprojected_fields": self.unprojected_fields,
+            "expires_at_ms": self.expires_at_ms,
+            "provenance": self.provenance.to_dict() if self.provenance else None,
+            "created_at_ms": self.created_at_ms,
+            "anomalies": self.anomalies,
+        }
+
+
+def extract_l0(
+    payload: Any,
+    *,
+    sender_l0_hint: Optional[str] = None,
+    trust_sender_hint: bool = False,
+    schema_keys: Optional[List[str]] = None,
+    pii_fields: Sequence[str] = (),
+) -> Tuple[str, List[str], List[str]]:
+    """O(1) bounded deterministic L0 extraction (zero LLM calls, masks declared PII)."""
+    l0_keys: List[str] = []
+    unprojected_fields: List[str] = []
+    pii_set = set(pii_fields) if pii_fields else ()
+
+    if isinstance(payload, dict):
+        all_keys = list(payload.keys())
+        safe_keys = [k for k in all_keys if k not in pii_set] if pii_set else all_keys
+        if schema_keys:
+            chosen = [k for k in schema_keys if k in payload and k not in pii_set][:MAX_L0_PREVIEW_FIELDS]
+        else:
+            chosen = []
+            for k in safe_keys[:MAX_L1_DICT_KEYS]:
+                v = payload[k]
+                if isinstance(v, (str, int, float, bool)) and (not isinstance(v, str) or len(v) <= 64):
+                    chosen.append(k)
+                    if len(chosen) == MAX_L0_PREVIEW_FIELDS:
+                        break
+            if not chosen:
+                chosen = safe_keys[:MAX_L0_PREVIEW_FIELDS]
+
+        l0_keys = chosen
+        if len(all_keys) > len(chosen):
+            chosen_set = set(chosen)
+            unprojected_fields = [k for k in all_keys if k not in chosen_set]
+
+        parts = []
+        for k in chosen:
+            v = payload[k]
+            if isinstance(v, (dict, list)):
+                v_str = f"<{type(v).__name__}:{len(v)}>"
+            else:
+                s = _CTRL_WS_RE.sub(" ", str(v)).strip()
+                v_str = s if len(s) <= 48 else s[:45] + "..."
+            parts.append(f"{k}={v_str}")
+        auto_summary = f"object({len(all_keys)} keys): " + ", ".join(parts) if parts else f"object({len(all_keys)} keys)"
+    elif isinstance(payload, list):
+        sample = payload[:MAX_L1_SCAN_ITEMS]
+        item_types = sorted({type(x).__name__ for x in sample})
+        sample_keys = sorted(sample[0].keys())[:6] if sample and isinstance(sample[0], dict) else []
+        extra = f", item_keys={sample_keys}" if sample_keys else ""
+        auto_summary = f"list({len(payload)} items, types={item_types}{extra})"
+    elif isinstance(payload, str):
+        clipped = _CTRL_WS_RE.sub(" ", payload[: MAX_L0_TEXT_CHARS + 32]).strip()
+        if len(clipped) > MAX_L0_TEXT_CHARS:
+            clipped = clipped[: MAX_L0_TEXT_CHARS - 3] + "..."
+        auto_summary = f"text({len(payload)} chars): {clipped}"
+    else:
+        auto_summary = f"{type(payload).__name__}: {payload}"
+
+    summary = sender_l0_hint if (trust_sender_hint and sender_l0_hint) else auto_summary
+    return summary, l0_keys, unprojected_fields
+
+
+def build_l1_view(payload: Any, *, pii_fields: Sequence[str] = ()) -> Dict[str, Any]:
+    """Lazily build compact L1 view only when inspect(view='fields') or auto-inline needs it."""
+    pii_set = set(pii_fields) if pii_fields else ()
+    if isinstance(payload, dict):
+        all_keys = list(payload.keys())
+        l1_fields: Dict[str, Any] = {}
+        for k in all_keys[:MAX_L1_DICT_KEYS]:
+            if k in pii_set:
+                l1_fields[k] = "[PII_REDACTED]"
+                continue
+            v = payload[k]
+            if isinstance(v, (int, float, bool, type(None))):
+                l1_fields[k] = v
+            elif isinstance(v, str) and len(v) <= 240:
+                l1_fields[k] = v
+            elif isinstance(v, list) and len(v) <= 5 and all(isinstance(x, (str, int, float, bool, type(None))) for x in v):
+                l1_fields[k] = v
+            else:
+                l1_fields[k] = f"<{type(v).__name__}:{len(v)}>"
+        return {"kind": "object", "key_count": len(all_keys), "keys": all_keys, "fields": l1_fields}
+    if isinstance(payload, list):
+        sample = payload[:MAX_L1_SCAN_ITEMS]
+        item_types = sorted({type(x).__name__ for x in sample})
+        sample_keys = sorted(sample[0].keys())[:6] if sample and isinstance(sample[0], dict) else []
+        return {"kind": "list", "count": len(payload), "item_types": item_types, "sample_keys": sample_keys, "preview_items": payload[:3]}
+    if isinstance(payload, str):
+        return {"kind": "text", "char_count": len(payload), "line_count": payload.count("\n") + 1, "head": payload[:512]}
+    return {"kind": type(payload).__name__, "value": payload}
+
+
+def extract_deterministic_l0_l1(
+    payload: Any,
+    *,
+    sender_l0_hint: Optional[str] = None,
+    trust_sender_hint: bool = False,
+    schema_keys: Optional[List[str]] = None,
+    pii_fields: Sequence[str] = (),
+) -> Tuple[str, List[str], List[str], Dict[str, Any]]:
+    summary, l0_keys, unprojected = extract_l0(
+        payload, sender_l0_hint=sender_l0_hint, trust_sender_hint=trust_sender_hint, schema_keys=schema_keys, pii_fields=pii_fields
+    )
+    return summary, l0_keys, unprojected, build_l1_view(payload, pii_fields=pii_fields)
+
+
+class BlobBackend(Protocol):
+    def put_raw(self, ref_id: str, raw: bytes) -> None: ...
+    def get_raw(self, ref_id: str) -> Optional[bytes]: ...
+    def has(self, ref_id: str) -> bool: ...
+    def delete(self, ref_id: str) -> bool: ...
+
+
+class MemoryBackend:
+    """Bounded LRU zero-copy in-memory store with synced eviction notifications."""
+
+    def __init__(self, *, max_bytes: Optional[int] = None, max_items: Optional[int] = None) -> None:
+        self.max_bytes = max_bytes
+        self.max_items = max_items
+        self._blobs: OrderedDict[str, bytes] = OrderedDict()
+        self._objects: Dict[str, Any] = {}
+        self._current_bytes: int = 0
+        self.evictions: int = 0
+        self._on_evict: Optional[Callable[[str], None]] = None
+
+    def _evict_if_needed(self) -> None:
+        while self._blobs and (
+            (self.max_items is not None and len(self._blobs) > self.max_items)
+            or (self.max_bytes is not None and self._current_bytes > self.max_bytes)
+        ):
+            old_id, old_raw = self._blobs.popitem(last=False)
+            self._current_bytes -= len(old_raw)
+            self._objects.pop(old_id, None)
+            self.evictions += 1
+            if self._on_evict is not None:
+                self._on_evict(old_id)
+
+    def put_object(self, ref_id: str, obj: Any, raw: bytes) -> None:
+        if ref_id in self._blobs:
+            self._blobs.move_to_end(ref_id)
+            return
+        self._blobs[ref_id] = raw
+        self._objects[ref_id] = obj
+        self._current_bytes += len(raw)
+        self._evict_if_needed()
+
+    def get_object(self, ref_id: str) -> Any:
+        if ref_id in self._blobs:
+            self._blobs.move_to_end(ref_id)
+        return self._objects.get(ref_id)
+
+    def put_raw(self, ref_id: str, raw: bytes) -> None:
+        if ref_id in self._blobs:
+            self._blobs.move_to_end(ref_id)
+            return
+        self._blobs[ref_id] = raw
+        self._current_bytes += len(raw)
+        self._evict_if_needed()
+
+    def get_raw(self, ref_id: str) -> Optional[bytes]:
+        raw = self._blobs.get(ref_id)
+        if raw is not None:
+            self._blobs.move_to_end(ref_id)
+        return raw
+
+    def has(self, ref_id: str) -> bool:
+        return ref_id in self._blobs
+
+    def delete(self, ref_id: str) -> bool:
+        raw = self._blobs.pop(ref_id, None)
+        self._objects.pop(ref_id, None)
+        if raw is not None:
+            self._current_bytes -= len(raw)
+            return True
+        return False
+
+    @property
+    def total_bytes(self) -> int:
+        return self._current_bytes
+
+
+class FileBackend:
+    def __init__(self, directory: str | os.PathLike[str] = ".sxp-refs") -> None:
+        self.root = pathlib.Path(directory)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _path_for(self, ref_id: str) -> pathlib.Path:
+        if not isinstance(ref_id, str) or not _VALID_REF_ID_RE.fullmatch(ref_id):
+            raise ValueError(f"Invalid content-addressed ref_id: {ref_id!r}")
+        hex_part = ref_id[7:]
+        shard = self.root / hex_part[:2]
+        shard.mkdir(parents=True, exist_ok=True)
+        return shard / hex_part
+
+    def put_raw(self, ref_id: str, raw: bytes) -> None:
+        target = self._path_for(ref_id)
+        if target.exists():
+            return
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def get_raw(self, ref_id: str) -> Optional[bytes]:
+        target = self._path_for(ref_id)
+        return target.read_bytes() if target.exists() else None
+
+    def has(self, ref_id: str) -> bool:
+        return self._path_for(ref_id).exists()
+
+    def delete(self, ref_id: str) -> bool:
+        target = self._path_for(ref_id)
+        if target.exists():
+            target.unlink()
+            return True
+        return False
+
+
+class SQLiteBackend:
+    def __init__(self, db_path: str | os.PathLike[str] = "sxp.sqlite") -> None:
+        self.db_path = str(db_path)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("CREATE TABLE IF NOT EXISTS refs (ref_id TEXT PRIMARY KEY, raw BLOB NOT NULL)")
+        self._conn.commit()
+
+    def put_raw(self, ref_id: str, raw: bytes) -> None:
+        self._conn.execute("INSERT OR IGNORE INTO refs (ref_id, raw) VALUES (?, ?)", (ref_id, raw))
+        self._conn.commit()
+
+    def get_raw(self, ref_id: str) -> Optional[bytes]:
+        row = self._conn.execute("SELECT raw FROM refs WHERE ref_id = ?", (ref_id,)).fetchone()
+        return bytes(row[0]) if row else None
+
+    def has(self, ref_id: str) -> bool:
+        row = self._conn.execute("SELECT 1 FROM refs WHERE ref_id = ?", (ref_id,)).fetchone()
+        return row is not None
+
+    def delete(self, ref_id: str) -> bool:
+        cur = self._conn.execute("DELETE FROM refs WHERE ref_id = ?", (ref_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+class HandleStore:
+    def __init__(self, backend: Optional[BlobBackend] = None) -> None:
+        self.backend: BlobBackend = backend if backend is not None else MemoryBackend()
+        if isinstance(self.backend, MemoryBackend):
+            self.backend._on_evict = self._drop_index_entry
+        self._ephemeral_ram = MemoryBackend()
+        self._handles: Dict[str, RefHandle] = {}
+        self._short_to_full: Dict[str, str] = {}
+        self._l1_cache: Dict[str, Dict[str, Any]] = {}
+        self._counter = 0
+
+    def _drop_index_entry(self, ref_id: str) -> None:
+        h = self._handles.pop(ref_id, None)
+        if h is not None:
+            self._short_to_full.pop(h.short_id, None)
+        self._l1_cache.pop(ref_id, None)
+
+    def put(
+        self,
+        payload: Any,
+        *,
+        label: str = "artifact",
+        taint: TaintLevel = TaintLevel.TRUSTED_DATA,
+        policy: Optional[DataPolicy] = None,
+        provenance: Optional[Provenance] = None,
+        expires_at_ms: Optional[int] = None,
+        sender_l0_hint: Optional[str] = None,
+        schema_keys: Optional[List[str]] = None,
+        l1_override: Optional[Dict[str, Any]] = None,
+    ) -> RefHandle:
+        eff_policy = DEFAULT_POLICY if policy is None else policy
+        # Single-pass canonical serialization + SHA-256 hash (zero double json.dumps!)
+        raw = canonical_bytes(payload)
+        ref_id = raw_bytes_hash(raw)
+
+        if eff_policy.ephemeral:
+            self._ephemeral_ram.put_object(ref_id, payload, raw)
+        elif isinstance(self.backend, MemoryBackend):
+            self.backend.put_object(ref_id, payload, raw)
+        else:
+            self.backend.put_raw(ref_id, raw)
+
+        trust_hint = taint != TaintLevel.UNTRUSTED_DATA
+        l0_summary, l0_keys, unprojected = extract_l0(
+            payload,
+            sender_l0_hint=sender_l0_hint,
+            trust_sender_hint=trust_hint,
+            schema_keys=schema_keys,
+            pii_fields=eff_policy.pii_fields,
+        )
+
+        anomalies: List[str] = []
+        if unprojected and not (l1_override is not None and trust_hint):
+            anomalies.append(
+                f"{len(unprojected)} unprojected field(s) in L1 ({', '.join(unprojected[:4])}"
+                + ("..." if len(unprojected) > 4 else "")
+                + ")"
+            )
+        if sender_l0_hint and not trust_hint:
+            anomalies.append("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.")
+
+        existing = self._handles.get(ref_id)
+        if existing is not None:
+            short_id = existing.short_id
+        else:
+            self._counter += 1
+            short_id = f"REF#{self._counter}"
+            self._short_to_full[short_id] = ref_id
+
+        handle = RefHandle(
+            ref_id=ref_id,
+            short_id=short_id,
+            label=label,
+            taint=taint,
+            byte_size=len(raw),
+            l0_summary=l0_summary,
+            policy=eff_policy,
+            l0_keys=l0_keys,
+            unprojected_fields=unprojected,
+            expires_at_ms=expires_at_ms,
+            provenance=provenance,
+            anomalies=anomalies,
+        )
+        self._handles[ref_id] = handle
+        if l1_override is not None and trust_hint:
+            self._l1_cache[ref_id] = l1_override
+        else:
+            self._l1_cache.pop(ref_id, None)  # Lazy L1: built on demand only!
+        return handle
+
+    def resolve_id(self, ref_or_short: str) -> str:
+        return self._short_to_full.get(ref_or_short, ref_or_short)
+
+    def get_handle(self, ref_or_short: str) -> Optional[RefHandle]:
+        return self._handles.get(self.resolve_id(ref_or_short))
+
+    def _check_acl(self, ref_id: str, clearance: Optional[Clearance], context_label: str = "reader") -> Optional[RefHandle]:
+        handle = self._handles.get(ref_id)
+        if handle is not None and clearance is not None:
+            clearance.permits(handle.policy, context_label=context_label)
+        return handle
+
+    def inspect(
+        self,
+        ref_or_short: str,
+        view: str = "l0",
+        *,
+        clearance: Optional[Clearance] = None,
+        keys: Optional[List[str]] = None,
+        offset: int = 0,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        ref_id = self.resolve_id(ref_or_short)
+        handle = self._check_acl(ref_id, clearance, context_label=f"inspect({ref_or_short})")
+        norm_view = view.lower()
+
+        if norm_view in ("fields", "l1"):
+            if keys:
+                raw_obj = self.get_l2(ref_id, clearance=clearance)
+                pii_set = set(handle.policy.pii_fields) if handle else ()
+                sliced = {
+                    k: ("[PII_REDACTED]" if k in pii_set else raw_obj[k])
+                    for k in keys
+                    if isinstance(raw_obj, dict) and k in raw_obj
+                }
+                data_out: Any = {"kind": "object_slice", "requested_keys": keys, "fields": sliced}
+            else:
+                l1 = self._l1_cache.get(ref_id)
+                if l1 is None:
+                    raw_obj = self.get_l2(ref_id, clearance=clearance)
+                    l1 = build_l1_view(raw_obj, pii_fields=handle.policy.pii_fields if handle else ())
+                    if handle is not None:
+                        self._l1_cache[ref_id] = l1
+                data_out = l1
+            return {
+                "ref": handle.short_id if handle else ref_id,
+                "ref_id": ref_id,
+                "view": "l1",
+                "taint": handle.taint.value if handle else TaintLevel.UNTRUSTED_DATA.value,
+                "policy": handle.policy.to_dict() if handle else DEFAULT_POLICY.to_dict(),
+                "data": data_out,
+                "provenance": handle.provenance.to_dict() if (handle and handle.provenance) else None,
+            }
+
+        if norm_view in ("raw", "l2"):
+            raw_val = self.get_l2(ref_id, clearance=clearance)
+            if limit is not None or offset > 0:
+                if isinstance(raw_val, list):
+                    end = None if limit is None else offset + limit
+                    return {"ref": handle.short_id if handle else ref_id, "ref_id": ref_id, "view": "l2_chunk", "offset": offset, "total_items": len(raw_val), "data": raw_val[offset:end]}
+                if isinstance(raw_val, str):
+                    end = None if limit is None else offset + limit
+                    return {"ref": handle.short_id if handle else ref_id, "ref_id": ref_id, "view": "l2_chunk", "offset": offset, "total_chars": len(raw_val), "data": raw_val[offset:end]}
+            return {
+                "ref": handle.short_id if handle else ref_id,
+                "ref_id": ref_id,
+                "view": "l2",
+                "taint": handle.taint.value if handle else TaintLevel.UNTRUSTED_DATA.value,
+                "policy": handle.policy.to_dict() if handle else DEFAULT_POLICY.to_dict(),
+                "data": raw_val,
+            }
+
+        if handle is None:
+            raw_obj = self.get_l2(ref_id, clearance=clearance)
+            summary, _, _ = extract_l0(raw_obj)
+            return {"ref_id": ref_id, "view": "l0", "summary": summary}
+        return {"view": "l0", **handle.to_metadata()}
+
+    def get_l2(self, ref_or_short: str, *, clearance: Optional[Clearance] = None) -> Any:
+        ref_id = self.resolve_id(ref_or_short)
+        self._check_acl(ref_id, clearance, context_label=f"read({ref_or_short})")
+        if self._ephemeral_ram.has(ref_id):
+            obj = self._ephemeral_ram.get_object(ref_id)
+            if obj is not None:
+                return obj
+            raw_eph = self._ephemeral_ram.get_raw(ref_id)
+            assert raw_eph is not None
+            return json.loads(raw_eph.decode("utf-8"))
+        if isinstance(self.backend, MemoryBackend):
+            obj = self.backend.get_object(ref_id)
+            if obj is not None:
+                return obj
+        raw = self.backend.get_raw(ref_id)
+        if raw is None:
+            raise KeyError(f"REF not found in store: {ref_id}")
+        return json.loads(raw.decode("utf-8"))
+
+    def purge(self, ref_or_short: str) -> bool:
+        ref_id = self.resolve_id(ref_or_short)
+        existed = ref_id in self._handles
+        self._drop_index_entry(ref_id)
+        d1 = self._ephemeral_ram.delete(ref_id)
+        d2 = self.backend.delete(ref_id)
+        return bool(existed or d1 or d2)
+
+    def sweep_expired(self, current_ms: Optional[int] = None) -> List[str]:
+        t = now_ms() if current_ms is None else current_ms
+        expired = [rid for rid, h in list(self._handles.items()) if h.is_expired(t)]
+        for rid in expired:
+            self.purge(rid)
+        return expired
+
+    def all_handles(self, *, include_ephemeral: bool = True) -> List[RefHandle]:
+        if include_ephemeral:
+            return list(self._handles.values())
+        return [h for h in self._handles.values() if not h.policy.ephemeral]

@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sxp.dev/schema/envelope.schema.json",
+  "title": "SXP Core Envelope v0.5",
+  "type": "object",
+  "required": [
+    "id",
+    "causal_parent",
+    "capability",
+    "budget",
+    "effect",
+    "profile",
+    "payload"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "causal_parent": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "capability": {
+      "type": "object",
+      "required": [
+        "taint",
+        "allowed_actions",
+        "max_effect"
+      ],
+      "properties": {
+        "token_id": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "taint": {
+          "type": "string",
+          "enum": [
+            "instruction",
+            "trusted_data",
+            "untrusted_data"
+          ]
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_effect": {
+          "type": "string",
+          "enum": [
+            "read",
+            "idempotent",
+            "soft_hold",
+            "best_effort_undo",
+            "unverified_write",
+            "irreversible"
+          ]
+        },
+        "expires_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signature": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credential_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Opaque vault/keychain handle resolved strictly at the transport edge (never secret material)."
+        },
+        "credential_scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Attenuated OAuth/API scopes authorized for credential_ref."
+        },
+        "clearance": {
+          "type": "object",
+          "properties": {
+            "max_classification": {
+              "type": "string",
+              "enum": [
+                "public",
+                "internal",
+                "confidential",
+                "restricted"
+              ]
+            },
+            "allowed_residencies": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "allowed_purposes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "wall_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cost_micros": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "depth": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reserve_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.5
+        }
+      }
+    },
+    "effect": {
+      "type": "string",
+      "enum": [
+        "read",
+        "idempotent",
+        "soft_hold",
+        "best_effort_undo",
+        "unverified_write",
+        "irreversible"
+      ]
+    },
+    "rails": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "provenance": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "profile": {
+      "type": "object",
+      "required": [
+        "active"
+      ],
+      "properties": {
+        "active": {
+          "type": "string"
+        },
+        "supported": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "payload": {
+      "type": "object"
+    }
+  }
+}

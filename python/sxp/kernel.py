@@ -1,0 +1,908 @@
+"""The Thin-Waist SXP AgentKernel (v0.5) — Sync & Async, 3 Projection Modes,
+Orthogonal Integrity + Confidentiality, & Trust-Boundary Elision."""
+from __future__ import annotations
+from dataclasses import dataclass, field
+import inspect as py_inspect
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from .apps import AppConnector, ElicitationNeeded
+from .budget import Budget, BudgetAccount
+from .dag import CausalDAG
+from .effects import EffectCoordinator
+from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule, Reducer, VerifiedSpan
+from .projection import (
+    CognitiveProjector,
+    build_flat_tool_schemas,
+    build_native_tool_schemas,
+    flatten_tool_name,
+    select_relevant_targets,
+)
+from .realtime import CORE_PROFILE, ElicitationRequest, RealtimeControlPlane, enforce_invariant_dominance
+from .security import Capability, CredentialVault, HardRail, evaluate_hard_rails
+from .store import BlobBackend, HandleStore, RefHandle
+from .types import (
+    CoreEnvelope,
+    DataClassification,
+    EffectClass,
+    ProfileDescriptor,
+    Provenance,
+    ProvenanceRoot,
+    SXPError,
+    TaintLevel,
+    WrappedResult,
+)
+
+
+@dataclass(slots=True)
+class TargetSpec:
+    name: str
+    fn: Callable[..., Any]
+    effect: EffectClass = EffectClass.READ
+    untrusted: bool = False
+    external_egress: bool = False
+    cross_boundary: bool = False
+    description: str = ""
+    input_schema: Dict[str, Any] = field(default_factory=lambda: {"type": "object"})
+    state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None
+    preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None
+    undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None
+    schema_keys: Optional[List[str]] = None
+    app_id: Optional[str] = None
+    required_scopes: List[str] = field(default_factory=list)
+    requires_human_approval: bool = False
+    hidden_from_flat_prefix: bool = False
+    sink_clearance: Clearance = field(default_factory=lambda: DEFAULT_CLEARANCE)
+    output_policy: DataPolicy = field(default_factory=lambda: DEFAULT_POLICY)
+    declared_purpose: Optional[str] = None
+    auto_reducer: Optional[Reducer] = None
+    auto_reducer_extractor: Optional[Callable[[Any], Any]] = None
+    auto_reducer_spans: bool = False
+    auto_reducer_text_selector: Optional[Callable[[Any], str]] = None
+    _accepts_credential: bool = False
+
+    def __post_init__(self) -> None:
+        try:
+            self._accepts_credential = "credential" in py_inspect.signature(self.fn).parameters
+        except (TypeError, ValueError):
+            self._accepts_credential = False
+
+    @property
+    def supports_preview(self) -> bool:
+        return self.state_snapshot_fn is not None or self.effect.is_mutating
+
+
+class AgentKernel:
+    """Embeddable, zero-dependency SXP kernel.
+
+    Modes:
+    - `standard`: Frontier/unseen models (3 meta-tools, cached 4-line orientation, L0 catalogs)
+    - `compact`: Token-minimized frontier/trained models (3 meta-tools, zero orientation)
+    - `flat`: Small (1B-8B) & System 1 models (top-K direct flat tools, 512B auto-inline, atomic SOFT_HOLD)
+    """
+
+    def __init__(
+        self,
+        *,
+        agent_id: str = "root-agent",
+        substrate: str = "local-runtime",
+        mode: str = "standard",
+        backend: Optional[BlobBackend] = None,
+        budget: Optional[Budget] = None,
+        capability: Optional[Capability] = None,
+        rails: Optional[List[HardRail]] = None,
+        vault: Optional[CredentialVault] = None,
+        substrate_clearance: Optional[Clearance] = None,
+        signing_secret: Optional[bytes] = None,
+        inline_max_bytes: Optional[int] = None,
+        include_orientation: Optional[bool] = None,
+        auto_commit_within_rails: Optional[bool] = None,
+        tool_router: Optional[Callable[[str, List[Dict[str, Any]], int], List[str]]] = None,
+        max_dag_nodes: Optional[int] = None,
+    ) -> None:
+        self.agent_id = agent_id
+        self.substrate = substrate
+        self.substrate_clearance = substrate_clearance if substrate_clearance is not None else DEFAULT_CLEARANCE
+        self.store = HandleStore(backend=backend)
+        self.budget = BudgetAccount(limit=budget or Budget(wall_ms=60_000, tokens=32_000, depth=6))
+        self.capability = capability or Capability(
+            allowed_actions={"*"},
+            allowed_scopes={"*"},
+            max_effect=EffectClass.IRREVERSIBLE,
+            taint=TaintLevel.INSTRUCTION,
+            subject=agent_id,
+        )
+        self.rails: List[HardRail] = list(rails or [])
+        self.vault = vault if vault is not None else CredentialVault()
+        self.signing_secret = signing_secret
+        self.effects = EffectCoordinator()
+        self.dag = CausalDAG(max_nodes=max_dag_nodes)
+        self.realtime = RealtimeControlPlane()
+        self.projector = CognitiveProjector(
+            mode=mode,
+            inline_max_bytes=inline_max_bytes,
+            include_orientation=include_orientation,
+        )
+        self.auto_commit_within_rails = (self.projector.mode == "flat") if auto_commit_within_rails is None else bool(auto_commit_within_rails)
+        self.tool_router = tool_router
+        self.supported_profiles = [CORE_PROFILE]
+
+        self.targets: Dict[str, TargetSpec] = {}
+        self._flat_to_target: Dict[str, str] = {}
+        self.apps: Dict[str, AppConnector] = {}
+        self.prompts: Dict[str, Dict[str, Any]] = {}
+        self._app_catalog_refs: Dict[str, RefHandle] = {}
+        self._resource_index: Dict[str, AppConnector] = {}
+
+        self.active_branch: str = "main"
+        self._branch_capabilities: Dict[str, Capability] = {"main": self.capability}
+        self._branch_policies: Dict[str, DataPolicy] = {"main": DataPolicy(classification=DataClassification.PUBLIC)}
+        self._pending_turn_handles: List[RefHandle] = []
+        self._pending_warnings: List[str] = []
+        self._rail_totals: Dict[str, float] = {}
+        self._cached_prefix: Optional[str] = None
+        self._quarantine_seq: int = 0
+
+    def _invalidate_prefix_cache(self) -> None:
+        self._cached_prefix = None
+
+    # ------------------------------------------------------------------
+    # Tool, Prompt, & Native App Registration
+    # ------------------------------------------------------------------
+
+    def register_tool(
+        self,
+        name_or_spec: str | Dict[str, Any],
+        fn: Optional[Callable[..., Any]] = None,
+        *,
+        effect: EffectClass = EffectClass.READ,
+        description: str = "",
+        input_schema: Optional[Dict[str, Any]] = None,
+        untrusted: bool = False,
+        external_egress: bool = False,
+        cross_boundary: bool = False,
+        state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None,
+        undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
+        schema_keys: Optional[List[str]] = None,
+        app_id: Optional[str] = None,
+        required_scopes: Optional[List[str]] = None,
+        requires_human_approval: bool = False,
+        hidden_from_flat_prefix: bool = False,
+        sink_clearance: Optional[Clearance] = None,
+        output_policy: Optional[DataPolicy] = None,
+        declared_purpose: Optional[str] = None,
+        auto_reducer: Optional[Reducer] = None,
+        auto_reducer_extractor: Optional[Callable[[Any], Any]] = None,
+        auto_reducer_spans: bool = False,
+        auto_reducer_text_selector: Optional[Callable[[Any], str]] = None,
+    ) -> None:
+        if isinstance(name_or_spec, dict):
+            s = name_or_spec
+            self.register_tool(
+                s["name"],
+                s["fn"],
+                effect=s.get("effect", EffectClass.READ),
+                description=s.get("description", ""),
+                input_schema=s.get("input_schema"),
+                untrusted=s.get("untrusted", True),
+                external_egress=s.get("external_egress", False),
+                cross_boundary=True,
+                sink_clearance=s.get("sink_clearance"),
+                output_policy=s.get("output_policy"),
+                declared_purpose=s.get("declared_purpose"),
+            )
+            return
+        if fn is None:
+            raise ValueError("fn is required when registering a tool by name.")
+
+        spec = TargetSpec(
+            name=name_or_spec,
+            fn=fn,
+            effect=effect,
+            untrusted=untrusted,
+            external_egress=external_egress,
+            cross_boundary=cross_boundary,
+            description=description,
+            input_schema=input_schema or {"type": "object"},
+            state_snapshot_fn=state_snapshot_fn,
+            preview_summary_fn=preview_summary_fn,
+            undo_factory=undo_factory,
+            schema_keys=schema_keys,
+            app_id=app_id,
+            required_scopes=list(required_scopes or []),
+            requires_human_approval=requires_human_approval,
+            hidden_from_flat_prefix=hidden_from_flat_prefix,
+            sink_clearance=sink_clearance if sink_clearance is not None else DEFAULT_CLEARANCE,
+            output_policy=output_policy if output_policy is not None else DEFAULT_POLICY,
+            declared_purpose=declared_purpose,
+            auto_reducer=auto_reducer,
+            auto_reducer_extractor=auto_reducer_extractor,
+            auto_reducer_spans=auto_reducer_spans,
+            auto_reducer_text_selector=auto_reducer_text_selector,
+        )
+        self.targets[name_or_spec] = spec
+        self._flat_to_target[flatten_tool_name(name_or_spec)] = name_or_spec
+        self._invalidate_prefix_cache()
+
+    def register_prompt(self, name: str, template: str, *, description: str = "", arguments: Optional[List[Dict[str, Any]]] = None) -> None:
+        self.prompts[name] = {"name": name, "template": template, "description": description, "arguments": list(arguments or [])}
+
+    def connect_app(self, connector: AppConnector) -> RefHandle:
+        self.apps[connector.app_id] = connector
+        catalog_handle = self.store.put(
+            connector.manifest_l2(),
+            label=f"app:{connector.app_id}",
+            taint=TaintLevel.TRUSTED_DATA,
+            policy=DataPolicy(classification=DataClassification.PUBLIC),
+            sender_l0_hint=connector.l0_catalog_summary(),
+            l1_override=connector.manifest_l1(),
+        )
+        self._app_catalog_refs[connector.app_id] = catalog_handle
+
+        for action in connector.actions.values():
+            self.register_tool(
+                f"{connector.app_id}.{action.name}",
+                action.fn,
+                effect=action.effect,
+                untrusted=action.untrusted,
+                external_egress=action.external_egress,
+                cross_boundary=connector.cross_boundary,
+                description=action.description,
+                input_schema=action.input_schema,
+                state_snapshot_fn=action.state_snapshot_fn,
+                preview_summary_fn=action.preview_summary_fn,
+                undo_factory=action.undo_factory,
+                app_id=connector.app_id,
+                required_scopes=action.required_scopes,
+                requires_human_approval=action.requires_human_approval,
+                hidden_from_flat_prefix=True,
+                sink_clearance=action.sink_clearance,
+                output_policy=action.output_policy,
+            )
+
+        for uri in connector.resources:
+            self._resource_index[uri] = connector
+        connector.on_resource_changed(self.notify_resource_changed)
+        self._invalidate_prefix_cache()
+        return catalog_handle
+
+    # ------------------------------------------------------------------
+    # Native App Resources, Live Leases, & Elicitation
+    # ------------------------------------------------------------------
+
+    def read_resource(self, uri: str, *, subscribe: bool = False, ttl_ms: int = 60_000, current_ms: Optional[int] = None) -> Dict[str, Any]:
+        connector = self._resource_index.get(uri)
+        if connector is None:
+            raise SXPError("UNKNOWN_RESOURCE", f"Resource URI '{uri}' not found.", f"Available: {sorted(self._resource_index.keys())}.")
+        res_spec = connector.resources[uri]
+        branch = self.active_branch
+        cap = self._branch_capabilities[branch]
+        cap.clearance.permits(res_spec.data_policy, context_label=f"branch:{branch}")
+
+        if res_spec.required_scopes:
+            self.vault.resolve_for_transport(cap, app_id=connector.app_id, required_scopes=res_spec.required_scopes, current_ms=current_ms)
+
+        data = res_spec.read_fn()
+        taint = TaintLevel.UNTRUSTED_DATA if res_spec.untrusted else TaintLevel.TRUSTED_DATA
+        if taint == TaintLevel.UNTRUSTED_DATA:
+            self._branch_capabilities[branch] = cap.shed_for_taint()
+        self._branch_policies[branch] = self._branch_policies[branch].merge_watermark(res_spec.data_policy)
+
+        handle = self.store.put(data, label=uri, taint=taint, policy=res_spec.data_policy, provenance=connector.resource_provenance(uri, data))
+        self._pending_turn_handles.append(handle)
+        node = self.dag.append(branch=branch, kind="call", summary=f"resource:{uri} -> {handle.short_id}", ref_ids=[handle.ref_id], tainted=(taint == TaintLevel.UNTRUSTED_DATA))
+
+        lease = None
+        if subscribe:
+            if not res_spec.subscribable:
+                raise SXPError("RESOURCE_NOT_SUBSCRIBABLE", f"Resource '{uri}' does not support live subscriptions.")
+            lease = self.realtime.register_lease(predicate_key=f"resource:{uri}", expected_value=data, causal_node_id=node.node_id, ttl_ms=ttl_ms, current_ms=current_ms)
+        return {"uri": uri, "handle": handle, "node": node, "lease": lease}
+
+    def notify_resource_changed(self, uri: str, new_value: Any) -> List[Dict[str, Any]]:
+        invalidations = self.realtime.observe_world_change(f"resource:{uri}", new_value, dag_descendants_fn=self.dag.descendants)
+        if invalidations:
+            total_nodes = sum(len(inv["affected_nodes"]) for inv in invalidations)
+            self._pending_warnings.append(f"Live resource '{uri}' changed; invalidated {total_nodes} dependent causal node(s). Re-read before acting.")
+        return invalidations
+
+    def resolve_elicitation(self, elicit_id: str, response: Optional[Dict[str, Any]], *, declined: bool = False, current_ms: Optional[int] = None) -> Dict[str, Any]:
+        req = self.realtime.resolve_elicitation(elicit_id, response, declined=declined, current_ms=current_ms)
+        handle = None
+        if req.status == "resolved" and req.response is not None:
+            handle = self.store.put(req.response, label=f"elicit:{req.source_id}", taint=TaintLevel.TRUSTED_DATA)
+            self._pending_turn_handles.append(handle)
+        return {"request": req, "handle": handle}
+
+    def approve_preview(self, confirm_token: str, approver: str = "user") -> Any:
+        return self.effects.approve_lease(confirm_token, approver=approver)
+
+    # ------------------------------------------------------------------
+    # Unified Boundary Reducers (Extract, Spans, Redact, Attest)
+    # ------------------------------------------------------------------
+
+    def reduce(
+        self,
+        ref_or_short: str,
+        *,
+        reducer: Reducer,
+        extractor: Callable[[Any], Any],
+        spans: bool = False,
+        text_selector: Optional[Callable[[Any], str]] = None,
+        label: str = "reduced_fields",
+    ) -> RefHandle | Tuple[RefHandle, List[VerifiedSpan]]:
+        cap = self._branch_capabilities[self.active_branch]
+        src = self.store.get_handle(ref_or_short)
+        raw = self.store.get_l2(ref_or_short, clearance=cap.clearance)
+        if spans:
+            txt = text_selector(raw) if text_selector is not None else (raw if isinstance(raw, str) else str(raw))
+            sanitized, vspans = reducer.extract_spans(txt, extractor)
+            h = self.store.put(sanitized, label=label, taint=TaintLevel.TRUSTED_DATA, policy=src.policy if src else DEFAULT_POLICY, provenance=src.provenance if src else None)
+            self._pending_turn_handles.append(h)
+            return h, vspans
+        sanitized = reducer.extract(raw, extractor)
+        h = self.store.put(sanitized, label=label, taint=TaintLevel.TRUSTED_DATA, policy=src.policy if src else DEFAULT_POLICY, provenance=src.provenance if src else None)
+        self._pending_turn_handles.append(h)
+        return h
+
+    def redact(self, ref_or_short: str, *, reducer: Reducer, label: str = "redacted_data") -> RefHandle:
+        cap = self._branch_capabilities[self.active_branch]
+        src = self.store.get_handle(ref_or_short)
+        raw = self.store.get_l2(ref_or_short, clearance=cap.clearance)
+        cleaned, new_policy = reducer.redact(raw, source_policy=src.policy if src else None)
+        h = self.store.put(cleaned, label=label, taint=src.taint if src else TaintLevel.TRUSTED_DATA, policy=new_policy, provenance=src.provenance if src else None)
+        self._pending_turn_handles.append(h)
+        return h
+
+    def attest(self, ref_or_short: str, *, predicate_name: str, predicate_fn: Callable[[Any], bool], label: Optional[str] = None) -> RefHandle:
+        cap = self._branch_capabilities[self.active_branch]
+        src = self.store.get_handle(ref_or_short)
+        raw = self.store.get_l2(ref_or_short, clearance=cap.clearance)
+        att = Reducer.attest(raw, predicate_name=predicate_name, predicate_fn=predicate_fn, signing_secret=self.signing_secret)
+        h = self.store.put(att, label=label or f"attest:{predicate_name}", taint=TaintLevel.TRUSTED_DATA, policy=DataPolicy(classification=DataClassification.PUBLIC), provenance=src.provenance if src else None)
+        self._pending_turn_handles.append(h)
+        return h
+
+    # ------------------------------------------------------------------
+    # Internal MAS Spawning & Zero-Copy System 1 -> System 2 Escalation
+    # ------------------------------------------------------------------
+
+    def spawn_internal_agent(
+        self,
+        agent_id: str,
+        *,
+        allowed_actions: Optional[List[str]] = None,
+        max_effect: Optional[EffectClass] = None,
+        credential_scopes: Optional[List[str]] = None,
+        drop_credentials: bool = False,
+        clearance: Optional[Clearance] = None,
+        substrate_clearance: Optional[Clearance] = None,
+        mode: Optional[str] = None,
+        budget_fraction: float = 0.25,
+        share_budget: bool = True,
+    ) -> "AgentKernel":
+        parent_cap = self._branch_capabilities[self.active_branch]
+        child_cap = parent_cap.attenuate(
+            allowed_actions=allowed_actions,
+            max_effect=max_effect,
+            credential_ref=None if drop_credentials else parent_cap.credential_ref,
+            credential_scopes=credential_scopes,
+            clearance=clearance,
+            subject=agent_id,
+        )
+        child = AgentKernel(
+            agent_id=agent_id,
+            substrate=self.substrate,
+            mode=mode or self.projector.mode,
+            backend=self.store.backend,
+            capability=child_cap,
+            rails=list(self.rails),
+            vault=self.vault,
+            substrate_clearance=substrate_clearance or child_cap.clearance,
+            signing_secret=self.signing_secret,
+            tool_router=self.tool_router,
+        )
+        child.store = self.store
+        child.budget = self.budget if share_budget else self.budget.lease_tranche(fraction=budget_fraction)
+        child.dag = self.dag
+        child.effects = self.effects
+        child.realtime = self.realtime
+        child.apps = self.apps
+        child.prompts = self.prompts
+        child._app_catalog_refs = self._app_catalog_refs
+        child._resource_index = self._resource_index
+        child._rail_totals = self._rail_totals  # Prevent cross-agent salami splitting!
+        # Inherit parent active branch confidentiality watermark & taint (no laundering via child agents!)
+        child._branch_policies["main"] = self._branch_policies[self.active_branch]
+        if self.dag.branch_taint.get(self.active_branch, False) and child_cap.taint != TaintLevel.UNTRUSTED_DATA:
+            child._branch_capabilities["main"] = child_cap.shed_for_taint()
+        return child
+
+    def spawn_system2_escalation(
+        self,
+        agent_id: str = "system2-planner",
+        *,
+        substrate: str = "frontier-llm",
+        mode: str = "standard",
+        substrate_clearance: Optional[Clearance] = None,
+        share_budget: bool = True,
+    ) -> "AgentKernel":
+        if mode == "flat":
+            raise ValueError("System 2 escalation should use 'standard' or 'compact' mode.")
+        branch = self.active_branch
+        sys2 = AgentKernel(
+            agent_id=agent_id,
+            substrate=substrate,
+            mode=mode,
+            backend=self.store.backend,
+            capability=self._branch_capabilities[branch],
+            rails=list(self.rails),
+            vault=self.vault,
+            substrate_clearance=substrate_clearance or self.substrate_clearance,
+            signing_secret=self.signing_secret,
+            inline_max_bytes=0,
+            auto_commit_within_rails=False,
+        )
+        sys2.store = self.store
+        sys2.budget = self.budget if share_budget else self.budget.lease_tranche(fraction=0.5)
+        sys2.dag = self.dag
+        sys2.effects = self.effects
+        sys2.realtime = self.realtime
+        sys2.targets = dict(self.targets)
+        sys2._flat_to_target = dict(self._flat_to_target)
+        sys2.apps = self.apps
+        sys2.prompts = self.prompts
+        sys2._app_catalog_refs = self._app_catalog_refs
+        sys2._resource_index = self._resource_index
+        sys2.active_branch = branch
+        sys2._branch_capabilities = dict(self._branch_capabilities)
+        sys2._branch_policies = dict(self._branch_policies)
+        sys2._rail_totals = self._rail_totals
+        return sys2
+
+    # ------------------------------------------------------------------
+    # Guarded Call Boundary (Sync `call` & Async `acall` share pre/post hooks)
+    # ------------------------------------------------------------------
+
+    def _rail_requires_human_approval(self, effect: EffectClass) -> bool:
+        for rail in self.rails:
+            if rail.kind == "require_human_approval" and effect.rank >= int(rail.params.get("min_effect_rank", EffectClass.IRREVERSIBLE.rank)):
+                return True
+        return False
+
+    def _can_auto_commit_bounded(self, spec: TargetSpec, branch_tainted: bool) -> bool:
+        return (
+            self.auto_commit_within_rails
+            and spec.effect == EffectClass.SOFT_HOLD
+            and spec.undo_factory is not None
+            and not spec.requires_human_approval
+            and not self._rail_requires_human_approval(spec.effect)
+            and not branch_tainted
+        )
+
+    def _preflight(
+        self,
+        target: str,
+        args: Dict[str, Any],
+        *,
+        preview: bool,
+        confirm_token: Optional[str],
+        scope: Optional[str],
+        tokens_cost: int,
+        cost_micros: int,
+        teardown: bool,
+        inbound_taint: Optional[TaintLevel],
+        profile_payload: Optional[Dict[str, Any]],
+        current_ms: Optional[int],
+    ) -> Tuple[TargetSpec, str, Capability, DataPolicy, Any, bool, Dict[str, float]]:
+        spec = self.targets.get(target)
+        if spec is None:
+            raise SXPError("UNKNOWN_TARGET", f"Target '{target}' is not registered.", f"Available: {sorted(self.targets.keys())}.")
+        if profile_payload:
+            enforce_invariant_dominance(profile_payload)
+
+        branch = self.active_branch
+        cap = self._branch_capabilities[branch]
+        if inbound_taint == TaintLevel.UNTRUSTED_DATA and cap.taint != TaintLevel.UNTRUSTED_DATA:
+            cap = cap.shed_for_taint()
+            self._branch_capabilities[branch] = cap
+            self.dag.branch_taint[branch] = True
+
+        branch_tainted = self.dag.branch_taint.get(branch, False) or (cap.taint == TaintLevel.UNTRUSTED_DATA)
+        self.budget.check_and_consume(tokens=tokens_cost, cost_micros=cost_micros, depth_delta=0, teardown=teardown, current_ms=current_ms)
+        cap.permits(target, EffectClass.READ if preview else spec.effect, scope=scope, current_ms=current_ms)
+
+        if spec.cross_boundary and self.signing_secret is not None:
+            if cap.signature is None:
+                cap.sign(self.signing_secret)
+            elif not cap.verify(self.signing_secret):
+                raise SXPError("INVALID_SIGNATURE", "Capability signature failed verification.")
+
+        branch_policy = self._branch_policies[branch]
+        if spec.cross_boundary or spec.external_egress or spec.sink_clearance != DEFAULT_CLEARANCE:
+            spec.sink_clearance.permits(branch_policy, context_label=f"target '{target}'", declared_purpose=spec.declared_purpose)
+        if cap.clearance != DEFAULT_CLEARANCE:
+            cap.clearance.permits(spec.output_policy, context_label=f"branch:{branch}")
+
+        rail_increments = evaluate_hard_rails(
+            self.rails,
+            action=target,
+            args=args,
+            effect=spec.effect,
+            branch_tainted=branch_tainted,
+            is_preview=preview,
+            has_confirm_token=bool(confirm_token),
+            is_external_egress=spec.external_egress,
+            cumulative_totals=self._rail_totals,
+        )
+
+        resolved_cred = (
+            self.vault.resolve_for_transport(cap, app_id=spec.app_id or target, required_scopes=spec.required_scopes, current_ms=current_ms)
+            if spec.required_scopes
+            else None
+        )
+        return spec, branch, cap, branch_policy, resolved_cred, branch_tainted, rail_increments
+
+    def _run_preview(
+        self,
+        spec: TargetSpec,
+        args: Dict[str, Any],
+        *,
+        branch: str,
+        cap: Capability,
+        branch_policy: DataPolicy,
+        branch_tainted: bool,
+        current_ms: Optional[int],
+        suppress: bool,
+    ) -> Dict[str, Any]:
+        state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
+        if spec.preview_summary_fn:
+            impact = spec.preview_summary_fn(args, state_obj)
+        elif spec.effect == EffectClass.UNVERIFIED_WRITE:
+            impact = f"Synthetic gate for legacy {spec.name}({args}) — {spec.effect.value}, no remote undo."
+        else:
+            impact = f"Preview {spec.name}({args}) with effect {spec.effect.value}."
+        needs_human = spec.requires_human_approval or self._rail_requires_human_approval(spec.effect)
+        lease = self.effects.create_preview_lease(
+            action=spec.name, args=args, current_state=state_obj, impact_summary=impact,
+            effect=spec.effect, requires_human_approval=needs_human,
+            bound_subject=cap.subject, bound_branch=branch, current_ms=current_ms,
+        )
+        # Inherit branch sensitivity watermark & taint so previews never launder secrets or tainted args!
+        prev_taint = TaintLevel.UNTRUSTED_DATA if branch_tainted else TaintLevel.TRUSTED_DATA
+        handle = self.store.put(lease.to_public_dict(), label=f"preview:{spec.name}", taint=prev_taint, policy=branch_policy)
+        if not suppress:
+            self._pending_turn_handles.append(handle)
+            if needs_human:
+                self._pending_warnings.append(f"Action '{spec.name}' paused for human approval (confirm_token={lease.confirm_token}): {impact}")
+        return {"preview": True, "paused_for_human": needs_human, "lease": lease, "handle": handle}
+
+    def _postflight(
+        self,
+        spec: TargetSpec,
+        args: Dict[str, Any],
+        raw_result: Any,
+        *,
+        branch: str,
+        cap: Capability,
+        branch_policy: DataPolicy,
+        sender_l0_hint: Optional[str],
+    ) -> Dict[str, Any]:
+        explicit_prov: Optional[Provenance] = None
+        if isinstance(raw_result, WrappedResult):
+            explicit_prov = raw_result.provenance
+            data = raw_result.data
+        else:
+            data = raw_result
+
+        compensate_handle = (
+            self.effects.register_compensation(action=spec.name, effect=spec.effect, undo_fn=spec.undo_factory(args, data))
+            if spec.undo_factory is not None
+            else None
+        )
+
+        # Auto-quarantined untrusted reduction (raw attacker prose never enters main context!)
+        verified_spans: Optional[List[VerifiedSpan]] = None
+        if spec.untrusted and spec.auto_reducer is not None and spec.auto_reducer_extractor is not None:
+            self._quarantine_seq += 1
+            q_branch = f"_q_{self._quarantine_seq}"
+            raw_h = self.store.put(data, label=f"quarantined:{spec.name}", taint=TaintLevel.UNTRUSTED_DATA, policy=spec.output_policy, provenance=explicit_prov)
+            self.dag.fork(branch, q_branch, reason=f"Quarantine '{spec.name}'")
+            self.dag.append(branch=q_branch, kind="call", summary=f"quarantined:{spec.name} -> {raw_h.short_id}", ref_ids=[raw_h.ref_id], tainted=True)
+            if spec.auto_reducer_spans:
+                src_text = spec.auto_reducer_text_selector(data) if spec.auto_reducer_text_selector else (data if isinstance(data, str) else str(data))
+                data, verified_spans = spec.auto_reducer.extract_spans(src_text, spec.auto_reducer_extractor)
+            else:
+                data = spec.auto_reducer.extract(data, spec.auto_reducer_extractor)
+            result_taint = TaintLevel.TRUSTED_DATA
+        else:
+            result_taint = TaintLevel.UNTRUSTED_DATA if spec.untrusted else TaintLevel.TRUSTED_DATA
+            if result_taint == TaintLevel.UNTRUSTED_DATA:
+                self._branch_capabilities[branch] = cap.shed_for_taint()
+
+        if spec.output_policy != branch_policy:
+            self._branch_policies[branch] = branch_policy.merge_watermark(spec.output_policy)
+
+        # Single-pass put(): reuse handle.ref_id directly for local provenance (zero extra SHA-256!)
+        handle = self.store.put(
+            data,
+            label=spec.name,
+            taint=result_taint,
+            policy=spec.output_policy,
+            provenance=explicit_prov,
+            sender_l0_hint=sender_l0_hint,
+            schema_keys=spec.schema_keys,
+        )
+        if explicit_prov is None:
+            origin = f"app://{spec.app_id}/{spec.name}" if spec.app_id else f"local://{self.agent_id}/{spec.name}"
+            explicit_prov = Provenance(
+                roots=[ProvenanceRoot(hash=handle.ref_id, origin=origin, substrate=self.substrate, verified=not spec.untrusted)],
+                substrate=self.substrate,
+            )
+            handle.provenance = explicit_prov
+
+        self._pending_turn_handles.append(handle)
+        parent_node_id = self.dag.branches.get(branch)
+        node = self.dag.append(
+            branch=branch,
+            kind="call",
+            summary=f"{spec.name} -> {handle.short_id}",
+            ref_ids=[handle.ref_id],
+            tainted=(result_taint == TaintLevel.UNTRUSTED_DATA),
+            metadata={"target": spec.name, "effect": spec.effect.value, "compensate_handle": compensate_handle},
+            merkle=spec.cross_boundary,
+        )
+
+        envelope: Optional[CoreEnvelope] = None
+        if spec.cross_boundary:
+            envelope = CoreEnvelope(
+                causal_parent=parent_node_id,
+                capability=cap.to_dict(),
+                budget=self.budget.limit.to_dict(),
+                effect=spec.effect,
+                rails=[r.to_dict() for r in self.rails],
+                provenance=explicit_prov,
+                profile=ProfileDescriptor(active=CORE_PROFILE, supported=self.supported_profiles),
+                payload={"target": spec.name, "args": args, "result_ref": handle.ref_id},
+            )
+
+        out: Dict[str, Any] = {
+            "preview": False,
+            "paused_for_elicitation": False,
+            "handle": handle,
+            "node": node,
+            "compensate_handle": compensate_handle,
+            "envelope": envelope,
+        }
+        if verified_spans is not None:
+            out["verified_spans"] = verified_spans
+        return out
+
+    def _handle_elicitation(self, spec: TargetSpec, exc: ElicitationNeeded, current_ms: Optional[int]) -> Dict[str, Any]:
+        req = self.realtime.create_elicitation(
+            source_id=spec.app_id or spec.name,
+            prompt=exc.prompt,
+            kind=exc.kind,
+            input_schema=exc.input_schema,
+            field_rules=exc.field_rules,
+            current_ms=current_ms,
+        )
+        self._pending_warnings.append(f"Paused for user elicitation [{req.elicit_id}] from '{req.source_id}' ({req.kind}): {req.prompt}")
+        return {"preview": False, "paused_for_elicitation": True, "elicitation": req, "handle": None}
+
+    def call(
+        self,
+        target: str,
+        args: Dict[str, Any],
+        *,
+        preview: bool = False,
+        confirm_token: Optional[str] = None,
+        scope: Optional[str] = None,
+        tokens_cost: int = 0,
+        cost_micros: int = 0,
+        teardown: bool = False,
+        inbound_taint: Optional[TaintLevel] = None,
+        profile_payload: Optional[Dict[str, Any]] = None,
+        sender_l0_hint: Optional[str] = None,
+        current_ms: Optional[int] = None,
+        _suppress_preview: bool = False,
+    ) -> Dict[str, Any]:
+        spec_peek = self.targets.get(target)
+        branch = self.active_branch
+        tainted = self.dag.branch_taint.get(branch, False) or (self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA)
+        if spec_peek is not None and not preview and confirm_token is None and self._can_auto_commit_bounded(spec_peek, tainted):
+            prev_res = self.call(target, args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, _suppress_preview=True)
+            return self.call(target, args, preview=False, confirm_token=prev_res["lease"].confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, sender_l0_hint=sender_l0_hint, current_ms=current_ms)
+
+        spec, branch, cap, branch_policy, resolved_cred, branch_tainted, rail_increments = self._preflight(
+            target, args, preview=preview, confirm_token=confirm_token, scope=scope,
+            tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown,
+            inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms,
+        )
+        if preview:
+            return self._run_preview(
+                spec, args, branch=branch, cap=cap, branch_policy=branch_policy,
+                branch_tainted=branch_tainted, current_ms=current_ms, suppress=_suppress_preview,
+            )
+        if confirm_token is not None:
+            state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
+            self.effects.verify_and_consume_lease(
+                confirm_token, action=target, args=args, current_state=state_obj,
+                caller_subject=cap.subject, caller_branch=branch, current_ms=current_ms,
+            )
+
+        try:
+            raw_result = spec.fn(args, credential=resolved_cred) if (resolved_cred is not None and spec._accepts_credential) else spec.fn(args)
+        except ElicitationNeeded as exc:
+            return self._handle_elicitation(spec, exc, current_ms)
+        except Exception as exc:
+            if resolved_cred is not None:
+                raise type(exc)(self.vault.scrub_secrets(str(exc))) from None
+            raise
+        if resolved_cred is not None:
+            raw_result = WrappedResult(self.vault.scrub_secrets(raw_result.data), raw_result.provenance) if isinstance(raw_result, WrappedResult) else self.vault.scrub_secrets(raw_result)
+        for rid, inc in rail_increments.items():
+            self._rail_totals[rid] = self._rail_totals.get(rid, 0.0) + inc
+        return self._postflight(spec, args, raw_result, branch=branch, cap=cap, branch_policy=branch_policy, sender_l0_hint=sender_l0_hint)
+
+    async def acall(
+        self,
+        target: str,
+        args: Dict[str, Any],
+        *,
+        preview: bool = False,
+        confirm_token: Optional[str] = None,
+        scope: Optional[str] = None,
+        tokens_cost: int = 0,
+        cost_micros: int = 0,
+        teardown: bool = False,
+        inbound_taint: Optional[TaintLevel] = None,
+        profile_payload: Optional[Dict[str, Any]] = None,
+        sender_l0_hint: Optional[str] = None,
+        current_ms: Optional[int] = None,
+        _suppress_preview: bool = False,
+    ) -> Dict[str, Any]:
+        """Async-native guarded call for asyncio Python stacks (FastAPI, Playwright, async SDKs)."""
+        spec_peek = self.targets.get(target)
+        branch = self.active_branch
+        tainted = self.dag.branch_taint.get(branch, False) or (self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA)
+        if spec_peek is not None and not preview and confirm_token is None and self._can_auto_commit_bounded(spec_peek, tainted):
+            prev_res = await self.acall(target, args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, _suppress_preview=True)
+            return await self.acall(target, args, preview=False, confirm_token=prev_res["lease"].confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, sender_l0_hint=sender_l0_hint, current_ms=current_ms)
+
+        spec, branch, cap, branch_policy, resolved_cred, branch_tainted, rail_increments = self._preflight(
+            target, args, preview=preview, confirm_token=confirm_token, scope=scope,
+            tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown,
+            inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms,
+        )
+        if preview:
+            return self._run_preview(
+                spec, args, branch=branch, cap=cap, branch_policy=branch_policy,
+                branch_tainted=branch_tainted, current_ms=current_ms, suppress=_suppress_preview,
+            )
+        if confirm_token is not None:
+            state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
+            self.effects.verify_and_consume_lease(
+                confirm_token, action=target, args=args, current_state=state_obj,
+                caller_subject=cap.subject, caller_branch=branch, current_ms=current_ms,
+            )
+
+        try:
+            res = spec.fn(args, credential=resolved_cred) if (resolved_cred is not None and spec._accepts_credential) else spec.fn(args)
+            raw_result = await res if py_inspect.isawaitable(res) else res
+        except ElicitationNeeded as exc:
+            return self._handle_elicitation(spec, exc, current_ms)
+        except Exception as exc:
+            if resolved_cred is not None:
+                raise type(exc)(self.vault.scrub_secrets(str(exc))) from None
+            raise
+        if resolved_cred is not None:
+            raw_result = WrappedResult(self.vault.scrub_secrets(raw_result.data), raw_result.provenance) if isinstance(raw_result, WrappedResult) else self.vault.scrub_secrets(raw_result)
+        for rid, inc in rail_increments.items():
+            self._rail_totals[rid] = self._rail_totals.get(rid, 0.0) + inc
+        return self._postflight(spec, args, raw_result, branch=branch, cap=cap, branch_policy=branch_policy, sender_l0_hint=sender_l0_hint)
+
+    # ------------------------------------------------------------------
+    # Inspect, Dispatch (Meta + Flat), Branching, & Projection
+    # ------------------------------------------------------------------
+
+    def inspect(
+        self,
+        ref_or_uri: str,
+        view: str = "fields",
+        *,
+        keys: Optional[List[str]] = None,
+        offset: int = 0,
+        limit: Optional[int] = None,
+        subscribe: bool = False,
+        for_model: bool = True,
+    ) -> Dict[str, Any]:
+        if ref_or_uri in self._resource_index:
+            ref_or_uri = self.read_resource(ref_or_uri, subscribe=subscribe)["handle"].ref_id
+
+        branch = self.active_branch
+        cap = self._branch_capabilities[branch]
+        handle = self.store.get_handle(ref_or_uri)
+        if handle is not None:
+            cap.clearance.permits(handle.policy, context_label=f"branch:{branch}")
+            if for_model:
+                self.substrate_clearance.permits(handle.policy, context_label=f"substrate:{self.substrate}")
+            self._branch_policies[branch] = self._branch_policies[branch].merge_watermark(handle.policy)
+            if handle.taint == TaintLevel.UNTRUSTED_DATA:
+                self.dag.branch_taint[branch] = True
+                self._branch_capabilities[branch] = cap.shed_for_taint()
+
+        return self.store.inspect(ref_or_uri, view=view, clearance=cap.clearance, keys=keys, offset=offset, limit=limit)
+
+    def export_active_tools(self, *, query: Optional[str] = None, max_tools: int = 6, flat: Optional[bool] = None, include_inspect: bool = True) -> List[Dict[str, Any]]:
+        use_flat = (self.projector.mode == "flat") if flat is None else bool(flat)
+        if not use_flat:
+            return build_native_tool_schemas()
+        cap = self._branch_capabilities[self.active_branch]
+        eligible = [
+            {"name": s.name, "effect": s.effect.value, "description": s.description, "input_schema": s.input_schema}
+            for s in self.targets.values()
+            if cap.clearance.can_access(s.output_policy)
+        ]
+        chosen = select_relevant_targets(eligible, query=query, max_tools=max_tools, router=self.tool_router)
+        return build_flat_tool_schemas(chosen, include_inspect=include_inspect)
+
+    def dispatch_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if tool_name == "inspect":
+            return self.inspect(arguments["ref"], view=arguments.get("view", "fields"), keys=arguments.get("keys"), offset=int(arguments.get("offset", 0)), limit=arguments.get("limit"), subscribe=bool(arguments.get("subscribe", False)), for_model=True)
+        if tool_name == "call":
+            return self.call(arguments["target"], arguments.get("args", {}), preview=bool(arguments.get("preview", False)), confirm_token=arguments.get("confirm_token"))
+        if tool_name == "branch":
+            return self.branch(arguments["op"], arguments["name"], reason=arguments.get("reason", ""))
+        real_target = tool_name if tool_name in self.targets else self._flat_to_target.get(tool_name)
+        if real_target is not None:
+            args = dict(arguments)
+            return self.call(real_target, args, preview=bool(args.pop("_preview", False)), confirm_token=args.pop("_confirm_token", None))
+        raise SXPError("UNKNOWN_TOOL", f"Unknown tool '{tool_name}'.", "Use 'inspect', 'call', 'branch', or an active flat tool name.")
+
+    def branch(self, op: str, name: str, *, reason: str = "") -> Dict[str, Any]:
+        if op == "fork":
+            if name in self.dag.branches:
+                raise SXPError("BRANCH_EXISTS", f"Branch '{name}' already exists and cannot be overwritten.")
+            node = self.dag.fork(self.active_branch, name, reason=reason)
+            self._branch_capabilities[name] = self._branch_capabilities[self.active_branch].attenuate(subject=f"{self.agent_id}:{name}")
+            self._branch_policies[name] = self._branch_policies[self.active_branch]
+            self.active_branch = name
+            return {"op": "fork", "branch": name, "node_id": node.node_id}
+        if op == "merge":
+            node = self.dag.merge(name, self.active_branch, summary=reason)
+            if self.dag.branch_taint.get(name, False):
+                self._branch_capabilities[self.active_branch] = self._branch_capabilities[self.active_branch].shed_for_taint()
+            if name in self._branch_policies:
+                self._branch_policies[self.active_branch] = self._branch_policies[self.active_branch].merge_watermark(self._branch_policies[name])
+            return {"op": "merge", "from": name, "into": self.active_branch, "node_id": node.node_id}
+        raise SXPError("INVALID_BRANCH_OP", f"Unsupported branch op '{op}'.", "Use 'fork' or 'merge'.")
+
+    def project_immutable_prefix(self, *, query: Optional[str] = None, max_tools: int = 6) -> str:
+        if self.projector.mode == "flat":
+            eligible = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description} for s in self.targets.values()]
+            chosen = select_relevant_targets(eligible, query=query, max_tools=max_tools, router=self.tool_router)
+            return self.projector.build_immutable_prefix(rails=self.rails, available_targets=chosen, connected_apps=None)
+        if self._cached_prefix is not None:
+            return self._cached_prefix
+        targets = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description} for s in self.targets.values() if not s.hidden_from_flat_prefix]
+        apps = [{"app_id": aid, "catalog_ref": ref.short_id, "l0_summary": ref.l0_summary} for aid, ref in self._app_catalog_refs.items()]
+        self._cached_prefix = self.projector.build_immutable_prefix(rails=self.rails, available_targets=targets, connected_apps=apps)
+        return self._cached_prefix
+
+    def project_turn(self, *, current_ms: Optional[int] = None, clear_pending: bool = True) -> str:
+        branch = self.active_branch
+        cap = self._branch_capabilities[branch]
+        inline_fn = (lambda h: self.store.inspect(h.ref_id, view="fields", clearance=cap.clearance)["data"]) if self.projector.inline_max_bytes > 0 else None
+        out = self.projector.build_turn_tail(
+            new_handles=list(self._pending_turn_handles),
+            budget=self.budget,
+            branch_tainted=self.dag.branch_taint.get(branch, False),
+            substrate_clearance=self.substrate_clearance,
+            inline_resolver=inline_fn,
+            warnings=list(self._pending_warnings),
+            current_ms=current_ms,
+        )
+        if clear_pending:
+            self._pending_turn_handles.clear()
+            self._pending_warnings.clear()
+        return out
