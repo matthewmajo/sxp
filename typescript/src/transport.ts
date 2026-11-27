@@ -1,4 +1,5 @@
 import { canonicalJson, contentHash } from "./canonical.js";
+import { SXPError } from "./types.js";
 import type { Clearance, CoreEnvelope, HardRail, ProfileDescriptor } from "./types.js";
 
 export const CORE_PROFILE = "sxp:core/0.1";
@@ -22,7 +23,7 @@ export class ReplayGuard {
       this.seen.delete(id);
     }
     if (this.seen.has(envelopeId)) {
-      throw new Error(`REPLAY_DETECTED: Duplicate envelope id ${envelopeId}`);
+      throw new SXPError("REPLAY_DETECTED", `REPLAY_DETECTED: Duplicate envelope id ${envelopeId}`);
     }
     this.seen.set(envelopeId, nowMs);
     while (this.seen.size > this.maxEntries) {
@@ -167,12 +168,12 @@ export async function decodeNdjsonFrame(
 
   if (opts?.signingSecret !== undefined) {
     if (!wireSig || !(await verifyEnvelope(fullEnv, opts.signingSecret, wireSig))) {
-      throw new Error("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed HMAC verification.");
+      throw new SXPError("INVALID_ENVELOPE_SIGNATURE", "INVALID_ENVELOPE_SIGNATURE: Wire envelope failed HMAC verification.");
     }
   }
   if (opts?.verifyFn) {
     if (!wireSig || !(await opts.verifyFn(fullEnv, wireSig))) {
-      throw new Error("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed verifier check.");
+      throw new SXPError("INVALID_ENVELOPE_SIGNATURE", "INVALID_ENVELOPE_SIGNATURE: Wire envelope failed verifier check.");
     }
   }
   if (railsCache && !usedRef && Array.isArray(fullEnv.rails) && fullEnv.rails.length > 0 && railsCache.size < MAX_RAILS_CACHE_ENTRIES) {
@@ -182,14 +183,43 @@ export async function decodeNdjsonFrame(
 }
 
 export interface FetchLikeRequest {
-  text(): Promise<string>;
-  headers: { get(name: string): string | null };
+  readonly body: ReadableStream<Uint8Array<ArrayBuffer>> | null;
+  readonly headers: { get(name: string): string | null };
 }
 
-export interface FetchLikeResponse {
-  status: number;
-  headers: { get(name: string): string | null };
+export interface FetchLikeResponse extends FetchLikeRequest {
+  readonly status: number;
   text(): Promise<string>;
+}
+
+function limitBytes(maxBytes: number): TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>> {
+  let bytes = 0;
+  return new TransformStream({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > maxBytes) throw new SXPError("FRAME_TOO_LARGE", "HTTP body exceeds the frame limit.");
+      controller.enqueue(chunk);
+    },
+  });
+}
+
+async function readFrame(message: FetchLikeRequest, limit: number, decompressRequest = false): Promise<string> {
+  const { body, headers } = message;
+  if (!body) throw new SXPError("INVALID_FRAME", "A streaming body is required.");
+  if (Number(headers.get("content-length")) > limit) {
+    await body.cancel();
+    throw new SXPError("FRAME_TOO_LARGE", "HTTP body exceeds the frame limit.");
+  }
+  const encoding = headers.get("content-encoding")?.toLowerCase();
+  let stream = body.pipeThrough(limitBytes(limit));
+  if (decompressRequest && encoding && encoding !== "identity") {
+    if (encoding !== "deflate") {
+      await stream.cancel();
+      throw new SXPError("INVALID_FRAME", "Unsupported content encoding.");
+    }
+    stream = stream.pipeThrough(new DecompressionStream("deflate")).pipeThrough(limitBytes(limit));
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(await new Response(stream).arrayBuffer());
 }
 
 export interface EnvelopeKernelLike {
@@ -213,41 +243,36 @@ export function createSxpFetchHandler(
     callerClearance?: Clearance;
     railsCache?: Map<string, HardRail[]>;
     allowUnsigned?: boolean;
+    maxFrameBytes?: number;
   }
-): (req: FetchLikeRequest) => Promise<FetchLikeResponse> {
+): (req: FetchLikeRequest) => Promise<Response> {
+  const limit = opts?.maxFrameBytes ?? MAX_FRAME_BYTES;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_FRAME_BYTES) throw new RangeError("Invalid frame limit.");
   const secret = opts?.signingSecret;
   if (secret?.length === 0 || (secret === undefined && !opts?.allowUnsigned)) {
     throw new Error("Provide a wire signing secret or explicitly enable unsigned requests.");
   }
   const guard = opts?.replayGuard ?? new ReplayGuard();
   const railsCache = opts?.railsCache ?? new Map<string, HardRail[]>();
-  return async (req: FetchLikeRequest): Promise<FetchLikeResponse> => {
+  return async (req: FetchLikeRequest): Promise<Response> => {
     try {
-      const line = await req.text();
+      const line = await readFrame(req, limit, true);
       const reply = await kernel.handleEnvelope(line, {
         signingSecret: opts?.signingSecret,
         replayGuard: guard,
         callerClearance: opts?.callerClearance,
         railsCache,
       });
-      const body = await encodeNdjsonFrame(reply, railsCache, opts?.signingSecret);
-      const headers = new Map<string, string>([
-        ["content-type", "application/x-sxp-ndjson+json"],
-        ["x-sxp-profiles", kernel.supportedProfiles.join(",")],
-      ]);
-      return {
-        status: 200,
-        headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
-        text: async () => body,
-      };
+      // Independent HTTP clients do not share the receiver's rails cache.
+      const body = await encodeNdjsonFrame(reply, undefined, opts?.signingSecret);
+      if (new TextEncoder().encode(body).byteLength > limit) throw new SXPError("FRAME_TOO_LARGE", "Reply exceeds the frame limit.");
+      return new Response(body, { headers: {
+        "content-type": "application/x-sxp-ndjson+json",
+        "x-sxp-profiles": kernel.supportedProfiles.join(","),
+      } });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const headers = new Map<string, string>([["content-type", "text/plain; charset=utf-8"]]);
-      return {
-        status: 400,
-        headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
-        text: async () => msg,
-      };
+      const code = err instanceof SXPError ? err.code : "INVALID_FRAME";
+      return Response.json({ error: { code } }, { status: code === "FRAME_TOO_LARGE" ? 413 : 400 });
     }
   };
 }
@@ -256,7 +281,7 @@ export class SxpHttpClient {
   readonly endpointUrl: string;
   readonly supportedProfiles: string[];
   private readonly signingSecret?: string | Uint8Array;
-  private readonly fetchFn: (url: string, init: Record<string, unknown>) => Promise<FetchLikeResponse>;
+  private readonly fetchFn: (url: string, init: RequestInit) => Promise<FetchLikeResponse>;
   private readonly railsCache = new Map<string, HardRail[]>();
 
   constructor(
@@ -264,7 +289,7 @@ export class SxpHttpClient {
     opts?: {
       supportedProfiles?: string[];
       signingSecret?: string | Uint8Array;
-      fetchFn?: (url: string, init: Record<string, unknown>) => Promise<FetchLikeResponse>;
+      fetchFn?: (url: string, init: RequestInit) => Promise<FetchLikeResponse>;
     }
   ) {
     const parsed = new URL(endpointUrl);
@@ -274,13 +299,16 @@ export class SxpHttpClient {
     this.endpointUrl = endpointUrl;
     this.supportedProfiles = opts?.supportedProfiles ?? [CORE_PROFILE];
     this.signingSecret = opts?.signingSecret;
-    const defaultFetch = (globalThis as unknown as { fetch?: (u: string, i: Record<string, unknown>) => Promise<FetchLikeResponse> }).fetch;
+    const defaultFetch = globalThis.fetch;
     if (!opts?.fetchFn && !defaultFetch) throw new Error("No fetch implementation available.");
     this.fetchFn = opts?.fetchFn ?? defaultFetch!;
   }
 
   async sendAndReceive(envelope: CoreEnvelope): Promise<{ reply: CoreEnvelope; profile: ProfileDescriptor }> {
-    const body = await encodeNdjsonFrame(envelope, this.railsCache, this.signingSecret);
+    const body = await encodeNdjsonFrame(envelope, undefined, this.signingSecret);
+    if (envelope.rails.length && this.railsCache.size < MAX_RAILS_CACHE_ENTRIES) {
+      this.railsCache.set(await contentHash(envelope.rails), structuredClone(envelope.rails));
+    }
     const headers: Record<string, string> = {
       "Content-Type": "application/x-sxp-ndjson+json",
       "X-SXP-Profiles": this.supportedProfiles.join(","),
@@ -289,13 +317,14 @@ export class SxpHttpClient {
       headers["X-SXP-Signature"] = await signEnvelope(envelope, this.signingSecret);
     }
     const resp = await this.fetchFn(this.endpointUrl, { method: "POST", headers, body });
-    const text = await resp.text();
+    const text = await readFrame(resp, MAX_FRAME_BYTES);
     if (resp.status >= 400) {
       throw new Error(`SXP HTTP error ${resp.status}: ${text}`);
     }
     const remoteHdr = resp.headers.get("x-sxp-profiles") ?? CORE_PROFILE;
     const remoteProfiles = remoteHdr.split(",").map((s) => s.trim()).filter(Boolean);
     const reply = await decodeNdjsonFrame(text, this.railsCache, { signingSecret: this.signingSecret });
+    if (reply.causal_parent !== envelope.id) throw new SXPError("INVALID_REPLY", "Reply does not match the request.");
     return { reply, profile: negotiate0rttProfile(this.supportedProfiles, remoteProfiles) };
   }
 }

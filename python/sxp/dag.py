@@ -84,8 +84,14 @@ class CausalDAG:
 
         if self.max_nodes is not None and len(self.nodes) > self.max_nodes:
             oldest = next(iter(self.nodes))
-            self.nodes.pop(oldest, None)
+            removed = self.nodes.pop(oldest)
             self._children.pop(oldest, None)
+            for parent in removed.parents:
+                children = self._children.get(parent)
+                if children and oldest in children:
+                    children.remove(oldest)
+                    if not children:
+                        del self._children[parent]
         return node
 
     def fork(self, from_branch: str, new_branch: str, reason: str = "") -> CausalNode:

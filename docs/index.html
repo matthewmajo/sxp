@@ -9,11 +9,11 @@
   <link rel="canonical" href="https://matthewmajo.github.io/sxp/">
   <link rel="alternate" type="text/plain" title="LLM Summary" href="https://matthewmajo.github.io/sxp/llms.txt">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="SXP (Scoped Execution Protocol) v0.7.0">
+  <meta property="og:title" content="SXP (Scoped Execution Protocol) v1.0.0">
   <meta property="og:description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
   <meta property="og:url" content="https://matthewmajo.github.io/sxp/">
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) v0.7.0">
+  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) v1.0.0">
   <meta name="twitter:description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
   <script type="application/ld+json">
   {
@@ -24,7 +24,7 @@
         "name": "SXP (Scoped Execution Protocol)",
         "alternateName": "SXP",
         "description": "Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.",
-        "version": "0.7.0",
+        "version": "1.0.0",
         "license": "https://opensource.org/licenses/MIT",
         "codeRepository": "https://github.com/matthewmajo/sxp",
         "url": "https://matthewmajo.github.io/sxp/",
@@ -105,7 +105,7 @@
       <p class="lead">Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.</p>
       <div class="cta-row">
         <a class="btn primary" href="https://github.com/matthewmajo/sxp">View on GitHub</a>
-        <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">Specification (v0.7)</a>
+        <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">Specification (v1.0)</a>
         <a class="btn" href="./llms.txt">llms.txt</a>
         <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/AGENTS.md">AGENTS.md</a>
       </div>
@@ -137,7 +137,7 @@
 
     <section>
       <h2>Quickstart</h2>
-      <pre><code>python -m pip install "git+https://github.com/matthewmajo/sxp.git#subdirectory=python"
+      <pre><code>python -m pip install "https://github.com/matthewmajo/sxp/releases/download/v1.0.0/scoped_execution_protocol-1.0.0-py3-none-any.whl"
 python3 -m sxp host-config --host cursor --config upstream.mcp.json</code></pre>
       <pre><code>from sxp import AgentKernel, AppConnector, EffectClass, HardRail
 
@@ -155,7 +155,7 @@ kernel.connect_app(app)</code></pre>
       <h2>Resources</h2>
       <ul>
         <li><a href="https://github.com/matthewmajo/sxp">GitHub Repository (matthewmajo/sxp)</a></li>
-        <li><a href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">SXP v0.7 Specification</a> &amp; <a href="https://github.com/matthewmajo/sxp/blob/main/spec/schema/envelope.schema.json">Core Envelope JSON Schema</a></li>
+        <li><a href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">SXP v1.0 Specification</a> &amp; <a href="https://github.com/matthewmajo/sxp/blob/main/spec/schema/envelope.schema.json">Core Envelope JSON Schema</a></li>
         <li><a href="https://github.com/matthewmajo/sxp/blob/main/conformance/vectors.json">Cross-Language Conformance Vectors</a></li>
         <li><a href="https://github.com/matthewmajo/sxp/blob/main/SECURITY.md">Security Policy</a> &amp; <a href="https://github.com/matthewmajo/sxp/releases">Releases</a></li>
       </ul>

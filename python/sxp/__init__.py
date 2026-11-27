@@ -1,4 +1,4 @@
-"""SXP (Scoped Execution Protocol) v0.7 — Thin-waist, zero-dependency execution protocol."""
+"""SXP (Scoped Execution Protocol) v1.0 — Thin-waist, zero-dependency execution protocol."""
 from .apps import AppConnector, ElicitationNeeded
 from .budget import Budget
 from .kernel import AgentKernel
@@ -18,7 +18,7 @@ from .types import (
     TaintLevel,
 )
 
-__version__ = "0.7.0"
+__version__ = "1.0.0"
 __all__ = [
     "AgentKernel",
     "AppConnector",

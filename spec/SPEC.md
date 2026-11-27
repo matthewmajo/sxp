@@ -1,12 +1,18 @@
-# SXP (Scoped Execution Protocol) Specification — v0.7
+# SXP (Scoped Execution Protocol) Specification — v1.0
 
 **Author:** Matthew Major  
 **License:** MIT (`SXP Contributors`)  
-**Status:** Normative Reference Specification (`v0.7.0`)
+**Status:** Normative Reference Specification (`v1.0.0`)
 
 The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** in this document are to be interpreted as normative requirements.
 
 ---
+
+## Version 1 compatibility
+
+The 1.x compatibility contract covers the 25 Python `sxp.__all__` exports, documented public SDK and bridge methods, the TypeScript `@sxp/core` and `@sxp/core/bridges` entry points, the core envelope, canonical bytes, and REF formats. Patch and minor releases preserve these interfaces for supported inputs. Additive options, profiles and diagnostic codes may appear in minor releases. Private helpers, stack traces and human-readable error text are implementation details.
+
+Version 1.0 uses the 0.7 wire profile `sxp:core/0.1`, signature input and REF prefixes. Peers negotiate profiles independently of SDK release numbers. The shared vectors pin UTF-8 canonical bytes, including a supplementary-plane key whose order differs under RFC 8785. Implementations MUST preserve these bytes across 1.x. A future incompatible identity encoding requires a new format discriminator. Older policy-bearing REFs retain their identities.
 
 ## 1. Thin-Waist Architecture & Hourglass Rule
 
@@ -41,7 +47,7 @@ SXP defines guarded execution and data exchange across agent and tool boundaries
 
 ## 3. Core Envelope, Wire Framing & Replay Protection
 
-Every cross-boundary `CoreEnvelope` **MUST** contain the 7 core fields (`causal_parent`, `capability`, `budget`, `effect`, `rails`, `provenance`, `profile`, `payload`) plus `id = content_hash(body)`.
+Every cross-boundary `CoreEnvelope` **MUST** contain the 7 core fields (`causal_parent`, `capability`, `budget`, `effect`, `rails`, `provenance`, `profile`, `payload`) plus `id = content_hash(body)`. HTTP clients MUST verify the response signature when configured and require `reply.causal_parent == request.id`. HTTP senders SHOULD send full rails unless a cache is established with that specific peer. The reference HTTP transports send full rails on every request and reply.
 
 1. **NDJSON & Bounded Compression:** Wire frames **MUST** cap raw and decompressed payloads (`MAX_FRAME_BYTES = 16 MiB`) using streaming bounded decompression to prevent OOM/zip bombs.
 2. **Wire Authentication (`$sig` / `X-SXP-Signature`):** When a shared secret or verifier is configured, senders **MUST** compute HMAC-SHA256 over the full canonical envelope body (before `$rails_ref` elision) and receivers **MUST** verify the signature in constant time before trusting any field or populating `rails_cache`.
@@ -62,7 +68,19 @@ Six ordered effect classes:
    - If `(authorization context, target, idempotency_key)` is currently in flight, the kernel **MUST** reject with `IDEMPOTENCY_IN_FLIGHT`.
    - If already committed with identical `content_hash(args)`, the kernel **MUST** return the prior result with `idempotent_replay=true` without re-executing or double-charging cumulative rails.
    - If reused with different `args`, the kernel **MUST** reject with `IDEMPOTENCY_CONFLICT`.
+   - The reference SDKs reserve up to 4,096 keys (including in-flight calls) in memory. Completed entries expire five minutes after completion. A full window rejects new keys with `IDEMPOTENCY_CAPACITY`. In-flight entries remain reserved until the call finishes. Access checks also apply to a replay.
+   - If the handler returned but its result could not be recorded or the REF expired or was purged, a repeat inside the window MUST fail with `IDEMPOTENCY_RESULT_UNAVAILABLE`. A handler exception or an elicitation releases the key. Retrying after expiry, restart, or on a different worker can execute again. Integrations that need durable deduplication MUST bind the key to the effect at the target.
 3. **LIFO Rollback:** Compensating handlers registered via `undo_factory` **MUST** execute in reverse commit order (`rollback_all_lifo`).
+
+---
+
+### Service lifetime and errors
+
+An implicit kernel budget applies to local work for the lifetime of the kernel. Each inbound native, MCP or A2A tool dispatch receives a fresh default budget. An explicitly configured budget is session-wide, including idle time. Budget checks govern admission. Hosts provide execution timeouts and cancellation for their tool handlers.
+
+The SDKs admit up to 4,096 outstanding preview leases. A consumed token is removed. Expired leases may be reclaimed on demand. If all slots are live the next preview fails with `LEASE_CAPACITY`. A2A retains a configurable number of tasks (default 4,096) and up to four times as many message IDs. It expires non-working tasks after a configurable interval since their last update (default one hour). At capacity it rejects new work before execution. Duplicate messages share the lifetime of the corresponding task.
+
+For native HTTP, the v1 reference handlers return an error object of the form `{"error":{"code":"REPLAY_DETECTED"}}`. Portable codes include `INVALID_FRAME`, `INVALID_ENVELOPE_SIGNATURE`, `REPLAY_DETECTED`, `CAPABILITY_ESCALATION`, `PRIVACY_VIOLATION`, `UNKNOWN_TARGET` and the idempotency codes above. A client talking to 0.7 must also accept an HTTP error with a plain-text body. Callers should treat unknown error codes as failures.
 
 ---
 

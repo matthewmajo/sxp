@@ -82,22 +82,28 @@ interface A2ATaskRecord {
   updatedAtMs: number;
 }
 
-function taskToDict(rec: A2ATaskRecord, v1 = false): Record<string, unknown> {
+function taskToDict(rec: A2ATaskRecord, kernel: AgentKernel, clearance: Clearance, v1 = false): Record<string, unknown> {
   const message = {
     messageId: `${rec.taskId}-${rec.updatedAtMs}`, contextId: rec.contextId, taskId: rec.taskId,
     role: v1 ? "ROLE_AGENT" : "agent",
     parts: [v1 ? { text: rec.message } : { kind: "text", text: rec.message }],
     ...(v1 ? {} : { kind: "message" }),
   };
+  const artifacts = rec.artifacts.flatMap((item) => {
+    const metadata = item.metadata as { sxp_ref_id: string };
+    const handle = kernel.store.getHandle(metadata.sxp_ref_id);
+    if (!handle || (handle.expires_at_ms != null && Date.now() > handle.expires_at_ms) || !canAccessPolicy(clearance, handle.policy)) return [];
+    if (rec.state === "completed") message.parts[0].text = handle.l0_summary;
+    const data = kernel.store.inspect(handle.ref_id, "fields", { clearance }).data;
+    return [{ ...structuredClone(item), parts: [v1 ? { data } : { kind: "data", data }] }];
+  });
   return {
     id: rec.taskId, contextId: rec.contextId,
     status: {
       state: v1 ? `TASK_STATE_${rec.state.toUpperCase().replaceAll("-", "_")}` : rec.state,
       timestamp: new Date(rec.updatedAtMs).toISOString(), message,
     },
-    artifacts: v1 ? structuredClone(rec.artifacts) : structuredClone(rec.artifacts).map((item) => ({
-      ...item, parts: (item.parts as Array<Record<string, unknown>>).map((part) => ({ kind: "data", ...part })),
-    })),
+    artifacts,
     ...(v1 ? {} : { kind: "task" }),
   };
 }
@@ -112,14 +118,35 @@ export class A2ABridge {
   readonly callerClearance: Clearance;
   readonly tasks = new Map<string, A2ATaskRecord>();
   private readonly trustedInput: boolean;
-  private readonly messages = new Map<string, { fingerprint: string; result: Promise<{ taskId: string } | { error: unknown }> }>();
+  private readonly maxTasks: number;
+  private readonly retentionMs: number;
+  private readonly messages = new Map<string, { taskId?: string; fingerprint: string; result: Promise<{ taskId: string } | { error: unknown }> }>();
   private readonly namespace = crypto.randomUUID();
 
-  constructor(kernel: AgentKernel, opts?: { baseUrl?: string; callerClearance?: Clearance; trustedInput?: boolean }) {
+  constructor(kernel: AgentKernel, opts?: { baseUrl?: string; callerClearance?: Clearance; trustedInput?: boolean; maxTasks?: number; retentionMs?: number }) {
+    this.maxTasks = opts?.maxTasks ?? 4096;
+    this.retentionMs = opts?.retentionMs ?? 3_600_000;
+    if (![this.maxTasks, this.retentionMs].every((v) => Number.isSafeInteger(v) && v > 0)) throw new RangeError("Invalid A2A task limits.");
     this.kernel = kernel;
     this.baseUrl = opts?.baseUrl ?? "https://agent.local";
     this.callerClearance = opts?.callerClearance ?? PUBLIC_CLEARANCE;
     this.trustedInput = opts?.trustedInput ?? false;
+  }
+
+  private pruneTasks(): void {
+    const cutoff = Date.now() - this.retentionMs;
+    const expired = new Set<string>();
+    for (const [id, task] of this.tasks) {
+      if (task.state !== "working" && task.updatedAtMs <= cutoff) {
+        this.tasks.delete(id);
+        expired.add(id);
+      }
+    }
+    if (expired.size) {
+      for (const [id, entry] of this.messages) {
+        if (entry.taskId && expired.has(entry.taskId)) this.messages.delete(id);
+      }
+    }
   }
 
   generateAgentCard(protocolVersion: "1.0" | "0.3" | "0.3.0" = "1.0"): Record<string, unknown> {
@@ -158,6 +185,7 @@ export class A2ABridge {
   }
 
   async handleJsonRpc(request: { id?: unknown; method: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    this.pruneTasks();
     const { id, method } = request;
     const params = request.params ?? {};
     if (!isObject(params)) return rpcError(id, -32602, "Parameters must be an object.");
@@ -174,11 +202,12 @@ export class A2ABridge {
           return rpcError(id, -32002, "Task cannot be canceled");
         }
         const rolled = [...rec.compensateHandles].reverse().filter((handle) => this.kernel.rollbackHandle(handle));
+        rec.args = {};
         rec.state = "canceled";
         rec.message = `Task canceled; rolled back ${rolled.length} handle(s).`;
         rec.updatedAtMs = Date.now();
       }
-      return { jsonrpc: "2.0", id, result: taskToDict(rec, method === "GetTask" || method === "CancelTask") };
+      return { jsonrpc: "2.0", id, result: taskToDict(rec, this.kernel, this.callerClearance, method === "GetTask" || method === "CancelTask") };
     }
     return rpcError(id, -32601, `Unsupported A2A method: ${method}`);
   }
@@ -196,13 +225,16 @@ export class A2ABridge {
     let entry = this.messages.get(messageId);
     if (entry && entry.fingerprint !== fingerprint) return rpcError(id, -32602, "Message ID was reused with different content.");
     if (!entry) {
+      if (this.messages.size >= 4 * this.maxTasks) return rpcError(id, -32000, "Message retention capacity reached.");
       const result = Promise.resolve().then(async () => {
         const response = await this.handleSend(id, parsed);
         if (!isObject(response.result)) {
           this.messages.delete(messageId);
           return { error: response.error };
         }
-        return { taskId: String(response.result.id) };
+        const taskId = String(response.result.id);
+        this.messages.get(messageId)!.taskId = taskId;
+        return { taskId };
       }).catch((error: unknown) => {
         this.messages.delete(messageId);
         throw error;
@@ -212,17 +244,22 @@ export class A2ABridge {
     }
     const outcome = await entry.result;
     if ("error" in outcome) return { jsonrpc: "2.0", id, error: outcome.error };
-    const task = taskToDict(this.tasks.get(outcome.taskId)!, v1);
+    const record = this.tasks.get(outcome.taskId);
+    if (!record) return rpcError(id, -32001, "Task not found");
+    const task = taskToDict(record, this.kernel, this.callerClearance, v1);
     return { jsonrpc: "2.0", id, result: v1 ? { task } : task };
   }
 
   approveTask(taskId: string): void {
-    const token = this.tasks.get(taskId)?.pendingConfirmToken;
+    this.pruneTasks();
+    const task = this.tasks.get(taskId);
+    const token = task?.state === "input-required" && task.pendingConfirmToken;
     if (!token) throw new Error("Task is not awaiting approval.");
     this.kernel.approvePreview(token);
   }
 
   async streamSse(params: Record<string, unknown>): Promise<string[]> {
+    this.pruneTasks();
     const resp = await this.handleSend("sse", params);
     if (resp.error) return [`event: error\ndata: ${JSON.stringify(resp.error)}\n\n`];
     const task = resp.result as Record<string, unknown>;
@@ -267,6 +304,7 @@ export class A2ABridge {
     if (!spec || !canAccessPolicy(this.callerClearance, spec.outputPolicy ?? { classification: "internal" })) {
       return rpcError(id, -32003, "Skill is unavailable at this clearance.");
     }
+    if (this.tasks.size >= this.maxTasks) return rpcError(id, -32000, "Task retention capacity reached.");
     const rec: A2ATaskRecord = {
       taskId: tid, contextId: typeof params.context === "string" ? params.context : `ctx_${crypto.randomUUID()}`,
       target, previewWrites: params.messageId !== undefined, args: structuredClone(args), state: "working", message: "", artifacts: [], compensateHandles: [], updatedAtMs: Date.now(),
@@ -304,13 +342,12 @@ export class A2ABridge {
         rec.message = res.pausedForHuman ? "Awaiting human approval." : "Awaiting commit.";
       } else if (res.handle) {
         const handle = res.handle;
-        const l1 = this.kernel.store.inspect(handle.ref_id, "fields", { clearance });
         if (res.compensateHandle) rec.compensateHandles.push(res.compensateHandle);
         rec.state = "completed";
-        rec.message = handle.l0_summary;
+        rec.message = "Completed.";
         rec.pendingConfirmToken = undefined;
         rec.artifacts = [{
-          artifactId: `${rec.taskId}-result`, name: handle.label, parts: [{ data: l1.data }],
+          artifactId: `${rec.taskId}-result`, name: handle.label, parts: [],
           metadata: { sxp_ref: handle.short_id, sxp_ref_id: handle.ref_id, provenance: handle.provenance },
         }];
       }
@@ -319,7 +356,8 @@ export class A2ABridge {
       rec.state = waiting ? "input-required" : "failed";
       rec.message = waiting ? "Awaiting human approval." : "Skill execution failed.";
     }
+    if (rec.state === "completed" || rec.state === "failed") rec.args = {};
     rec.updatedAtMs = Date.now();
-    return { jsonrpc: "2.0", id, result: taskToDict(rec) };
+    return { jsonrpc: "2.0", id, result: taskToDict(rec, this.kernel, this.callerClearance) };
   }
 }

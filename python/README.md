@@ -1,11 +1,11 @@
 # SXP Python SDK
 
-Zero-dependency Python reference implementation and CLI for **SXP (Scoped Execution Protocol)** v0.7.0.
+Zero-dependency Python reference implementation and CLI for **SXP (Scoped Execution Protocol)** v1.0.0.
 
 ## Install
 
 ```bash
-python -m pip install "git+https://github.com/matthewmajo/sxp.git#subdirectory=python"
+python -m pip install "https://github.com/matthewmajo/sxp/releases/download/v1.0.0/scoped_execution_protocol-1.0.0-py3-none-any.whl"
 ```
 
 The distribution is named `scoped-execution-protocol`. Use `import sxp` in Python and `sxp` at the command line.

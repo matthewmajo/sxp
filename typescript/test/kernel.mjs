@@ -431,7 +431,7 @@ function capability(maxEffect, clearance = "internal") {
   const intClearance = { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const pubClearance = { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const initResp = await handleInboundMcpJsonRpc(k, { id: 1, method: "initialize" });
-  assert.equal(initResp.result.serverInfo.version, "0.7.0");
+  assert.equal(initResp.result.serverInfo.version, "1.0.0");
   assert.equal(await handleInboundMcpJsonRpc(k, { method: "notifications/initialized" }), null);
 
   const listResp = await handleInboundMcpJsonRpc(
@@ -470,7 +470,7 @@ function capability(maxEffect, clearance = "internal") {
 
   // A2A / AG-UI / Provider smoke checks
   const card = generateA2AAgentCard(k, "https://example.org", intClearance);
-  assert.equal(card.version, "0.7.0");
+  assert.equal(card.version, "1.0.0");
   assert.ok(card.skills.some((s) => s.name === "docs.ping"));
   assert.ok(!card.skills.some((s) => s.name === "vault.restricted"));
   assert.equal(generateA2AAgentCard(k, "https://example.org", pubClearance).skills.length, 0);
@@ -478,7 +478,7 @@ function capability(maxEffect, clearance = "internal") {
   assert.ok(exportToolsOpenAI(k).length > 0);
 }
 
-// 6. v0.7 Security, Concurrency, Idempotency, Audit Chain, Wire Auth, & Full TS Bridge Parity
+// 6. v1.0 Security, Concurrency, Idempotency, Audit Chain, Wire Auth, & Full TS Bridge Parity
 {
   // 6a. Concurrent Promise.all salami double-spend & PreviewLease double-commit prevention
   let payCount = 0;
@@ -656,13 +656,7 @@ function capability(maxEffect, clearance = "internal") {
   });
   const client = new SxpHttpClient("https://agent.local/sxp", {
     signingSecret: secret,
-    fetchFn: async (_url, init) => {
-      const hdrs = init.headers;
-      return handler({
-        text: async () => String(init.body),
-        headers: { get: (k) => hdrs[k] ?? hdrs[k.toLowerCase()] ?? null },
-      });
-    },
+    fetchFn: async (url, init) => handler(new Request(url, init)),
   });
   const { reply, profile } = await client.sendAndReceive(env);
   assert.equal(reply.causal_parent, env.id);
@@ -916,4 +910,4 @@ function capability(maxEffect, clearance = "internal") {
   assert.deepEqual(calls, ["lookup"]);
 }
 
-console.log("All SXP v0.7.0 TypeScript runtime & security tests passed in Node.js.");
+console.log("All SXP v1.0.0 TypeScript runtime & security tests passed in Node.js.");

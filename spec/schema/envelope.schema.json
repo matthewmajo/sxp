@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sxp.dev/schema/envelope.schema.json",
-  "title": "SXP Core Envelope v0.7",
+  "title": "SXP Core Envelope v1.0",
   "type": "object",
   "required": [
     "id",

@@ -10,7 +10,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/Core%20Dependencies-0-brightgreen.svg)](#)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/pyproject.toml)
 [![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM-3178C6.svg)](typescript/package.json)
-[![Spec v0.7.0](https://img.shields.io/badge/Spec-v0.7.0-informational.svg)](spec/SPEC.md)
+[![Spec v1.0.0](https://img.shields.io/badge/Spec-v1.0.0-informational.svg)](spec/SPEC.md)
 
 [Quickstart](#60-second-quickstart) · [Architecture](#thin-waist-architecture) · [Bridge coverage](#bridge-coverage) · [Measurements](#local-measurements) · [IDE Setup](#drop-into-cursor-vs-code-claude-desktop-or-claude-code) · [Spec](spec/SPEC.md) · [`llms.txt`](llms.txt) · [FAQ](#faq)
 
@@ -67,7 +67,7 @@ flowchart LR
 
 For A2A, send text parts to a bridge with a single visible skill, or select a skill using `params.message.metadata["sxp.skill"]`. Object-valued data parts become tool arguments. A regular task message can supply elicitation input. A bridge configured for trusted input previews authorized writes on initial submission and returns an input-required task. For human-gated effects, the host calls `approve_task()` or `approveTask()` before the caller sends a continuation with the task ID and a new message ID. Accepted messages with the same ID and content return the current task. A request rejected before task creation can be retried with the same ID.
 
-Agent cards default to public clearance. With default kernel tool policies, mark the tools intended for public callers as `PUBLIC`, or configure a caller clearance appropriate for an authenticated host. Declining input uses the A2A task cancellation method. The bridge keeps tasks and accepted message IDs in memory for the lifetime of the instance. Hosts exposing long-lived endpoints should enforce per-caller request and task limits.
+Agent cards default to public clearance. With default kernel tool policies, mark the tools intended for public callers as `PUBLIC`, or configure a caller clearance appropriate for an authenticated host. Declining input uses the A2A task cancellation method. Each bridge keeps up to 4,096 tasks and 16,384 accepted message IDs in memory. Inactive tasks expire one hour after their last state update. Configure `max_tasks` and `retention_ms` in Python or `maxTasks` and `retentionMs` in TypeScript. Use a separate bridge per authenticated principal. Retrieving a task reads its artifacts under the bridge clearance and the current REF retention policy.
 
 AG-UI sends actual argument fields when the host supplies an `argument_policy` or `argumentPolicy` that the UI clearance permits. It masks declared PII keys. Tool results render clearance-checked summaries, and a visible preview emits a confirmation interrupt with structured card metadata.
 
@@ -81,27 +81,24 @@ Run `PYTHONPATH=python python examples/04_small_system1_and_benchmarks.py`. It p
 
 ## Install
 
-Install the Python SDK from Git. The distribution name is `scoped-execution-protocol` and the import and CLI are both `sxp`.
+The v1.0.0 GitHub release includes a Python wheel and an npm tarball. Both commands install the same version tested in CI.
 
 ```bash
-python -m pip install "git+https://github.com/matthewmajo/sxp.git#subdirectory=python"
+python -m pip install "https://github.com/matthewmajo/sxp/releases/download/v1.0.0/scoped_execution_protocol-1.0.0-py3-none-any.whl"
+npm install "https://github.com/matthewmajo/sxp/releases/download/v1.0.0/sxp-core-1.0.0.tgz"
 ```
 
-From a source checkout, build and pack the TypeScript SDK for installation in another project.
-
-```bash
-cd typescript
-npm ci
-npm pack
-# In your project, npm install the resulting sxp-core-*.tgz
-```
+Import `sxp` in Python and `@sxp/core` in Node.js. The Python distribution is named `scoped-execution-protocol` and provides the `sxp` CLI.
 
 ## Security defaults and upgrade notes
 
 - An implicit kernel capability is read-only with internal clearance. To enable writes, supply an explicit capability. Default rails require preview before writes and human approval for irreversible effects. Flat-mode auto-commit requires explicit opt-in.
 - Tainted branches lose credentials and retain read-only authority. Inbound wire calls are always tainted and checked against the intersection of the envelope capability and receiver policy. The native HTTP helpers require a signing secret by default. Use receiver-controlled grants per trust domain. A signer with a shared HMAC key can choose the claims it signs, subject to the receiver's limits.
 - New references bind policy, taint, and expiry into their hash. Declared PII keys at any depth are masked before REF storage. A keyed tag distinguishes records whose stored values match after masking. Python requires an explicit `pii_identity_key` for persistent writes with declared PII fields. Configure it on `AgentKernel` or `HandleStore` and keep the key separate from the backend. In-memory storage generates a key by default and accepts a shared key for stable IDs across instances (`pii_identity_key` in Python, `piiIdentityKey` in TypeScript). Existing policy-bearing records remain readable. To recover distinctions already lost in older masked records, re-ingest them from their original source. Older Python blobs without policy metadata need to be re-stored with a policy for clearance-checked access.
-- References and canonical encodings are shared protocol inputs. Upgrade both ends of a signed connection together when migrating from an earlier SDK.
+- Version 1 retains the 0.7 canonical bytes, REF formats and core wire profile. Key ordering follows Unicode scalar values (equivalently UTF-8 bytes). RFC 8785 uses UTF-16 code units. Existing 0.7 REFs keep their IDs.
+- Native, MCP and A2A inbound tool calls on a default kernel start a fresh budget at dispatch. An explicit kernel budget applies across the session and includes idle wall time. The budget checks admission to a call. Set integration timeouts for running handlers.
+- Keyed retries share a five-minute, in-memory window. A full window rejects new keys. After purge or result expiry, a retry inside the window reports `IDEMPOTENCY_RESULT_UNAVAILABLE`. For multiple workers, restarts or longer retry intervals, implement durable idempotency at the target.
+- TypeScript HTTP integrations pass a Fetch `Request` to `createSxpFetchHandler` and receive a standard `Response`. Custom adapters must expose a byte stream through `body`. For a Python client connecting to a 0.7 TypeScript HTTP handler, set `compress=False`. The 1.0 handler accepts deflate requests.
 
 ---
 
@@ -215,7 +212,7 @@ Point your coding agent to [`llms.txt`](llms.txt) and [`AGENTS.md`](AGENTS.md) a
 
 ## Documentation, Conformance & Citation
 
-* [SXP v0.7 Specification (`spec/SPEC.md`)](spec/SPEC.md) · [Core Envelope Schema](spec/schema/envelope.schema.json)
+* [SXP v1.0 Specification (`spec/SPEC.md`)](spec/SPEC.md) · [Core Envelope Schema](spec/schema/envelope.schema.json)
 * [Cross-Language Conformance (`conformance/README.md`)](conformance/README.md) · [`vectors.json`](conformance/vectors.json)
 * [LLM & Crawler Index (`llms.txt`)](llms.txt) · [Coding Agent Guide (`AGENTS.md`)](AGENTS.md)
 * [Security Policy](SECURITY.md) · [Contributing Guide](CONTRIBUTING.md) · [Citation Metadata (`CITATION.cff`)](CITATION.cff)

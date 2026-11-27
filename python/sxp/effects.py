@@ -92,12 +92,16 @@ class EffectCoordinator:
             bound_subject=bound_subject,
             bound_branch=bound_branch,
         )
+        if len(self._leases) >= 4096:
+            self._leases = {key: value for key, value in self._leases.items() if value.expires_at_ms >= t}
+            if len(self._leases) >= 4096:
+                raise SXPError("LEASE_CAPACITY", "Too many outstanding previews.")
         self._leases[token] = lease
         return lease
 
     def approve_lease(self, confirm_token: str, approver: str = "user") -> PreviewLease:
         lease = self._leases.get(confirm_token)
-        if lease is None or lease.consumed:
+        if lease is None or lease.consumed or now_ms() > lease.expires_at_ms:
             raise StateDriftError("Unknown or already-consumed preview confirm_token.")
         lease.approve(approver=approver)
         return lease
@@ -133,6 +137,7 @@ class EffectCoordinator:
                 f"PreviewLease '{confirm_token}' for '{action}' awaits explicit human approval.",
                 "Present impact_summary to the user and call kernel.approve_preview(confirm_token) before committing.",
             )
+        del self._leases[confirm_token]
         lease.consumed = True
         return lease
 

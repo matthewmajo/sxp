@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import secrets
+import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from .. import __version__
 from ..apps import ElicitationNeeded
@@ -63,7 +64,7 @@ class _A2ATask:
     compensate_handles: List[str] = field(default_factory=list)
     updated_at_ms: int = field(default_factory=now_ms)
 
-    def to_dict(self, *, v1: bool = False) -> Dict[str, Any]:
+    def to_dict(self, kernel: Any, clearance: Clearance, *, v1: bool = False) -> Dict[str, Any]:
         message = {
             "messageId": f"{self.task_id}-{self.updated_at_ms}", "contextId": self.context_id,
             "taskId": self.task_id, "role": "ROLE_AGENT" if v1 else "agent",
@@ -78,6 +79,15 @@ class _A2ATask:
             },
             "artifacts": deepcopy(self.artifacts),
         }
+        for item in result["artifacts"][:]:
+            rid = item["metadata"]["sxp_ref_id"]
+            handle = kernel.store.get_handle(rid)
+            if handle is None or handle.is_expired() or not clearance.can_access(handle.policy):
+                result["artifacts"].remove(item)
+                continue
+            item["parts"] = [{"data": kernel.store.inspect(rid, view="fields", clearance=clearance)["data"]}]
+            if self.state == "completed":
+                message["parts"][0]["text"] = handle.l0_summary
         if not v1:
             result["kind"] = "task"
             message["kind"] = "message"
@@ -91,7 +101,13 @@ class A2ABridge:
     def __init__(
         self, kernel: Any, *, base_url: str = "https://agent.local",
         caller_clearance: Optional[Clearance] = None, trusted_input: bool = False,
+        max_tasks: int = 4096, retention_ms: int = 3_600_000,
     ) -> None:
+        if max_tasks < 1 or retention_ms < 1:
+            raise ValueError("Task capacity and retention must be positive.")
+        self.max_tasks = max_tasks
+        self.retention_ms = retention_ms
+        self._lock = threading.RLock()
         self.kernel = kernel
         self.base_url = base_url.rstrip("/")
         self.caller_clearance = caller_clearance or Clearance(max_classification=DataClassification.PUBLIC)
@@ -99,6 +115,14 @@ class A2ABridge:
         self.tasks: Dict[str, _A2ATask] = {}
         self._messages: Dict[str, Tuple[str, Optional[str]]] = {}
         self._namespace = secrets.token_hex(12)
+
+    def _prune_tasks(self) -> None:
+        cutoff = now_ms() - self.retention_ms
+        expired = {tid for tid, task in self.tasks.items() if task.state != "working" and task.updated_at_ms <= cutoff}
+        if expired:
+            for tid in expired:
+                del self.tasks[tid]
+            self._messages = {mid: entry for mid, entry in self._messages.items() if entry[1] not in expired}
 
     def generate_agent_card(self, *, protocol_version: str = "1.0") -> Dict[str, Any]:
         skills = [
@@ -164,6 +188,11 @@ class A2ABridge:
                 "preview": metadata.get("sxp.preview") is True, "message_id": message_id}
 
     def handle_jsonrpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._prune_tasks()
+            return self._dispatch(request)
+
+    def _dispatch(self, request: Dict[str, Any]) -> Dict[str, Any]:
         req_id, method, params = request.get("id"), request.get("method"), request.get("params") or {}
         if not isinstance(params, dict):
             return self._error(req_id, -32602, "Parameters must be an object.")
@@ -176,7 +205,7 @@ class A2ABridge:
             if not isinstance(params.get("id"), str):
                 return self._error(req_id, -32602, "Task ID must be a string.")
             rec = self.tasks.get(params.get("id"))
-            return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(v1=method == "GetTask")} if rec else self._error(req_id, -32001, "Task not found")
+            return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(self.kernel, self.caller_clearance, v1=method == "GetTask")} if rec else self._error(req_id, -32001, "Task not found")
         if method in ("CancelTask", "tasks/cancel"):
             return self._handle_cancel(req_id, params, v1=method == "CancelTask")
         return self._error(req_id, -32601, f"Unsupported A2A method: {method}")
@@ -188,6 +217,8 @@ class A2ABridge:
         except (TypeError, ValueError) as exc:
             return self._error(req_id, -32602, str(exc))
         message_id = parsed["message_id"]
+        if message_id not in self._messages and len(self._messages) >= 4 * self.max_tasks:
+            return self._error(req_id, -32000, "Message retention capacity reached.")
         reservation = (fingerprint, None)
         entry = self._messages.setdefault(message_id, reservation)
         if entry is not reservation:
@@ -206,18 +237,22 @@ class A2ABridge:
             finally:
                 if self._messages.get(message_id) is reservation:
                     del self._messages[message_id]
-        result = {"task": task.to_dict(v1=True)} if v1 else task.to_dict()
+        result = {"task": task.to_dict(self.kernel, self.caller_clearance, v1=True)} if v1 else task.to_dict(self.kernel, self.caller_clearance)
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     def approve_task(self, task_id: str) -> None:
         """Approve a task at the application edge after human authorization."""
-        token = self.tasks[task_id].pending_confirm_token
-        if token is None:
-            raise ValueError("Task is not awaiting approval.")
-        self.kernel.approve_preview(token)
+        with self._lock:
+            self._prune_tasks()
+            task = self.tasks[task_id]
+            if task.state != "input-required" or task.pending_confirm_token is None:
+                raise ValueError("Task is not awaiting approval.")
+            self.kernel.approve_preview(task.pending_confirm_token)
 
     def stream_sse(self, params: Dict[str, Any]) -> Iterator[str]:
-        resp = self._handle_send("sse", params)
+        with self._lock:
+            self._prune_tasks()
+            resp = self._handle_send("sse", params)
         if "error" in resp:
             yield f"event: error\ndata: {json.dumps(resp['error'])}\n\n"
             return
@@ -263,6 +298,8 @@ class A2ABridge:
         spec = self.kernel.targets.get(target)
         if spec is None or not self.caller_clearance.can_access(spec.output_policy):
             return self._error(req_id, -32003, "Skill is unavailable at this clearance.")
+        if len(self.tasks) >= self.max_tasks:
+            return self._error(req_id, -32000, "Task retention capacity reached.")
         rec = _A2ATask(tid, params.get("context") or f"ctx_{secrets.token_hex(16)}", target, deepcopy(args), "working", preview_writes="message_id" in params)
         self.tasks[tid] = rec
         return self._execute(req_id, rec, preview=params.get("preview") is True)
@@ -292,20 +329,21 @@ class A2ABridge:
                 rec.message = "Awaiting human approval." if lease.requires_human_approval else "Awaiting commit."
             else:
                 handle = res["handle"]
-                l1 = self.kernel.store.inspect(handle.ref_id, view="fields", clearance=clearance)
                 if res.get("compensate_handle"):
                     rec.compensate_handles.append(res["compensate_handle"])
-                rec.state, rec.message = "completed", handle.l0_summary
+                rec.state, rec.message = "completed", "Completed."
                 rec.pending_confirm_token = None
                 rec.artifacts = [{
-                    "artifactId": f"{rec.task_id}-result", "name": handle.label, "parts": [{"data": l1["data"]}],
-                    "metadata": {"sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id, "provenance": l1.get("provenance")},
+                    "artifactId": f"{rec.task_id}-result", "name": handle.label, "parts": [],
+                    "metadata": {"sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id, "provenance": handle.provenance.to_dict() if handle.provenance else None},
                 }]
         except Exception as exc:
             waiting = getattr(exc, "code", "") == "HUMAN_APPROVAL_REQUIRED"
             rec.state, rec.message = ("input-required", "Awaiting human approval.") if waiting else ("failed", "Skill execution failed.")
+        if rec.state in ("completed", "failed"):
+            rec.args.clear()
         rec.updated_at_ms = now_ms()
-        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
+        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(self.kernel, self.caller_clearance)}
 
     def _handle_cancel(self, req_id: Any, params: Dict[str, Any], *, v1: bool = False) -> Dict[str, Any]:
         if not isinstance(params.get("id"), str):
@@ -316,5 +354,6 @@ class A2ABridge:
         if v1 and rec.state not in ("input-required", "working"):
             return self._error(req_id, -32002, "Task cannot be canceled")
         rolled = [handle for handle in reversed(rec.compensate_handles) if self.kernel.effects.rollback_handle(handle)]
+        rec.args.clear()
         rec.state, rec.message, rec.updated_at_ms = "canceled", f"Task canceled; rolled back {len(rolled)} handle(s).", now_ms()
-        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(v1=v1)}
+        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(self.kernel, self.caller_clearance, v1=v1)}

@@ -1,10 +1,11 @@
-"""The Thin-Waist SXP AgentKernel (v0.7) — Sync & Async, 3 Projection Modes,
+"""The Thin-Waist SXP AgentKernel (v1.0) — Sync & Async, 3 Projection Modes,
 Orthogonal Integrity + Confidentiality, Idempotency, Merkle Audit Chain, & Wire Dispatch."""
 from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 import inspect as py_inspect
 import secrets
+import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .apps import AppConnector, ElicitationNeeded
 from .budget import Budget, BudgetAccount
@@ -19,7 +20,7 @@ from .projection import (
     flatten_tool_name,
     select_relevant_targets,
 )
-from .realtime import CORE_PROFILE, ElicitationRequest, RealtimeControlPlane, enforce_invariant_dominance
+from .realtime import CORE_PROFILE, ElicitationRequest, RealtimeControlPlane, enforce_invariant_dominance, negotiate_0rtt_profile
 from .security import Capability, CredentialVault, HardRail, evaluate_hard_rails
 from .store import BlobBackend, HandleStore, RefHandle
 from .transport import ReplayGuard, decode_ndjson_frame
@@ -36,6 +37,8 @@ from .types import (
     now_ms,
 )
 
+_RETRY_TTL_MS = 300_000
+_MAX_RETRY_KEYS = 4096
 _GENESIS_AUDIT_HASH = f"sha256:{'0' * 64}"
 _INTERNAL_CLEARANCE = Clearance(max_classification=DataClassification.INTERNAL)
 
@@ -104,7 +107,7 @@ class AgentKernel:
         include_orientation: Optional[bool] = None,
         auto_commit_within_rails: Optional[bool] = None,
         tool_router: Optional[Callable[[str, List[Dict[str, Any]], int], List[str]]] = None,
-        max_dag_nodes: Optional[int] = None,
+        max_dag_nodes: Optional[int] = 10_000,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         max_audit_entries: int = 10_000,
         pii_identity_key: Optional[bytes] = None,
@@ -113,6 +116,8 @@ class AgentKernel:
         self.substrate = substrate
         self.substrate_clearance = substrate_clearance if substrate_clearance is not None else (capability.clearance if capability else _INTERNAL_CLEARANCE)
         self.store = HandleStore(backend=backend, pii_identity_key=pii_identity_key)
+        self._request_budgets: Dict[str, BudgetAccount] = {}
+        self._budget_per_inbound_call = budget is None
         self.budget = BudgetAccount(limit=budget or Budget(wall_ms=60_000, tokens=32_000, depth=6))
         self.capability = capability or Capability(
             allowed_actions={"*"},
@@ -160,7 +165,8 @@ class AgentKernel:
         self._audit_log: List[Dict[str, Any]] = []
         self._audit_seq: int = 0
         self._audit_prev_hash: str = _GENESIS_AUDIT_HASH
-        self._idempotency_cache: Dict[Tuple[str, str, str], Tuple[str, Dict[str, Any]]] = {}
+        self._idempotency_cache: Dict[Tuple[str, str, str], Tuple[int, str, Optional[Dict[str, Any]]]] = {}
+        self._idempotency_lock = threading.Lock()
         self._idempotency_inflight: Set[Tuple[str, str, str]] = set()
 
     def _invalidate_prefix_cache(self) -> None:
@@ -496,6 +502,7 @@ class AgentKernel:
             tool_router=self.tool_router,
         )
         child.store = self.store
+        child._budget_per_inbound_call = False
         child.budget = self.budget if share_budget else self.budget.lease_tranche(fraction=budget_fraction)
         child.dag = self.dag
         child.effects = self.effects
@@ -536,6 +543,7 @@ class AgentKernel:
             auto_commit_within_rails=False,
         )
         sys2.store = self.store
+        sys2._budget_per_inbound_call = False
         sys2.budget = self.budget if share_budget else self.budget.lease_tranche(fraction=0.5)
         sys2.dag = self.dag
         sys2.effects = self.effects
@@ -550,6 +558,7 @@ class AgentKernel:
         sys2._branch_capabilities = dict(self._branch_capabilities)
         sys2._branch_policies = dict(self._branch_policies)
         sys2._rail_totals = self._rail_totals
+        sys2._idempotency_lock = self._idempotency_lock
         sys2._idempotency_cache = self._idempotency_cache
         sys2._idempotency_inflight = self._idempotency_inflight
         sys2.on_event = self.on_event
@@ -630,8 +639,11 @@ class AgentKernel:
         self.store._check_write_policy(spec.output_policy)
         if preview:
             self.store._check_write_policy(branch_policy)
-        self.budget.check_and_consume(tokens=tokens_cost, cost_micros=cost_micros, depth_delta=0, teardown=teardown, current_ms=current_ms)
+        account = self._request_budgets.get(branch, self.budget)
+        account.check_and_consume(tokens=tokens_cost, cost_micros=cost_micros, depth_delta=0, teardown=teardown, current_ms=current_ms)
 
+        if spec.requires_human_approval and not preview and not confirm_token:
+            raise SXPError("HUMAN_APPROVAL_REQUIRED", "Preview and approve the action before committing.")
         rail_increments = evaluate_hard_rails(
             self.rails,
             action=target,
@@ -811,20 +823,58 @@ class AgentKernel:
         for rid, inc in rail_increments.items():
             self._rail_totals[rid] = max(0.0, self._rail_totals.get(rid, 0.0) - inc)
 
-    def _check_idempotency(self, target: str, args: Dict[str, Any], idempotency_key: Optional[str], preview: bool, namespace: str) -> Tuple[Optional[Tuple[str, str, str]], Optional[str], Optional[Dict[str, Any]]]:
-        if idempotency_key is None or preview:
+    def _reserve_idempotency(self, key: Tuple[str, str, str], args_hash: str) -> Optional[Dict[str, Any]]:
+        with self._idempotency_lock:
+            t = now_ms()
+            while self._idempotency_cache:
+                oldest = next(iter(self._idempotency_cache))
+                if self._idempotency_cache[oldest][0] > t:
+                    break
+                del self._idempotency_cache[oldest]
+            if key in self._idempotency_inflight:
+                raise SXPError("IDEMPOTENCY_IN_FLIGHT", "This key is currently executing.")
+            cached = self._idempotency_cache.get(key)
+            if cached is not None:
+                _, previous_hash, result = cached
+                if previous_hash != args_hash:
+                    raise SXPError("IDEMPOTENCY_CONFLICT", "Idempotency key reused with different arguments.")
+                handle = self.store.get_handle(result["handle"].ref_id) if result else None
+                if handle is None or handle.is_expired():
+                    raise SXPError("IDEMPOTENCY_RESULT_UNAVAILABLE", "The original result is unavailable.")
+                return {**deepcopy(result), "idempotent_replay": True}
+            if len(self._idempotency_cache) + len(self._idempotency_inflight) >= _MAX_RETRY_KEYS:
+                raise SXPError("IDEMPOTENCY_CAPACITY", "The retry window is full.")
+            self._idempotency_inflight.add(key)
+            return None
+
+    def _begin_idempotency(
+        self, target: str, args: Dict[str, Any], key: Optional[str], preview: bool,
+        branch: str, namespace: Optional[str], scope: Optional[str], inbound_taint: Optional[TaintLevel],
+        profile_payload: Optional[Dict[str, Any]], current_ms: Optional[int],
+    ) -> Tuple[Optional[Tuple[str, str, str]], Optional[str], Optional[Dict[str, Any]]]:
+        if key is None or preview:
             return None, None, None
-        ikey = (namespace, target, idempotency_key)
-        ahash = content_hash(args)
-        if ikey in self._idempotency_inflight:
-            raise SXPError("IDEMPOTENCY_IN_FLIGHT", f"Idempotency key '{idempotency_key}' for '{target}' is currently executing.")
-        cached = self._idempotency_cache.get(ikey)
-        if cached is not None:
-            prev_hash, prev_res = cached
-            if prev_hash != ahash:
-                raise SXPError("IDEMPOTENCY_CONFLICT", f"Idempotency key '{idempotency_key}' for '{target}' was reused with different arguments.")
-            return ikey, ahash, {**prev_res, "idempotent_replay": True}
-        return ikey, ahash, None
+        if not isinstance(key, str) or not key:
+            raise SXPError("INVALID_IDEMPOTENCY_KEY", "A nonempty string key is required.")
+        _, cap, _, _ = self._authorize_call(
+            target, branch=branch, preview=False, scope=scope, inbound_taint=inbound_taint,
+            profile_payload=profile_payload, current_ms=current_ms,
+        )
+        ikey = (content_hash([namespace or branch, cap.subject, scope]), target, key)
+        args_hash = content_hash(args)
+        replay = self._reserve_idempotency(ikey, args_hash)
+        if replay is not None:
+            cap.clearance.permits(replay["handle"].policy, context_label=f"branch:{branch}")
+        return ikey, args_hash, replay
+
+    def _finish_idempotency(self, key: Tuple[str, str, str], args_hash: str,
+                            handler_returned: bool, result: Optional[Dict[str, Any]]) -> None:
+        with self._idempotency_lock:
+            try:
+                if handler_returned:
+                    self._idempotency_cache[key] = (now_ms() + _RETRY_TTL_MS, args_hash, result)
+            finally:
+                self._idempotency_inflight.remove(key)
 
     def call(
         self,
@@ -847,49 +897,45 @@ class AgentKernel:
         _idempotency_namespace: Optional[str] = None,
     ) -> Dict[str, Any]:
         branch = self.active_branch if _branch is None else _branch
-        ikey, ahash, replay = self._check_idempotency(target, args, idempotency_key, preview, _idempotency_namespace or branch)
+        ikey, args_hash, replay = self._begin_idempotency(
+            target, args, idempotency_key, preview, branch, _idempotency_namespace,
+            scope, inbound_taint, profile_payload, current_ms,
+        )
         if replay is not None:
-            _, cap, _, _ = self._authorize_call(
-                target, branch=branch, preview=preview, scope=scope, inbound_taint=inbound_taint,
-                profile_payload=profile_payload, current_ms=current_ms,
-            )
-            cap.clearance.permits(replay["handle"].policy, context_label=f"branch:{branch}")
             return replay
-
-        spec_peek = self.targets.get(target)
-        tainted = self.dag.branch_taint.get(branch, False) or (self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA)
-        if _branch is None and inbound_taint is None and spec_peek is not None and not preview and confirm_token is None and self._can_auto_commit_bounded(spec_peek, tainted):
-            prev_res = self.call(target, args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, _suppress_preview=True)
-            return self.call(target, args, preview=False, confirm_token=prev_res["lease"].confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, sender_l0_hint=sender_l0_hint, current_ms=current_ms, idempotency_key=idempotency_key)
-
+        handler_returned = False
+        cached_result = None
         try:
-            spec, branch, cap, branch_policy, resolved_cred, branch_tainted, rail_increments = self._preflight(
-                target, args, preview=preview, confirm_token=confirm_token, scope=scope,
-                tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown,
-                inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, branch=branch,
-            )
-        except Exception as exc:
-            self._record_audit("call.blocked", branch=branch, target=target, status=getattr(exc, "code", type(exc).__name__))
-            raise
-        if preview:
-            return self._run_preview(
-                spec, args, branch=branch, cap=cap, branch_policy=branch_policy,
-                branch_tainted=branch_tainted, current_ms=current_ms, suppress=_suppress_preview or _branch is not None,
-                lease_scope=_idempotency_namespace or branch,
-            )
-        if confirm_token is not None:
-            state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
-            self.effects.verify_and_consume_lease(
-                confirm_token, action=target, args=args, current_state=state_obj,
-                caller_subject=cap.subject, caller_branch=_idempotency_namespace or branch, current_ms=current_ms,
-            )
+            spec_peek = self.targets.get(target)
+            tainted = self.dag.branch_taint.get(branch, False) or (self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA)
+            if _branch is None and inbound_taint is None and spec_peek is not None and not preview and confirm_token is None and self._can_auto_commit_bounded(spec_peek, tainted):
+                prev_res = self.call(target, args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, _suppress_preview=True)
+                confirm_token = prev_res["lease"].confirm_token
 
-        args_hash = ahash or content_hash(args)
-        # Optimistically reserve cumulative rails & idempotency key before invoking handler!
-        self._reserve_rails(rail_increments)
-        if ikey is not None:
-            self._idempotency_inflight.add(ikey)
-        try:
+            try:
+                spec, branch, cap, branch_policy, resolved_cred, branch_tainted, rail_increments = self._preflight(
+                    target, args, preview=preview, confirm_token=confirm_token, scope=scope,
+                    tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown,
+                    inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, branch=branch,
+                )
+            except Exception as exc:
+                self._record_audit("call.blocked", branch=branch, target=target, status=getattr(exc, "code", type(exc).__name__))
+                raise
+            if preview:
+                return self._run_preview(
+                    spec, args, branch=branch, cap=cap, branch_policy=branch_policy,
+                    branch_tainted=branch_tainted, current_ms=current_ms, suppress=_suppress_preview or _branch is not None,
+                    lease_scope=_idempotency_namespace or branch,
+                )
+            if confirm_token is not None:
+                state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
+                self.effects.verify_and_consume_lease(
+                    confirm_token, action=target, args=args, current_state=state_obj,
+                    caller_subject=cap.subject, caller_branch=_idempotency_namespace or branch, current_ms=current_ms,
+                )
+
+            args_hash = args_hash or content_hash(args)
+            self._reserve_rails(rail_increments)
             try:
                 raw_result = spec.fn(args, credential=resolved_cred) if (resolved_cred is not None and spec._accepts_credential) else spec.fn(args)
             except ElicitationNeeded as exc:
@@ -900,15 +946,16 @@ class AgentKernel:
                 if resolved_cred is not None:
                     raise type(exc)(self.vault.scrub_secrets(str(exc))) from None
                 raise
+            handler_returned = True
             if resolved_cred is not None:
                 raw_result = WrappedResult(self.vault.scrub_secrets(raw_result.data), raw_result.provenance) if isinstance(raw_result, WrappedResult) else self.vault.scrub_secrets(raw_result)
             out = self._postflight(spec, args, raw_result, branch=branch, cap=cap, branch_policy=branch_policy, sender_l0_hint=sender_l0_hint, args_hash=args_hash, publish=_branch is None)
-            if ikey is not None and ahash is not None:
-                self._idempotency_cache[ikey] = (ahash, out)
+            if ikey is not None:
+                cached_result = deepcopy(out)
             return out
         finally:
             if ikey is not None:
-                self._idempotency_inflight.discard(ikey)
+                self._finish_idempotency(ikey, args_hash, handler_returned, cached_result)
 
     async def acall(
         self,
@@ -932,22 +979,21 @@ class AgentKernel:
     ) -> Dict[str, Any]:
         """Async-native guarded call for asyncio Python stacks (FastAPI, Playwright, async SDKs)."""
         branch = self.active_branch if _branch is None else _branch
-        ikey, ahash, replay = self._check_idempotency(target, args, idempotency_key, preview, _idempotency_namespace or branch)
+        ikey, args_hash, replay = self._begin_idempotency(
+            target, args, idempotency_key, preview, branch, _idempotency_namespace,
+            scope, inbound_taint, profile_payload, current_ms,
+        )
         if replay is not None:
-            _, cap, _, _ = self._authorize_call(
-                target, branch=branch, preview=preview, scope=scope, inbound_taint=inbound_taint,
-                profile_payload=profile_payload, current_ms=current_ms,
-            )
-            cap.clearance.permits(replay["handle"].policy, context_label=f"branch:{branch}")
             return replay
-
-        spec_peek = self.targets.get(target)
-        tainted = self.dag.branch_taint.get(branch, False) or (self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA)
-        if _branch is None and inbound_taint is None and spec_peek is not None and not preview and confirm_token is None and self._can_auto_commit_bounded(spec_peek, tainted):
-            prev_res = await self.acall(target, args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, _suppress_preview=True)
-            return await self.acall(target, args, preview=False, confirm_token=prev_res["lease"].confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, sender_l0_hint=sender_l0_hint, current_ms=current_ms, idempotency_key=idempotency_key)
-
+        handler_returned = False
+        cached_result = None
         try:
+            spec_peek = self.targets.get(target)
+            tainted = self.dag.branch_taint.get(branch, False) or (self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA)
+            if _branch is None and inbound_taint is None and spec_peek is not None and not preview and confirm_token is None and self._can_auto_commit_bounded(spec_peek, tainted):
+                prev_res = await self.acall(target, args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload, current_ms=current_ms, _suppress_preview=True)
+                confirm_token = prev_res["lease"].confirm_token
+
             try:
                 spec, branch, cap, branch_policy, resolved_cred, branch_tainted, rail_increments = self._preflight(
                     target, args, preview=preview, confirm_token=confirm_token, scope=scope,
@@ -970,11 +1016,8 @@ class AgentKernel:
                     caller_subject=cap.subject, caller_branch=_idempotency_namespace or branch, current_ms=current_ms,
                 )
 
-            args_hash = ahash or content_hash(args)
-            # Optimistically reserve cumulative rails & idempotency key BEFORE awaiting handler to prevent async double-spend races!
+            args_hash = args_hash or content_hash(args)
             self._reserve_rails(rail_increments)
-            if ikey is not None:
-                self._idempotency_inflight.add(ikey)
             try:
                 res = spec.fn(args, credential=resolved_cred) if (resolved_cred is not None and spec._accepts_credential) else spec.fn(args)
                 raw_result = await res if py_inspect.isawaitable(res) else res
@@ -986,15 +1029,16 @@ class AgentKernel:
                 if resolved_cred is not None:
                     raise type(exc)(self.vault.scrub_secrets(str(exc))) from None
                 raise
+            handler_returned = True
             if resolved_cred is not None:
                 raw_result = WrappedResult(self.vault.scrub_secrets(raw_result.data), raw_result.provenance) if isinstance(raw_result, WrappedResult) else self.vault.scrub_secrets(raw_result)
             out = self._postflight(spec, args, raw_result, branch=branch, cap=cap, branch_policy=branch_policy, sender_l0_hint=sender_l0_hint, args_hash=args_hash, publish=_branch is None)
-            if ikey is not None and ahash is not None:
-                self._idempotency_cache[ikey] = (ahash, out)
+            if ikey is not None:
+                cached_result = deepcopy(out)
             return out
         finally:
             if ikey is not None:
-                self._idempotency_inflight.discard(ikey)
+                self._finish_idempotency(ikey, args_hash, handler_returned, cached_result)
 
     def handle_envelope(
         self,
@@ -1026,9 +1070,15 @@ class AgentKernel:
         if isinstance(env.payload.get("profile_payload"), dict):
             enforce_invariant_dominance(env.payload["profile_payload"])
 
-        target = str(env.payload.get("target", ""))
-        args = dict(env.payload.get("args") or {})
-        preview = bool(env.payload.get("preview", False))
+        target = env.payload.get("target")
+        args = env.payload.get("args", {})
+        preview = env.payload.get("preview", False)
+        if not isinstance(target, str) or not target or not isinstance(args, dict) or not isinstance(preview, bool):
+            raise SXPError("INVALID_FRAME", "A target name, object arguments and boolean preview are required.")
+        for name in ("confirm_token", "idempotency_key"):
+            value = env.payload.get(name)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise SXPError("INVALID_FRAME", f"{name} must be a nonempty string.")
         confirm_token = env.payload.get("confirm_token")
         idem_key = env.payload.get("idempotency_key")
         inbound_cap = Capability.from_dict(env.capability)
@@ -1078,7 +1128,7 @@ class AgentKernel:
             effect=spec.effect if spec is not None else EffectClass.READ,
             rails=[r.to_dict() for r in self.rails],
             provenance=handle.provenance if handle is not None else None,
-            profile=ProfileDescriptor(active=env.profile.active, supported=list(self.supported_profiles)),
+            profile=negotiate_0rtt_profile(self.supported_profiles, env.profile.supported),
             payload=reply_payload,
         )
 
@@ -1090,6 +1140,8 @@ class AgentKernel:
         prefix = f"_{bridge}_{namespace}_"
         branch = f"_{bridge}_{secrets.token_hex(12)}"
         self.dag.fork(self.active_branch, branch, reason=f"Inbound {bridge} call")
+        if self._budget_per_inbound_call:
+            self._request_budgets[branch] = BudgetAccount(self.budget.limit)
         self._branch_capabilities[branch] = capability
         self._branch_policies[branch] = self._branch_policies[self.active_branch]
         try:
@@ -1098,6 +1150,7 @@ class AgentKernel:
                 idempotency_key=idempotency_key, _branch=branch, _idempotency_namespace=prefix,
             )
         finally:
+            self._request_budgets.pop(branch, None)
             self._branch_capabilities.pop(branch, None)
             self._branch_policies.pop(branch, None)
             self.dag.branches.pop(branch, None)

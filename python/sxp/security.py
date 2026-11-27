@@ -348,18 +348,18 @@ _CTRL_AND_ZERO_WIDTH_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\
 def _extract_numeric_field_values(obj: Any, field_name: str, _depth: int = 0) -> List[Any]:
     """Recursively find all values for `field_name` across nested dicts/lists (bounded depth)."""
     if _depth > 12:
-        return []
+        raise SXPError("ARGUMENT_DEPTH_EXCEEDED", "Numeric rail arguments exceed the maximum nesting depth.")
     target_norm = unicodedata.normalize("NFKC", field_name).lower()
     found: List[Any] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
             if unicodedata.normalize("NFKC", str(k)).lower() == target_norm:
                 found.append(v)
-            if isinstance(v, (dict, list)):
+            if isinstance(v, (dict, list, tuple)):
                 found.extend(_extract_numeric_field_values(v, field_name, _depth + 1))
-    elif isinstance(obj, list):
+    elif isinstance(obj, (list, tuple)):
         for item in obj:
-            if isinstance(item, (dict, list)):
+            if isinstance(item, (dict, list, tuple)):
                 found.extend(_extract_numeric_field_values(item, field_name, _depth + 1))
     return found
 

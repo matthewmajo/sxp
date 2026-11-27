@@ -50,7 +50,7 @@ class EffectClass(str, Enum):
 
     @property
     def is_mutating(self) -> bool:
-        return self.rank >= _EFFECT_RANK[EffectClass.SOFT_HOLD]
+        return self.rank > _EFFECT_RANK[EffectClass.READ]
 
 
 _EFFECT_RANK: Dict[EffectClass, int] = {

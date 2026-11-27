@@ -96,6 +96,10 @@ class RealtimeControlPlane:
             causal_node_id=causal_node_id,
             expires_at_ms=t + ttl_ms,
         )
+        if len(self.leases) >= 4096:
+            self.leases = {key: value for key, value in self.leases.items() if value.active and value.expires_at_ms >= t}
+            if len(self.leases) >= 4096:
+                raise SXPError("LEASE_CAPACITY", "Too many outstanding assumption leases.")
         self.leases[lease.lease_id] = lease
         return lease
 
@@ -142,6 +146,11 @@ class RealtimeControlPlane:
             field_rules=dict(field_rules or {}),
             expires_at_ms=t + ttl_ms,
         )
+        if len(self.elicitations) >= 4096:
+            self.elicitations = {key: value for key, value in self.elicitations.items()
+                                 if value.status == "pending" and value.expires_at_ms >= t}
+            if len(self.elicitations) >= 4096:
+                raise SXPError("ELICIT_CAPACITY", "Too many pending elicitations.")
         self.elicitations[req.elicit_id] = req
         self.send_signal(ControlSignal(kind="elicit", payload=req.to_public_dict(), issued_at_ms=t))
         return req

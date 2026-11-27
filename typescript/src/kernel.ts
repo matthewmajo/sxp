@@ -2,7 +2,7 @@ import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
 import { HandleStore } from "./store.js";
-import { CORE_PROFILE, decodeNdjsonFrame, ReplayGuard } from "./transport.js";
+import { CORE_PROFILE, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
   CLASSIFICATION_RANK, EFFECT_RANK, SXPError, TAINT_RANK,
   type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
@@ -74,23 +74,50 @@ export interface AuditEntry {
 export class CausalDAG {
   readonly branches = new Map<string, string | null>([["main", null]]);
   readonly branchTaint = new Map<string, boolean>([["main", false]]);
-  private readonly children = new Map<string, string[]>();
+  private readonly children = new Map<string, Set<string>>();
+  private readonly parents = new Map<string, string[]>();
   private seq = 0;
 
-  append(branch: string, _kind: string, _summary: string, opts?: { tainted?: boolean; extraParents?: string[] }): string {
-    const parents: string[] = [];
-    const head = this.branches.get(branch) ?? null;
-    if (head) parents.push(head);
-    for (const p of opts?.extraParents ?? []) {
-      if (!parents.includes(p)) parents.push(p);
+  constructor(private readonly maxNodes = 10_000) {
+    if (!Number.isSafeInteger(maxNodes) || maxNodes < 1) throw new RangeError("Invalid DAG capacity.");
+  }
+
+  descendants(node: string): Set<string> {
+    const result = new Set([node]);
+    const pending = [node];
+    while (pending.length) {
+      for (const child of this.children.get(pending.pop()!) ?? []) {
+        if (!result.has(child)) {
+          result.add(child);
+          pending.push(child);
+        }
+      }
     }
+    return result;
+  }
+
+  append(branch: string, _kind: string, _summary: string, opts?: { tainted?: boolean; extraParents?: string[] }): string {
     const effTaint = Boolean(opts?.tainted) || Boolean(this.branchTaint.get(branch));
     this.seq += 1;
     const nodeId = `n${this.seq}`;
-    for (const p of parents) {
-      const list = this.children.get(p) ?? [];
-      list.push(nodeId);
-      this.children.set(p, list);
+    const head = this.branches.get(branch);
+    const links = new Set(opts?.extraParents);
+    if (head) links.add(head);
+    this.parents.set(nodeId, [...links]);
+    for (const parent of links) {
+      const children = this.children.get(parent) ?? new Set<string>();
+      children.add(nodeId);
+      this.children.set(parent, children);
+    }
+    if (this.parents.size > this.maxNodes) {
+      const oldest = this.parents.keys().next().value!;
+      for (const parent of this.parents.get(oldest)!) {
+        const children = this.children.get(parent);
+        children?.delete(oldest);
+        if (!children?.size) this.children.delete(parent);
+      }
+      this.parents.delete(oldest);
+      this.children.delete(oldest);
     }
     this.branches.set(branch, nodeId);
     this.branchTaint.set(branch, effTaint);
@@ -245,6 +272,8 @@ export class AgentKernel {
   readonly prompts = new Map<string, { name: string; template: string; description: string; arguments: Array<Record<string, unknown>> }>();
   activeBranch = "main";
   onEvent?: (entry: AuditEntry) => void;
+  private readonly budgetPerInboundCall: boolean;
+  private readonly requestBudgets = new Map<string, BudgetAccount>();
   private readonly maxAuditEntries: number;
   private readonly branchCapabilities = new Map<string, CapabilityToken>();
   private readonly branchPolicies = new Map<string, DataPolicy>();
@@ -265,13 +294,13 @@ export class AgentKernel {
   private auditLog: AuditEntry[] = [];
   private auditSeq = 0;
   private auditPrevHash = GENESIS_AUDIT_HASH;
-  private idempotencyCache = new Map<string, { argsHash: string; result: CallResult }>();
+  private idempotencyCache = new Map<string, { expiresAtMs: number; argsHash: string; result?: CallResult }>();
   private idempotencyInFlight = new Set<string>();
 
   constructor(opts?: {
     agentId?: string;
     mode?: ProjectionMode;
-    budget?: BudgetLimit;
+    budget?: BudgetLimit | BudgetAccount;
     rails?: HardRail[];
     vault?: CredentialVault;
     capability?: CapabilityToken;
@@ -295,7 +324,8 @@ export class AgentKernel {
     this.store = opts?.store ?? new HandleStore({ maxBytes: opts?.maxStoreBytes, maxItems: opts?.maxStoreItems });
     this.railTotals = opts?.railTotals ?? new Map<string, number>();
     this.dag = opts?.dag ?? new CausalDAG();
-    this.budget = new BudgetAccount(opts?.budget ?? { wall_ms: 60_000, tokens: 32_000, depth: 6 });
+    this.budgetPerInboundCall = opts?.budget === undefined;
+    this.budget = opts?.budget instanceof BudgetAccount ? opts.budget : new BudgetAccount(opts?.budget ?? { wall_ms: 60_000, tokens: 32_000, depth: 6 });
     this.rails = structuredClone(opts?.rails ?? DEFAULT_RAILS);
     this.vault = opts?.vault ?? new CredentialVault();
     this.substrateClearance = opts?.substrateClearance ?? opts?.capability?.clearance ?? INTERNAL_CLEARANCE;
@@ -472,7 +502,7 @@ export class AgentKernel {
 
   approvePreview(confirmToken: string): void {
     const lease = this.leases.get(confirmToken);
-    if (!lease || lease.consumed) throw new SXPError("STATE_DRIFT", "Unknown or consumed confirmToken.");
+    if (!lease || lease.consumed || Date.now() > lease.expiresAtMs) throw new SXPError("STATE_DRIFT", "Unknown or consumed confirmToken.");
     lease.humanApproved = true;
   }
 
@@ -508,6 +538,7 @@ export class AgentKernel {
   resolveElicitationResponse(elicitId: string, response: Record<string, unknown>): ElicitationRequest {
     const req = this.elicitations.get(elicitId);
     if (!req || req.status !== "pending" || Date.now() > req.expires_at_ms) throw new SXPError("ELICIT_INVALID", "Unknown, expired or resolved elicitation.");
+    this.elicitations.delete(elicitId);
     req.status = "resolved";
     req.response = structuredClone(response);
     return req;
@@ -568,7 +599,7 @@ export class AgentKernel {
   ): Promise<CallResult> {
     const branch = opts?.branch ?? this.activeBranch;
     const namespace = opts?.namespace ?? branch;
-    const idemKey = opts?.idempotencyKey && !opts.preview ? JSON.stringify([namespace, target, opts.idempotencyKey]) : null;
+    let reservedKey: string | null = null;
     args = structuredClone(args);
     let argsHash: string | undefined;
     let argsHashError: unknown;
@@ -595,7 +626,16 @@ export class AgentKernel {
       const outPolicy = spec.outputPolicy ?? DEFAULT_POLICY;
       checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, outPolicy, "active_branch");
 
-      if (idemKey) {
+      let keyToReserve: string | null = null;
+      const key = opts?.idempotencyKey;
+      if (key != null && !opts?.preview) {
+        if (typeof key !== "string" || !key) throw new SXPError("INVALID_IDEMPOTENCY_KEY", "A nonempty string key is required.");
+        const idemKey = JSON.stringify([namespace, cap.subject, opts?.scope ?? null, target, key]);
+        const now = Date.now();
+        for (const [oldKey, entry] of this.idempotencyCache) {
+          if (entry.expiresAtMs > now) break;
+          this.idempotencyCache.delete(oldKey);
+        }
         if (argsHash === undefined) throw argsHashError;
         if (this.idempotencyInFlight.has(idemKey)) {
           throw new SXPError("IDEMPOTENCY_IN_FLIGHT", `Idempotency key '${opts?.idempotencyKey}' for '${target}' is in flight.`);
@@ -603,21 +643,39 @@ export class AgentKernel {
         const cached = this.idempotencyCache.get(idemKey);
         if (cached) {
           if (cached.argsHash !== argsHash) throw new SXPError("IDEMPOTENCY_CONFLICT", "Idempotency key reused with different arguments.");
-          if (cached.result.handle) checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, cached.result.handle.policy, "active_branch");
-          return { ...cached.result, idempotentReplay: true };
+          const handle = cached.result?.handle && this.store.getHandle(cached.result.handle.ref_id);
+          if (!cached.result || !handle || (handle.expires_at_ms != null && now > handle.expires_at_ms)) {
+            throw new SXPError("IDEMPOTENCY_RESULT_UNAVAILABLE", "The original result is unavailable.");
+          }
+          checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, handle.policy, "active_branch");
+          return { ...structuredClone(cached.result), idempotentReplay: true };
         }
+        if (this.idempotencyCache.size + this.idempotencyInFlight.size >= 4096) {
+          throw new SXPError("IDEMPOTENCY_CAPACITY", "The retry window is full.");
+        }
+        keyToReserve = idemKey;
       }
-      this.budget.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
 
       if (!opts?.branch && this.autoCommitWithinRails && !opts?.preview && !opts?.confirmToken && effect === "soft_hold" && spec.undoFactory && !spec.requiresHumanApproval && !branchTainted) {
         const prev = await this.call(target, args, { preview: true, teardown: opts?.teardown, inboundTaint: opts?.inboundTaint, scope: opts?.scope });
-        this.pendingHandles.pop();
-        return this.call(target, args, { ...opts, preview: false, confirmToken: prev.confirmToken });
+        const index = this.pendingHandles.findIndex((handle) => handle.ref_id === prev.handle?.ref_id);
+        if (index >= 0) this.pendingHandles.splice(index, 1);
+        return this.call(target, args, { ...opts, confirmToken: prev.confirmToken });
       }
+      if (keyToReserve) {
+        this.idempotencyInFlight.add(keyToReserve);
+        reservedKey = keyToReserve;
+      }
+      const account = this.requestBudgets.get(branch) ?? this.budget;
+      account.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
 
+      if (spec.requiresHumanApproval && !opts?.preview && !opts?.confirmToken) {
+        throw new SXPError("HUMAN_APPROVAL_REQUIRED", "Preview and approve the action before committing.");
+      }
       const pendingRailInc = new Map<string, number>();
       const extractFieldVals = (obj: unknown, key: string, depth = 0): unknown[] => {
-        if (depth > 12 || obj === null || typeof obj !== "object") return [];
+        if (obj === null || typeof obj !== "object") return [];
+        if (depth > 12) throw new SXPError("ARGUMENT_DEPTH_EXCEEDED", "Numeric rail arguments exceed the maximum nesting depth.");
         if (Array.isArray(obj)) return obj.flatMap((x) => extractFieldVals(x, key, depth + 1));
         const targetKey = key.normalize("NFKC").toLowerCase();
         const out: unknown[] = [];
@@ -687,11 +745,18 @@ export class AgentKernel {
         const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
         const confirmToken = `cfm_${crypto.randomUUID()}`;
         const requiresHuman = Boolean(spec.requiresHumanApproval) || this.rails.some((r) => r.kind === "require_human_approval" && EFFECT_RANK[effect] >= Number(r.params.min_effect_rank ?? EFFECT_RANK.irreversible));
+        const stateHash = await contentHash(stateObj);
+        const now = Date.now();
+        for (const [token, lease] of this.leases) {
+          if (lease.expiresAtMs >= now) break;
+          this.leases.delete(token);
+        }
+        if (this.leases.size >= 4096) throw new SXPError("LEASE_CAPACITY", "Too many outstanding previews.");
         this.leases.set(confirmToken, {
           action: target,
           argsHash,
-          stateHash: await contentHash(stateObj),
-          expiresAtMs: Date.now() + 30_000,
+          stateHash,
+          expiresAtMs: now + 30_000,
           requiresHuman,
           humanApproved: false,
           consumed: false,
@@ -705,7 +770,6 @@ export class AgentKernel {
       }
 
       this.reserveRails(pendingRailInc);
-      if (idemKey) this.idempotencyInFlight.add(idemKey);
       let committed = false;
       try {
         if (opts?.confirmToken) {
@@ -738,8 +802,15 @@ export class AgentKernel {
           result = await spec.fn(args, resolvedCred);
         } catch (err) {
           if (err instanceof ElicitationNeeded) {
+            const req: ElicitationRequest = { elicit_id: `elicit_${crypto.randomUUID()}`, source_id: spec.appId ?? target, kind: err.kind, prompt: err.message, input_schema: err.inputSchema, expires_at_ms: Date.now() + 300_000, status: "pending" };
+            if (this.elicitations.size >= 4096) {
+              const now = Date.now();
+              for (const [id, request] of this.elicitations) {
+                if (request.expires_at_ms < now) this.elicitations.delete(id);
+              }
+              if (this.elicitations.size >= 4096) throw new SXPError("ELICIT_CAPACITY", "Too many pending elicitations.");
+            }
             this.refundRails(pendingRailInc);
-            const req: ElicitationRequest = { elicit_id: `elicit_${Math.random().toString(16).slice(2, 14)}`, source_id: spec.appId ?? target, kind: err.kind, prompt: err.message, input_schema: err.inputSchema, expires_at_ms: Date.now() + 300_000, status: "pending" };
             this.elicitations.set(req.elicit_id, req);
             if (!opts?.branch) this.pendingWarnings.push(`Paused for user elicitation [${req.elicit_id}] from '${req.source_id}': ${req.prompt}`);
             await this.recordAudit("call.elicitation", { branch, target, effect, status: "paused", details: { elicit_id: req.elicit_id } });
@@ -771,20 +842,21 @@ export class AgentKernel {
         await this.recordAudit("call.commit", { branch, target, effect, status: "ok", refId: handle.ref_id, details: { args_hash: argsHash } });
 
         const out: CallResult = { preview: false, pausedForElicitation: false, handle, compensateHandle };
-        if (idemKey) {
-          this.idempotencyCache.set(idemKey, { argsHash, result: out });
+        if (reservedKey) {
+          this.idempotencyCache.set(reservedKey, { expiresAtMs: Date.now() + 300_000, argsHash, result: structuredClone(out) });
         }
         return out;
       } catch (err) {
         if (!committed) this.refundRails(pendingRailInc);
+        else if (reservedKey) this.idempotencyCache.set(reservedKey, { expiresAtMs: Date.now() + 300_000, argsHash });
         throw err;
-      } finally {
-        if (idemKey) this.idempotencyInFlight.delete(idemKey);
       }
     } catch (err) {
       const code = err instanceof SXPError ? err.code : (err instanceof Error ? err.name : "ERROR");
       await this.recordAudit("call.blocked", { branch, target, effect, status: code });
       throw err;
+    } finally {
+      if (reservedKey) this.idempotencyInFlight.delete(reservedKey);
     }
   }
 
@@ -851,7 +923,7 @@ export class AgentKernel {
     const child = new AgentKernel({
       agentId,
       mode: opts?.mode ?? this.mode,
-      budget: this.budget.limit,
+      budget: this.budget,
       rails: this.rails,
       vault: this.vault,
       capability: childCap,
@@ -875,7 +947,7 @@ export class AgentKernel {
     const sys2 = new AgentKernel({
       agentId: "system2-planner",
       mode,
-      budget: this.budget.limit,
+      budget: this.budget,
       rails: this.rails,
       vault: this.vault,
       capability: this.capability,
@@ -920,9 +992,16 @@ export class AgentKernel {
     if (opts?.replayGuard) opts.replayGuard.checkAndRecord(env.id);
 
     const payload = env.payload ?? {};
-    const target = String(payload.target ?? "");
-    const args = (payload.args as Record<string, unknown>) ?? {};
-    const preview = Boolean(payload.preview);
+    const target = payload.target;
+    const args = payload.args === undefined ? {} : payload.args;
+    const preview = payload.preview === undefined ? false : payload.preview;
+    if (typeof target !== "string" || !target || !args || typeof args !== "object" || Array.isArray(args) || typeof preview !== "boolean") {
+      throw new SXPError("INVALID_FRAME", "A target name, object arguments and boolean preview are required.");
+    }
+    for (const name of ["confirm_token", "idempotency_key"]) {
+      const value = payload[name];
+      if (value != null && (typeof value !== "string" || !value)) throw new SXPError("INVALID_FRAME", name + " must be a nonempty string.");
+    }
     const confirmToken = typeof payload.confirm_token === "string" ? payload.confirm_token : undefined;
     const idempotencyKey = typeof payload.idempotency_key === "string" ? payload.idempotency_key : undefined;
     const scope = payload.scope;
@@ -957,7 +1036,7 @@ export class AgentKernel {
     checkClearance(clearance, spec.outputPolicy ?? DEFAULT_POLICY, "sxp_wire_caller");
     const { signature: _signature, ...claims } = remote;
     const namespace = await contentHash([this.activeBranch, claims, scope ?? null]);
-    const res = await this.callInbound("wire", namespace, target, args, { preview, confirmToken, capability: cap, idempotencyKey, scope: scope ?? undefined });
+    const res = await this.callInbound("wire", namespace, target, args as Record<string, unknown>, { preview, confirmToken, capability: cap, idempotencyKey, scope: scope ?? undefined });
 
     const replyPayload: Record<string, unknown> = { ok: true, target, preview: res.preview };
     if (res.idempotentReplay) replyPayload.idempotent_replay = true;
@@ -982,7 +1061,7 @@ export class AgentKernel {
       effect: spec?.effect ?? "read",
       rails: this.rails,
       provenance: res.handle?.provenance ?? null,
-      profile: { active: env.profile.active, supported: [...this.supportedProfiles] },
+      profile: negotiate0rttProfile(this.supportedProfiles, env.profile.supported),
       payload: replyPayload,
     };
     return { ...replyBody, id: await contentHash(replyBody) };
@@ -994,12 +1073,14 @@ export class AgentKernel {
   ): Promise<CallResult> {
     const parent = this.activeBranch;
     const branch = `_${bridge}_${crypto.randomUUID()}`;
+    if (this.budgetPerInboundCall) this.requestBudgets.set(branch, new BudgetAccount(this.budget.limit));
     this.dag.fork(parent, branch, `Inbound ${bridge} call`);
     this.branchCapabilities.set(branch, opts.capability);
     this.branchPolicies.set(branch, this.branchPolicies.get(parent)!);
     try {
       return await this.call(target, args, { ...opts, branch, namespace: `_${bridge}_${namespace}_` });
     } finally {
+      this.requestBudgets.delete(branch);
       this.branchCapabilities.delete(branch);
       this.branchPolicies.delete(branch);
       this.dag.branches.delete(branch);

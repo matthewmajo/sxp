@@ -14,10 +14,14 @@ import zlib
 from .canonical import canonical_bytes, canonical_json, content_hash
 from .privacy import Clearance
 from .realtime import CORE_PROFILE, negotiate_0rtt_profile
-from .types import CoreEnvelope, ProfileDescriptor, now_ms
+from .types import CoreEnvelope, ProfileDescriptor, SXPError, now_ms
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap prevents decompression / line OOM bombs
 MAX_RAILS_CACHE_ENTRIES = 256
+
+
+class _FrameTooLarge(ValueError):
+    pass
 
 
 class ReplayGuard:
@@ -59,13 +63,17 @@ def verify_envelope(envelope: CoreEnvelope, secret: bytes, signature: str) -> bo
 
 def _decompress_bounded(data: bytes, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
     decomp = zlib.decompressobj()
-    out = decomp.decompress(data, max_bytes)
+    if len(data) > max_bytes or max_bytes < 1:
+        raise _FrameTooLarge("Compressed payload exceeds max limit.")
+    try:
+        out = decomp.decompress(data, max_bytes + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid deflate data.") from exc
     if decomp.unconsumed_tail or len(out) > max_bytes:
-        raise ValueError(f"Decompressed payload exceeds max limit ({max_bytes} bytes).")
-    tail = decomp.flush()
-    if len(out) + len(tail) > max_bytes:
-        raise ValueError(f"Decompressed payload exceeds max limit ({max_bytes} bytes).")
-    return out + tail
+        raise _FrameTooLarge(f"Decompressed payload exceeds max limit ({max_bytes} bytes).")
+    if not decomp.eof or decomp.unused_data:
+        raise ValueError("Incomplete or trailing deflate data.")
+    return out
 
 
 def _validate_http_url(url: str) -> None:
@@ -183,7 +191,9 @@ class StdioTransport:
         self.writer.flush()
 
     def receive_all(self, *, signing_secret: Optional[bytes] = None) -> Iterator[CoreEnvelope]:
-        for raw_line in self.reader:
+        while raw_line := self.reader.readline(MAX_FRAME_BYTES + 1):
+            if len(raw_line) > MAX_FRAME_BYTES:
+                raise ValueError("NDJSON frame exceeds max size.")
             if not raw_line.strip():
                 continue
             yield decode_ndjson_frame(raw_line, signing_secret=signing_secret)
@@ -210,7 +220,9 @@ class HttpTransport:
         self._rails_cache: Dict[str, List[Dict[str, Any]]] = {}
 
     def send_and_receive(self, envelope: CoreEnvelope) -> tuple[CoreEnvelope, ProfileDescriptor]:
-        raw = encode_ndjson_frame(envelope, rails_cache=self._rails_cache, signing_secret=self.signing_secret)
+        raw = encode_ndjson_frame(envelope, signing_secret=self.signing_secret)
+        if envelope.rails and len(self._rails_cache) < MAX_RAILS_CACHE_ENTRIES:
+            self._rails_cache[content_hash(envelope.rails)] = envelope.rails
         headers = {
             "Content-Type": "application/x-sxp-ndjson+json",
             "X-SXP-Profiles": ",".join(self.supported_profiles),
@@ -240,6 +252,8 @@ class HttpTransport:
                 max_frame_bytes=self.max_response_bytes,
                 signing_secret=self.signing_secret,
             )
+            if reply.causal_parent != envelope.id:
+                raise SXPError("INVALID_REPLY", "Reply does not match the request.")
             return reply, negotiate_0rtt_profile(self.supported_profiles, remote_profiles)
 
 
@@ -264,6 +278,8 @@ class SXPHttpServer:
         self.signing_secret = signing_secret
         self.replay_guard = replay_guard or ReplayGuard()
         self.caller_clearance = caller_clearance
+        if not 1 <= max_frame_bytes <= MAX_FRAME_BYTES:
+            raise ValueError("Invalid frame limit.")
         self.max_frame_bytes = max_frame_bytes
         self._rails_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._lock = threading.Lock()
@@ -277,10 +293,13 @@ class SXPHttpServer:
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if length <= 0 or length > parent.max_frame_bytes:
-                        self.send_error(413, "Payload too large or empty")
+                        self.wire_error(413, "FRAME_TOO_LARGE")
                         return
                     raw = self.rfile.read(length)
-                    if self.headers.get("Content-Encoding") == "deflate":
+                    encoding = self.headers.get("Content-Encoding", "identity").lower()
+                    if encoding not in ("identity", "deflate"):
+                        raise ValueError("Unsupported content encoding.")
+                    if encoding == "deflate":
                         raw = _decompress_bounded(raw, max_bytes=parent.max_frame_bytes)
                     with parent._lock:
                         reply = parent.kernel.handle_envelope(
@@ -290,7 +309,10 @@ class SXPHttpServer:
                             caller_clearance=parent.caller_clearance,
                             rails_cache=parent._rails_cache,
                         )
-                        out_raw = encode_ndjson_frame(reply, rails_cache=parent._rails_cache, signing_secret=parent.signing_secret)
+                        out_raw = encode_ndjson_frame(reply, signing_secret=parent.signing_secret)
+                    if len(out_raw) > parent.max_frame_bytes:
+                        self.wire_error(413, "FRAME_TOO_LARGE")
+                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-sxp-ndjson+json")
                     self.send_header("X-SXP-Profiles", ",".join(parent.kernel.supported_profiles))
@@ -303,18 +325,24 @@ class SXPHttpServer:
                     self.send_header("Content-Length", str(len(out_raw)))
                     self.end_headers()
                     self.wfile.write(out_raw)
-                except ValueError as exc:
-                    msg = str(exc).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Length", str(len(msg)))
-                    self.end_headers()
-                    self.wfile.write(msg)
-                except Exception as exc:
-                    msg = str(exc).encode("utf-8")
-                    self.send_response(500)
-                    self.send_header("Content-Length", str(len(msg)))
-                    self.end_headers()
-                    self.wfile.write(msg)
+                except _FrameTooLarge:
+                    self.wire_error(413, "FRAME_TOO_LARGE")
+                except SXPError as exc:
+                    self.wire_error(400, exc.code)
+                except (ValueError, TypeError, KeyError) as exc:
+                    prefix = str(exc).split(":", 1)[0]
+                    code = prefix if prefix in {"REPLAY_DETECTED", "INVALID_ENVELOPE_SIGNATURE"} else "INVALID_FRAME"
+                    self.wire_error(400, code)
+                except Exception:
+                    self.wire_error(500, "EXECUTION_FAILED")
+
+            def wire_error(self, status: int, code: str) -> None:
+                msg = json.dumps({"error": {"code": code}}).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
 
         self._httpd = ThreadingHTTPServer((host, port), _Handler)
         self._thread: Optional[threading.Thread] = None

@@ -7,12 +7,15 @@ on:
 
 jobs:
   python:
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - name: Run Python unit, security & conformance tests
         run: PYTHONPATH=python python3 -m unittest discover -s python/tests -v
       - name: Run examples
@@ -26,10 +29,6 @@ jobs:
           PYTHONPATH=python python3 -m sxp host-config --host cursor --config .mcp.json
           python3 -m pip install --no-deps -e python
           sxp host-config --host cursor --config .mcp.json
-      - name: Build Python distributions
-        run: |
-          python3 -m pip install build
-          python3 -m build python
 
   typescript:
     runs-on: ubuntu-latest
@@ -38,9 +37,42 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Test and package TypeScript SDK
+      - name: Test TypeScript SDK
         working-directory: typescript
         run: |
           npm ci
           npm test
-          npm pack --dry-run
+
+  installed-packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build release archives
+        run: |
+          mkdir -p "$RUNNER_TEMP/packages"
+          python -m pip install build twine
+          python -m build python --outdir "$RUNNER_TEMP/packages"
+          python -m twine check --strict "$RUNNER_TEMP"/packages/*
+          npm ci --prefix typescript
+          (cd typescript && npm pack --pack-destination "$RUNNER_TEMP/packages")
+      - name: Install and exercise the archives outside the checkout
+        run: |
+          mkdir "$RUNNER_TEMP/consumer"
+          cp conformance/interop.{py,mjs} "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          python -m pip install --no-deps "$RUNNER_TEMP"/packages/*.whl
+          sxp host-config --host cursor --config .mcp.json
+          npm install --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/packages/*.tgz @modelcontextprotocol/server-everything@2025.12.18
+          node interop.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sxp-distributions
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
