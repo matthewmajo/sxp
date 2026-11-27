@@ -1,7 +1,8 @@
 import { AppConnector } from "../apps.js";
-import type { AgentKernel } from "../kernel.js";
-import { canAccessPolicy, checkClearance } from "../privacy.js";
-import type { Clearance, EffectClass } from "../types.js";
+import { attenuateCapability, type AgentKernel } from "../kernel.js";
+import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance } from "../privacy.js";
+import { EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type EffectClass } from "../types.js";
+import { contentHash } from "../canonical.js";
 
 export function mapMcpAnnotationsToEffect(
   annotations?: Record<string, unknown> | null,
@@ -29,17 +30,21 @@ export function effectToMcpAnnotations(effect: EffectClass): Record<string, bool
   return { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 }
 
+class McpConnector extends AppConnector {}
+
 export async function wrapMcpServer(
   appId: string,
   opts: {
     serverOrigin: string;
     rpcFn: (req: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
     mutatingTools?: string[];
+    readOnlyTools?: string[];
     summary?: string;
   }
 ): Promise<AppConnector> {
   const mutSet = new Set(opts.mutatingTools ?? []);
-  const connector = new AppConnector(appId, {
+  const readOnlySet = new Set(opts.readOnlyTools ?? []);
+  const connector = new McpConnector(appId, {
     summary: opts.summary ?? `Bridged MCP server at ${opts.serverOrigin}`,
     untrusted: true,
   });
@@ -48,16 +53,16 @@ export async function wrapMcpServer(
   const toolsList = ((toolsResp.result as Record<string, unknown> | undefined)?.tools as Array<Record<string, unknown>> | undefined) ?? [];
   for (const t of toolsList) {
     const tname = String(t.name);
-    const eff = mapMcpAnnotationsToEffect(
-      t.annotations as Record<string, unknown> | undefined,
-      mutSet.has(tname)
-    );
+    const mapped = mapMcpAnnotationsToEffect(t.annotations as Record<string, unknown> | undefined, !readOnlySet.has(tname));
+    const eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
     connector.action({
       name: tname,
       description: String(t.description ?? ""),
       effect: eff,
       inputSchema: (t.inputSchema as Record<string, unknown> | undefined) ?? { type: "object" },
       untrusted: true,
+      externalEgress: eff !== "read",
+      sinkClearance: { ...DEFAULT_CLEARANCE, max_classification: "internal" },
       fn: async (args) => {
         const resp = await opts.rpcFn({
           jsonrpc: "2.0",
@@ -68,6 +73,7 @@ export async function wrapMcpServer(
         if (resp.error) {
           throw new Error(`MCP error: ${String((resp.error as Record<string, unknown>).message ?? resp.error)}`);
         }
+        if ((resp.result as Record<string, unknown> | undefined)?.isError) throw new Error("Upstream MCP tool returned an execution error.");
         return resp.result;
       },
     });
@@ -102,16 +108,18 @@ export async function wrapMcpServer(
 export async function handleInboundMcpJsonRpc(
   kernel: AgentKernel,
   request: { id?: unknown; method: string; params?: Record<string, unknown> },
-  opts?: { callerClearance?: Clearance; progressiveFacade?: boolean }
+  opts?: { callerClearance?: Clearance; progressiveFacade?: boolean; trustedInput?: boolean }
 ): Promise<Record<string, unknown> | null> {
-  if (!("id" in request) || (request.id === undefined && String(request.method ?? "").startsWith("notifications/"))) {
+  if (!("id" in request) || (request.id == null && String(request.method ?? "").startsWith("notifications/"))) {
     return null;
   }
-  const clearance: Clearance = opts?.callerClearance ?? { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
+  const parent = kernel.capability;
+  const clearance = intersectClearance(parent.clearance ?? DEFAULT_CLEARANCE, opts?.callerClearance ?? { ...DEFAULT_CLEARANCE, max_classification: "internal" });
   const params = request.params ?? {};
 
+  if (request.method === "ping") return { jsonrpc: "2.0", id: request.id, result: {} };
   if (request.method === "initialize") {
-    return { jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "sxp-ts", version: "0.6.0" }, capabilities: { tools: { listChanged: false }, resources: { subscribe: true, listChanged: false }, prompts: { listChanged: false } } } };
+    return { jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "sxp-ts", version: SXP_VERSION }, capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } } } };
   }
   if (request.method === "tools/list") {
     if (opts?.progressiveFacade) {
@@ -139,13 +147,13 @@ export async function handleInboundMcpJsonRpc(
     try {
       let name = String(params.name ?? "");
       let args = { ...((params.arguments as Record<string, unknown>) ?? {}) };
-      if (name === "sxp_inspect") {
+      if (opts?.progressiveFacade && name === "sxp_inspect") {
         const refArg = String(args.ref);
-        const resolvedRef = kernel.resourceIndex.has(refArg) ? (await kernel.readResource(refArg)).handle.ref_id : refArg;
+        const resolvedRef = kernel.resourceIndex.has(refArg) ? (await kernel.readResource(refArg, { callerClearance: clearance })).handle.ref_id : refArg;
         const inspected = kernel.store.inspect(resolvedRef, (args.view as "fields" | "raw") ?? "fields", { clearance });
         return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: JSON.stringify(inspected) }] } };
       }
-      if (name === "sxp_call") {
+      if (opts?.progressiveFacade && name === "sxp_call") {
         name = String(args.target ?? "");
         const inner = { ...((args.args as Record<string, unknown>) ?? {}) };
         if (args.preview !== undefined) inner._preview = args.preview;
@@ -156,30 +164,39 @@ export async function handleInboundMcpJsonRpc(
       const confirmToken = typeof args._confirm_token === "string" ? args._confirm_token : undefined; delete args._confirm_token;
       if (!kernel.listPublicTools(clearance).some((t) => t.name === name)) throw new Error(`PRIVACY_VIOLATION: target '${name}' exceeds caller clearance.`);
 
-      const prevBranch = kernel.activeBranch;
-      if (!kernel.dag.branches.has("_mcp_inbound")) {
-        kernel.branch("fork", "_mcp_inbound", "Isolated inbound MCP calls");
-      } else {
-        kernel.activeBranch = "_mcp_inbound";
-      }
+      const cap = attenuateCapability(parent, {
+        subject: parent.subject, clearance,
+        ...(opts?.trustedInput ? {} : { taint: "untrusted_data", max_effect: "read" }),
+      });
+      const namespace = await contentHash([kernel.activeBranch, parent, clearance, Boolean(opts?.trustedInput)]);
       let res;
       try {
-        res = await kernel.call(name, args, { preview, confirmToken, inboundTaint: "untrusted_data" });
-      } finally {
-        kernel.activeBranch = prevBranch;
+        res = await kernel.callInbound("mcp", namespace, name, args, { preview, confirmToken, capability: cap });
+      } catch (err) {
+        return { jsonrpc: "2.0", id: request.id, result: { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] } };
       }
 
       if (res.pausedForElicitation && res.elicitation) return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: JSON.stringify(res.elicitation) }] } };
       if (res.handle) {
         checkClearance(clearance, res.handle.policy, "inbound_mcp");
+        const meta = {
+          sxp_ref: res.handle.short_id, sxp_ref_id: res.handle.ref_id,
+          ...(res.confirmToken ? { confirm_token: res.confirmToken, status: res.pausedForHuman ? "pause_for_human" : "ready_to_commit" } : {}),
+        };
+        const appId = kernel.targets.get(name)?.appId;
+        if (!res.preview && appId && kernel.apps.get(appId) instanceof McpConnector) {
+          const raw = kernel.store.inspect(res.handle.ref_id, "raw", { clearance }).data as Record<string, unknown> | null;
+          if (Array.isArray(raw?.content)) {
+            return { jsonrpc: "2.0", id: request.id, result: { content: raw.content, structuredContent: raw.structuredContent, _meta: meta } };
+          }
+        }
         const l1 = res.handle.byte_size <= 4096 ? kernel.store.inspect(res.handle.ref_id, "fields", { clearance }) : null;
         return {
           jsonrpc: "2.0", id: request.id,
           result: {
             content: [{ type: "text", text: l1 ? JSON.stringify(l1.data) : res.handle.l0_summary }],
             structuredContent: l1 ? l1.data : { summary: res.handle.l0_summary, resource_uri: `sxp://ref/${res.handle.short_id}` },
-            sxp_ref: res.handle.short_id, sxp_ref_id: res.handle.ref_id,
-            ...(res.confirmToken ? { confirm_token: res.confirmToken } : {}),
+            _meta: meta,
           },
         };
       }
@@ -189,13 +206,26 @@ export async function handleInboundMcpJsonRpc(
     }
   }
   if (request.method === "resources/list") {
-    const resources = kernel.store.allHandles().filter((h) => canAccessPolicy(clearance, h.policy)).map((h) => ({ uri: `sxp://ref/${h.short_id}`, name: h.label, description: h.l0_summary, mimeType: "application/json" }));
+    const resources = [...kernel.resourceIndex].flatMap(([uri, connector]) => {
+      const resource = connector.resources.get(uri)!;
+      return canAccessPolicy(clearance, resource.dataPolicy ?? DEFAULT_POLICY)
+        ? [{ uri, name: uri, description: resource.description, mimeType: resource.mimeType }] : [];
+    });
+    for (const h of kernel.store.allHandles()) {
+      if (canAccessPolicy(clearance, h.policy) && (h.expires_at_ms == null || Date.now() <= h.expires_at_ms)) {
+        resources.push({ uri: `sxp://ref/${h.short_id}`, name: h.label, description: h.l0_summary, mimeType: "application/json" });
+      }
+    }
     return { jsonrpc: "2.0", id: request.id, result: { resources } };
   }
   if (request.method === "resources/read") {
     try {
       const uri = String(params.uri ?? "");
-      const refKey = uri.startsWith("sxp://ref/") ? uri.slice("sxp://ref/".length) : (await kernel.readResource(uri)).handle.ref_id;
+      const refKey = uri.startsWith("sxp://ref/") ? uri.slice("sxp://ref/".length) : (await kernel.readResource(uri, { callerClearance: clearance })).handle.ref_id;
+      if (kernel.resourceIndex.get(uri) instanceof McpConnector) {
+        const raw = kernel.store.inspect(refKey, "raw", { clearance }).data as Record<string, unknown> | null;
+        if (Array.isArray(raw?.contents)) return { jsonrpc: "2.0", id: request.id, result: { contents: raw.contents } };
+      }
       const data = kernel.store.inspect(refKey, "fields", { clearance });
       return { jsonrpc: "2.0", id: request.id, result: { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data) }] } };
     } catch (err) {

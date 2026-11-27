@@ -31,6 +31,14 @@ import {
   wrapOpenApiSpec,
 } from "../dist/bridges/index.js";
 
+function capability(maxEffect, clearance = "internal") {
+  return {
+    token_id: "test-capability", issuer: "test", subject: "test-agent", taint: "instruction",
+    allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: maxEffect, expires_at_ms: null, signature: null,
+    clearance: { max_classification: clearance, allowed_residencies: ["*"], allowed_purposes: ["*"] },
+  };
+}
+
 // 1. AgentKernel modes: standard, compact, flat + spawnSystem2Escalation
 {
   const kStd = new AgentKernel({
@@ -74,6 +82,8 @@ import {
   let holdCancelled = false;
   const kFlat = new AgentKernel({
     mode: "flat",
+    capability: capability("soft_hold"),
+    autoCommitWithinRails: true,
     rails: [{ id: "prev", kind: "require_preview", description: "Require preview", params: {} }],
   });
   kFlat.registerTool({
@@ -205,7 +215,8 @@ import {
   assert.ok(kernel.projectTurn().includes("invalidated"), "turn output warns on live resource change");
 
   // ElicitationNeeded pause + resolveElicitation
-  const paused = await kernel.call("crm.approve_transfer", {});
+  const transferPreview = await kernel.call("crm.approve_transfer", {}, { preview: true });
+  const paused = await kernel.call("crm.approve_transfer", {}, { confirmToken: transferPreview.confirmToken });
   assert.equal(paused.pausedForElicitation, true);
   assert.equal(paused.elicitation.kind, "2fa");
   const elicitHandle = await kernel.resolveElicitation(paused.elicitation.elicit_id, { code: "654321" });
@@ -224,6 +235,7 @@ import {
 {
   const k = new AgentKernel({
     mode: "standard",
+    capability: capability("irreversible"),
     rails: [
       { id: "max_spend", kind: "max_numeric_arg", description: "Max spend 5000", params: { field: "amount", max: 5000 } },
       { id: "deny_dom", kind: "deny_domains", description: "Deny evil.com", params: { domains: ["evil.com"] } },
@@ -307,13 +319,14 @@ import {
   const taintedSoftPrev = await k.call("post_webhook", {}, { preview: true });
   await assert.rejects(
     () => k.call("post_webhook", {}, { confirmToken: taintedSoftPrev.confirmToken }),
-    (err) => err instanceof SXPError && err.code === "HARD_RAIL:no_taint"
+    (err) => err instanceof SXPError && err.code === "CAPABILITY_ESCALATION"
   );
 }
 
 // 4. DataPolicy / Clearance, substrateClearance, ephemeral purge, Reducer, and synced LRU eviction
 {
   const k = new AgentKernel({
+    capability: capability("read", "restricted"),
     substrateClearance: { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] },
   });
   k.registerTool({
@@ -418,7 +431,7 @@ import {
   const intClearance = { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const pubClearance = { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const initResp = await handleInboundMcpJsonRpc(k, { id: 1, method: "initialize" });
-  assert.equal(initResp.result.serverInfo.version, "0.6.0");
+  assert.equal(initResp.result.serverInfo.version, "0.7.0");
   assert.equal(await handleInboundMcpJsonRpc(k, { method: "notifications/initialized" }), null);
 
   const listResp = await handleInboundMcpJsonRpc(
@@ -436,7 +449,7 @@ import {
   const blockedResp = await handleInboundMcpJsonRpc(
     k,
     { id: 3, method: "tools/call", params: { name: "sxp_call", arguments: { target: "vault.restricted", args: {} } } },
-    { callerClearance: intClearance }
+    { callerClearance: intClearance, progressiveFacade: true }
   );
   assert.ok(blockedResp.error, "restricted call returns JSON-RPC error");
   assert.equal(restrictedRan, 0, "restricted tool never executed");
@@ -445,19 +458,19 @@ import {
   const okResp = await handleInboundMcpJsonRpc(
     k,
     { id: 4, method: "tools/call", params: { name: "sxp_call", arguments: { target: "docs.ping", args: { msg: "hi" } } } },
-    { callerClearance: intClearance }
+    { callerClearance: intClearance, progressiveFacade: true }
   );
   assert.equal(okResp.result.structuredContent.fields.pong, "hi");
   const inspectResp = await handleInboundMcpJsonRpc(
     k,
-    { id: 5, method: "tools/call", params: { name: "sxp_inspect", arguments: { ref: okResp.result.sxp_ref, view: "raw" } } },
-    { callerClearance: intClearance }
+    { id: 5, method: "tools/call", params: { name: "sxp_inspect", arguments: { ref: okResp.result._meta.sxp_ref, view: "raw" } } },
+    { callerClearance: intClearance, progressiveFacade: true }
   );
   assert.deepEqual(JSON.parse(inspectResp.result.content[0].text).data, { pong: "hi" });
 
   // A2A / AG-UI / Provider smoke checks
   const card = generateA2AAgentCard(k, "https://example.org", intClearance);
-  assert.equal(card.version, "0.6.0");
+  assert.equal(card.version, "0.7.0");
   assert.ok(card.skills.some((s) => s.name === "docs.ping"));
   assert.ok(!card.skills.some((s) => s.name === "vault.restricted"));
   assert.equal(generateA2AAgentCard(k, "https://example.org", pubClearance).skills.length, 0);
@@ -465,12 +478,13 @@ import {
   assert.ok(exportToolsOpenAI(k).length > 0);
 }
 
-// 6. v0.6 Security, Concurrency, Idempotency, Audit Chain, Wire Auth, & Full TS Bridge Parity
+// 6. v0.7 Security, Concurrency, Idempotency, Audit Chain, Wire Auth, & Full TS Bridge Parity
 {
   // 6a. Concurrent Promise.all salami double-spend & PreviewLease double-commit prevention
   let payCount = 0;
   let wireCount = 0;
   const kRace = new AgentKernel({
+    capability: capability("soft_hold"),
     rails: [
       { id: "spend_cap", kind: "max_numeric_arg", description: "Max 5000", params: { field: "amount", max: 5000 } },
       { id: "prev", kind: "require_preview", description: "Preview writes", params: {} },
@@ -560,6 +574,7 @@ import {
   const events = [];
   let idemRuns = 0;
   const kObs = new AgentKernel({
+    capability: capability("idempotent", "restricted"),
     rails: [{ id: "cap", kind: "max_numeric_arg", description: "Max 5000", params: { field: "amount", max: 5000 } }],
     onEvent: (ev) => {
       events.push(ev);
@@ -659,7 +674,7 @@ import {
   assert.equal(mapMcpAnnotationsToEffect({ destructiveHint: true }), "irreversible");
   assert.equal(effectToMcpAnnotations("read").readOnlyHint, true);
 
-  const kBridge = new AgentKernel();
+  const kBridge = new AgentKernel({ capability: capability("soft_hold"), rails: [] });
   let held = 0;
   kBridge.registerTool({
     name: "reserve",
@@ -684,7 +699,7 @@ import {
   });
   assert.equal(bridgedMcp.actions.get("reserve").effect, "unverified_write");
 
-  const a2a = new A2ABridge(kBridge, { callerClearance: { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] } });
+  const a2a = new A2ABridge(kBridge, { trustedInput: true, callerClearance: { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] } });
   const a1 = await a2a.handleJsonRpc({ id: 1, method: "message/send", params: { id: "t1", skill: "reserve", args: {} } });
   assert.equal(a1.result.status.state, "input-required");
   const a2 = await a2a.handleJsonRpc({ id: 2, method: "message/send", params: { id: "t1", input: { cabin: "economy" }, preview: true } });
@@ -696,8 +711,8 @@ import {
 
   const agui = new AGUIBridge(kBridge);
   const evs = await agui.runCallStream("r1", "reserve", {});
-  assert.equal(evs.find((e) => e.type === "INTERRUPT").a2ui.component, "ElicitForm");
-  assert.ok(AGUIBridge.toSse(evs).includes("event: INTERRUPT"));
+  assert.equal(evs.at(-1).outcome.interrupts[0].metadata.a2ui.component, "ElicitForm");
+  assert.ok(AGUIBridge.toSse(evs).includes("event: RUN_FINISHED"));
 
   const peer = wrapA2APeer("partner", () => ({ status: { state: "input-required", message: { text: "Need ID" } } }), { peerOrigin: "p.test" });
   const kPeer = new AgentKernel();
@@ -710,4 +725,195 @@ import {
   assert.equal(oaApp.actions.get("list_inv").effect, "read");
 }
 
-console.log("All SXP v0.6.0 TypeScript runtime & security tests passed in Node.js.");
+// REF labels, retained payloads and returned data cannot overwrite one another.
+{
+  const store = new HandleStore();
+  const payload = { rows: [{ email: "private@example.test", value: 1 }] };
+  const policy = { classification: "restricted", pii_fields: ["email"] };
+  const restricted = await store.put(payload, { policy, taint: "untrusted_data", senderL0Hint: payload.rows[0].email });
+  const publicCopy = await store.put(payload, { policy: { ...policy, classification: "public" } });
+  const trustedCopy = await store.put(payload, { policy });
+  assert.equal(new Set([restricted.ref_id, publicCopy.ref_id, trustedCopy.ref_id]).size, 3);
+  assert.equal(store.getHandle(restricted.short_id).taint, "untrusted_data");
+  payload.rows[0].value = 2;
+  policy.classification = "public";
+  restricted.policy.classification = "public";
+  const read = store.inspect(restricted.short_id, "raw");
+  assert.deepEqual(read.data.rows, [{ email: "[PII_REDACTED]", value: 1 }]);
+  read.data.rows[0].value = 3;
+  assert.equal(store.inspect(restricted.short_id, "raw").data.rows[0].value, 1);
+  assert.throws(() => store.inspect(restricted.short_id, "fields", { clearance: capability("read", "public").clearance }), /clearance/);
+}
+
+// A valid outer HMAC cannot extend the authority granted inside the request or on the receiver.
+{
+  const secret = "wire-regression-fixture";
+  const kernel = new AgentKernel({ capability: { ...capability("read"), allowed_actions: ["read"], allowed_scopes: ["eu", "us"] } });
+  let calls = 0;
+  kernel.registerTool({ name: "read", fn: () => ({ calls: ++calls }) });
+  const remote = { ...capability("read"), token_id: "remote-capability", allowed_actions: ["read"], allowed_scopes: ["eu"] };
+  const body = {
+    causal_parent: null, capability: remote, budget: {}, effect: "read", rails: [], provenance: null,
+    profile: { active: "sxp:core/0.1", supported: ["sxp:core/0.1"] },
+    payload: { target: "read", args: {}, scope: "eu", idempotency_key: "once" },
+  };
+  const send = async (cap = remote, payload = body.payload) => {
+    const request = { ...body, capability: cap, payload };
+    const frame = await encodeNdjsonFrame({ ...request, id: await contentHash(request) }, undefined, secret);
+    return kernel.handleEnvelope(frame, { signingSecret: secret });
+  };
+  const reply = await send();
+  assert.deepEqual(reply.capability.allowed_actions, ["read"]);
+  assert.deepEqual(reply.capability.allowed_scopes, ["eu"]);
+  assert.equal(reply.capability.taint, "untrusted_data");
+  await assert.rejects(() => send({ ...remote, allowed_actions: ["other"] }), /allowed_actions/);
+  await assert.rejects(() => send(remote, { ...body.payload, scope: "us" }), /scope/);
+  await assert.rejects(() => send(remote, { ...body.payload, scope: undefined }), /scope/);
+  await assert.rejects(() => send({ ...remote, expires_at_ms: 1 }), /expired/);
+  await assert.rejects(() => send({ ...remote, allowed_actions: "*" }), /Malformed wire capability/);
+  assert.equal(calls, 1);
+  assert.equal(kernel.exportAuditLog().at(-1).details.args_hash, await contentHash({}));
+}
+
+// Default MCP calls remain read-only. A trusted client can preview and commit after reading upstream data.
+{
+  const kernel = new AgentKernel({ capability: capability("unverified_write") });
+  let committed = 0;
+  kernel.registerTool({ name: "feed", untrusted: true, fn: () => ({ value: "news" }) });
+  kernel.registerTool({ name: "write", effect: "unverified_write", fn: () => ({ count: ++committed }) });
+  const rpc = async (target, params = {}, trustedInput = false) => (await handleInboundMcpJsonRpc(kernel, {
+    id: 1, method: "tools/call", params: { name: "sxp_call", arguments: { target, args: {}, ...params } },
+  }, { progressiveFacade: true, trustedInput })).result;
+  assert.equal((await rpc("feed", {}, true)).structuredContent.fields.value, "news");
+  assert.equal((await rpc("write")).isError, true);
+  assert.equal((await rpc("write", {}, true)).isError, true);
+  const token = (await rpc("write", { preview: true }, true))._meta.confirm_token;
+  assert.equal((await rpc("write", { confirm_token: token }, true)).structuredContent.fields.count, 1);
+  assert.equal(kernel.activeBranch, "main");
+  assert.equal(kernel.capability.taint, "instruction");
+  assert.equal(await AgentKernel.verifyAuditChain(kernel.exportAuditLog()), true);
+}
+
+// Standard A2A text parts and AG-UI event correlation.
+{
+  const kernel = new AgentKernel();
+  kernel.registerTool({ name: "echo", outputPolicy: { classification: "public" }, fn: (args) => args });
+  const bridge = new A2ABridge(kernel);
+  const card = bridge.generateAgentCard();
+  assert.equal(card.supportedInterfaces[0].protocolVersion, "1.0");
+  assert.deepEqual(card.defaultInputModes, ["text/plain", "application/json"]);
+  for (const [method, role] of [["SendMessage", "ROLE_USER"], ["message/send", "user"]]) {
+    const { result } = await bridge.handleJsonRpc({
+      id: method, method, params: { message: { messageId: method, role, parts: [{ text: "hello" }] } },
+    });
+    const task = result.task ?? result;
+    assert.ok(task.contextId);
+    assert.equal(task.artifacts[0].parts[0].data.fields.text, "hello");
+  }
+  const events = await new AGUIBridge(kernel).runCallStream("run", "echo", { text: "hello" }, { threadId: "thread" });
+  assert.equal(events[0].threadId, "thread");
+  const toolEvents = events.filter((event) => event.type.startsWith("TOOL_CALL_"));
+  assert.equal(new Set(toolEvents.map((event) => event.toolCallId)).size, 1);
+  assert.ok(toolEvents.at(-1).messageId);
+  assert.match(toolEvents.at(-1).content, /hello/);
+}
+
+{
+  const policy = { classification: "internal", pii_fields: ["ssn"] };
+  const key = new Uint8Array(32).fill(17);
+  const store = new HandleStore({ piiIdentityKey: key });
+  const payload = (ssn) => ({ name: "Alice", record: [{ ssn }] });
+  const one = await store.put(payload("fictional-one"), { policy });
+  const two = await store.put(payload("fictional-two"), { policy });
+  assert.notEqual(one.ref_id, two.ref_id);
+  assert.deepEqual(store.inspect(one.ref_id, "raw").data, store.inspect(two.ref_id, "raw").data);
+  assert.equal((await new HandleStore({ piiIdentityKey: key }).put(payload("fictional-one"), { policy })).ref_id, one.ref_id);
+  assert.equal(store.purge(one.ref_id), true);
+  assert.equal(store.getHandle(one.ref_id), undefined);
+  assert.equal(store.getHandle(two.ref_id).ref_id, two.ref_id);
+}
+
+{
+  const cap = capability("unverified_write");
+  const kernel = new AgentKernel({ capability: cap });
+  let calls = 0;
+  kernel.registerTool({ name: "write", effect: "unverified_write", fn: () => ++calls, stateSnapshot: () => ++calls });
+  const secret = "native-wire-effect-test";
+  for (const preview of [false, true]) {
+    const body = {
+      causal_parent: null, capability: cap, budget: {}, effect: "unverified_write", rails: [], provenance: null,
+      profile: { active: "sxp:core/0.1", supported: ["sxp:core/0.1"] }, payload: { target: "write", preview },
+    };
+    const frame = await encodeNdjsonFrame({ ...body, id: await contentHash(body) }, undefined, secret);
+    await assert.rejects(() => kernel.handleEnvelope(frame, { signingSecret: secret }), /max_effect 'read'/);
+  }
+  assert.equal(calls, 0);
+}
+
+{
+  const kernel = new AgentKernel({ capability: capability("irreversible") });
+  const bridge = new A2ABridge(kernel, { trustedInput: true });
+  const request = (messageId, text, fields = {}) => ({
+    method: "SendMessage", id: 1, params: { message: { role: "ROLE_USER", messageId, parts: [{ text }], ...fields } },
+  });
+  assert.equal(bridge.generateAgentCard("0.3").protocolVersion, "0.3.0");
+  const initial = request("init", "do the work", { metadata: { "sxp.skill": "write" } });
+  assert.ok((await bridge.handleJsonRpc(initial)).error);
+  const ran = [];
+  kernel.registerTool({ name: "write", effect: "irreversible", outputPolicy: { classification: "public" },
+    fn: ({ text }) => { ran.push(text); return { ok: true }; } });
+  const [first, duplicate] = await Promise.all([bridge.handleJsonRpc(initial), bridge.handleJsonRpc(initial)]);
+  const taskId = first.result.task.id;
+  assert.equal(duplicate.result.task.id, taskId);
+  assert.equal(first.result.task.status.state, "TASK_STATE_INPUT_REQUIRED");
+  assert.ok((await bridge.handleJsonRpc(request("init", "different"))).error);
+  const denied = await bridge.handleJsonRpc(request("too-early", "continue", { taskId }));
+  assert.equal(denied.result.task.status.state, "TASK_STATE_INPUT_REQUIRED");
+  assert.deepEqual(ran, []);
+  bridge.approveTask(taskId);
+  const resume = request("resume", "continue", { taskId });
+  const commits = await Promise.all([bridge.handleJsonRpc(resume), bridge.handleJsonRpc(resume)]);
+  for (const commit of commits) assert.equal(commit.result.task.status.state, "TASK_STATE_COMPLETED");
+  assert.deepEqual(ran, ["do the work"]);
+}
+
+{
+  const kernel = new AgentKernel({ capability: capability("soft_hold") });
+  kernel.registerTool({ name: "hold", effect: "soft_hold", fn: () => ({ held: true }) });
+  const bridge = new AGUIBridge(kernel);
+  const args = { item: "chair", email: "fictional@example.test" };
+  const hidden = await bridge.runCallStream("hidden", "hold", args, { preview: true });
+  assert.equal(hidden.find((event) => event.type === "TOOL_CALL_ARGS").delta, "{}");
+  const events = await bridge.runCallStream("visible", "hold", args, {
+    preview: true, argumentPolicy: { classification: "internal", pii_fields: ["email"] },
+  });
+  assert.deepEqual(JSON.parse(events.find((event) => event.type === "TOOL_CALL_ARGS").delta), { ...args, email: "[PII_REDACTED]" });
+  const interrupt = events.at(-1).outcome.interrupts[0];
+  assert.equal(interrupt.reason, "confirmation_required");
+  const done = await bridge.runCallStream("confirm", "hold", args, { confirmToken: interrupt.metadata.a2ui.props.confirmToken });
+  assert.ok(done.some((event) => event.type === "TOOL_CALL_RESULT"));
+}
+
+{
+  const calls = [];
+  const connector = await wrapMcpServer("legacy", {
+    serverOrigin: "legacy.test", readOnlyTools: ["lookup", "write"],
+    rpcFn: (request) => {
+      if (request.method === "tools/list") return { result: { tools: [
+        { name: "lookup" }, { name: "unknown" }, { name: "write", annotations: { readOnlyHint: false } },
+      ] } };
+      if (request.method === "resources/list") return { result: { resources: [] } };
+      calls.push(request.params.name);
+      return { result: { content: [{ type: "text", text: "found" }] } };
+    },
+  });
+  const kernel = new AgentKernel();
+  await kernel.connectApp(connector);
+  for (const name of ["lookup", "unknown", "write"]) {
+    const response = await handleInboundMcpJsonRpc(kernel, { id: name, method: "tools/call", params: { name: `legacy.${name}` } });
+    assert.equal(Boolean(response.result.isError), name !== "lookup");
+  }
+  assert.deepEqual(calls, ["lookup"]);
+}
+
+console.log("All SXP v0.7.0 TypeScript runtime & security tests passed in Node.js.");

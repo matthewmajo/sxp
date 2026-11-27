@@ -27,7 +27,7 @@ from sxp.types import Provenance, ProvenanceRoot
 
 class TestFrontierAISecurityAudit(unittest.TestCase):
     def test_hardrail_anti_evasion_salami_splitting_types_and_obfuscated_domains(self):
-        k = AgentKernel(rails=[HardRail.max_spend(5000, "amount"), HardRail.deny_domains(["evil.com"])])
+        k = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT), rails=[HardRail.max_spend(5000, "amount"), HardRail.deny_domains(["evil.com"])])
         k.register_tool("pay", lambda a: {"ok": True}, effect=EffectClass.IDEMPOTENT)
         k.register_tool("fetch", lambda a: {"url": a["url"]}, effect=EffectClass.READ)
 
@@ -75,7 +75,7 @@ class TestFrontierAISecurityAudit(unittest.TestCase):
                     fb.delete(bad_id)
 
     def test_no_confidentiality_laundering_via_child_or_preview_and_lease_binding(self):
-        k = AgentKernel(rails=[HardRail.require_preview_for_writes()])
+        k = AgentKernel(capability=Capability(max_effect=EffectClass.SOFT_HOLD), rails=[HardRail.require_preview_for_writes()])
         k.register_tool("read_eu", lambda _: {"ssn": "123"}, output_policy=DataPolicy(classification=DataClassification.RESTRICTED, residency="eu"))
         k.register_tool("write_op", lambda a: {"ok": True}, effect=EffectClass.SOFT_HOLD)
         k.call("read_eu", {})

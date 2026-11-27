@@ -4,6 +4,7 @@ import json
 import unittest
 from sxp import (
     AgentKernel,
+    Capability,
     Clearance,
     CoreEnvelope,
     DataClassification,
@@ -36,7 +37,7 @@ from sxp.transport import (
 
 class TestV06Protocol(unittest.TestCase):
     def test_async_salami_race_and_nfkc_whitespace_anti_evasion(self):
-        k = AgentKernel(rails=[HardRail.max_spend(5000, "amount"), HardRail.deny_domains(["evil.com"])])
+        k = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT), rails=[HardRail.max_spend(5000, "amount"), HardRail.deny_domains(["evil.com"])])
 
         async def slow_pay(args):
             await asyncio.sleep(0.01)
@@ -72,7 +73,7 @@ class TestV06Protocol(unittest.TestCase):
         def boom(_):
             raise RuntimeError("transient gateway error")
 
-        k2 = AgentKernel(rails=[HardRail.max_spend(5000, "amount")])
+        k2 = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT), rails=[HardRail.max_spend(5000, "amount")])
         k2.register_tool("pay_err", boom, effect=EffectClass.IDEMPOTENT)
         k2.register_tool("pay_ok", lambda a: {"ok": True}, effect=EffectClass.IDEMPOTENT)
         with self.assertRaises(RuntimeError):
@@ -82,7 +83,7 @@ class TestV06Protocol(unittest.TestCase):
 
     def test_idempotency_dedup_and_conflict(self):
         calls = 0
-        k = AgentKernel(rails=[HardRail.max_spend(5000, "amount")])
+        k = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT), rails=[HardRail.max_spend(5000, "amount")])
 
         def charge(args):
             nonlocal calls
@@ -112,7 +113,7 @@ class TestV06Protocol(unittest.TestCase):
             if ev["event"] == "call.commit":
                 raise RuntimeError("observer failure must not crash kernel")
 
-        k = AgentKernel(rails=[HardRail.require_preview_for_writes()], on_event=observer)
+        k = AgentKernel(capability=Capability(max_effect=EffectClass.SOFT_HOLD), rails=[HardRail.require_preview_for_writes()], on_event=observer)
         k.register_tool("read_op", lambda _: {"ok": True}, effect=EffectClass.READ)
         k.register_tool("write_op", lambda a: {"w": a["x"]}, effect=EffectClass.SOFT_HOLD)
 

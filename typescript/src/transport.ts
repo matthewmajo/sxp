@@ -140,12 +140,20 @@ export async function decodeNdjsonFrame(
     throw new Error(`NDJSON frame exceeds max size (${maxBytes} bytes).`);
   }
   const rawObj = JSON.parse(line.trim()) as Record<string, unknown>;
+  if (rawObj === null || typeof rawObj !== "object" || Array.isArray(rawObj)) throw new Error("Wire frame must contain an envelope object.");
   const wireSig = typeof rawObj.$sig === "string" ? rawObj.$sig : undefined;
   delete rawObj.$sig;
+  const fields = ["id", "causal_parent", "capability", "budget", "effect", "rails", "provenance", "profile", "payload"];
+  if (Object.keys(rawObj).length !== fields.length || fields.some((field) => !Object.hasOwn(rawObj, field))) {
+    throw new Error("Wire frame has missing or unexpected envelope fields.");
+  }
+  if ([rawObj.capability, rawObj.budget, rawObj.profile, rawObj.payload].some((field) => field === null || typeof field !== "object" || Array.isArray(field)) || !Array.isArray(rawObj.rails)) {
+    throw new Error("Wire envelope contains invalid field types.");
+  }
 
   const env = rawObj as unknown as CoreEnvelope & { rails: Array<HardRail | { $rails_ref: string }> };
   let usedRef = false;
-  if (railsCache && Array.isArray(env.rails) && env.rails.length === 1 && "$rails_ref" in env.rails[0]) {
+  if (railsCache && env.rails.length === 1 && env.rails[0] && typeof env.rails[0] === "object" && "$rails_ref" in env.rails[0]) {
     const rh = env.rails[0].$rails_ref;
     const cached = railsCache.get(rh);
     if (!cached) throw new Error(`Missing cached rails for ref ${rh}`);
@@ -154,7 +162,7 @@ export async function decodeNdjsonFrame(
   }
   const { id, ...body } = env as CoreEnvelope;
   const expected = await contentHash(body);
-  if (id && id !== expected) throw new Error(`Envelope integrity error: declared ${id} != computed ${expected}`);
+  if (id !== expected) throw new Error("Envelope integrity error: declared ID does not match the wire body.");
   const fullEnv: CoreEnvelope = { ...(env as CoreEnvelope), id: expected };
 
   if (opts?.signingSecret !== undefined) {
@@ -204,8 +212,13 @@ export function createSxpFetchHandler(
     replayGuard?: ReplayGuard;
     callerClearance?: Clearance;
     railsCache?: Map<string, HardRail[]>;
+    allowUnsigned?: boolean;
   }
 ): (req: FetchLikeRequest) => Promise<FetchLikeResponse> {
+  const secret = opts?.signingSecret;
+  if (secret?.length === 0 || (secret === undefined && !opts?.allowUnsigned)) {
+    throw new Error("Provide a wire signing secret or explicitly enable unsigned requests.");
+  }
   const guard = opts?.replayGuard ?? new ReplayGuard();
   const railsCache = opts?.railsCache ?? new Map<string, HardRail[]>();
   return async (req: FetchLikeRequest): Promise<FetchLikeResponse> => {

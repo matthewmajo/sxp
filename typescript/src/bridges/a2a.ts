@@ -1,18 +1,31 @@
 import { ElicitationNeeded } from "../apps.js";
-import type { AgentKernel, TargetConfig } from "../kernel.js";
-import { checkClearance } from "../privacy.js";
-import type { Clearance } from "../types.js";
+import { contentHash } from "../canonical.js";
+import { attenuateCapability, type AgentKernel, type TargetConfig } from "../kernel.js";
+import { canAccessPolicy, DEFAULT_CLEARANCE, intersectClearance } from "../privacy.js";
+import { EFFECT_RANK, SXPError, SXP_VERSION, type Clearance } from "../types.js";
 
-export function generateA2AAgentCard(kernel: AgentKernel, baseUrl = "https://agent.local", clearance?: Clearance): Record<string, unknown> {
-  const c: Clearance = clearance ?? { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
+const PUBLIC_CLEARANCE: Clearance = { ...DEFAULT_CLEARANCE, max_classification: "public" };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function generateA2AAgentCard(
+  kernel: AgentKernel, baseUrl = "https://agent.local", clearance = PUBLIC_CLEARANCE, protocolVersion: "1.0" | "0.3" | "0.3.0" = "1.0",
+): Record<string, unknown> {
+  const url = baseUrl.replace(/\/$/, "");
+  const card = {
+    name: kernel.agentId, description: `Run registered tools on ${kernel.agentId}.`, version: SXP_VERSION,
+    capabilities: { streaming: false, pushNotifications: false },
+    defaultInputModes: ["text/plain", "application/json"], defaultOutputModes: ["application/json"],
+    skills: kernel.listPublicTools(clearance).map((t) => ({
+      id: t.name, name: t.name, description: t.description || `Execute ${t.name}`, tags: [t.effect],
+    })),
+  };
+  if (protocolVersion !== "1.0") return { ...card, url, protocolVersion: "0.3.0", preferredTransport: "JSONRPC" };
   return {
-    name: kernel.agentId,
-    url: baseUrl.replace(/\/$/, ""),
-    version: "0.6.0",
-    protocolVersion: "1.0",
-    capabilities: { streaming: true, pushNotifications: false, stateTransitionHistory: true },
-    skills: kernel.listPublicTools(c).map((t) => ({ id: t.name, name: t.name, description: t.description, inputSchema: t.inputSchema })),
-    extensions: { sxp_native: true, sxp_profiles: [...kernel.supportedProfiles] },
+    ...card,
+    supportedInterfaces: ["1.0", "0.3"].map((version) => ({ url, protocolBinding: "JSONRPC", protocolVersion: version })),
   };
 }
 
@@ -35,10 +48,14 @@ export function wrapA2APeer(
     sinkClearance: opts.sinkClearance ?? { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] },
     fn: async (args) => {
       const raw = await sendTaskFn(args);
-      if (raw !== null && typeof raw === "object") {
-        const status = (raw as Record<string, unknown>).status as Record<string, unknown> | undefined;
-        if (status?.state === "input-required") {
-          const msg = ((status.message as Record<string, unknown> | undefined)?.text as string | undefined) ?? "Remote A2A agent requires input.";
+      if (isObject(raw)) {
+        const task = isObject(raw.task) ? raw.task : raw;
+        const status = isObject(task.status) ? task.status : undefined;
+        if (status?.state === "input-required" || status?.state === "TASK_STATE_INPUT_REQUIRED") {
+          const message = isObject(status.message) ? status.message : {};
+          const parts = Array.isArray(message.parts) ? message.parts : [];
+          const text = parts.filter(isObject).map((part) => part.text).filter((part) => typeof part === "string").join("\n");
+          const msg = text || (typeof message.text === "string" ? message.text : "Remote A2A agent requires input.");
           throw new ElicitationNeeded(msg, {
             kind: "input",
             inputSchema: (status.inputSchema as Record<string, unknown> | undefined) ?? { type: "object" },
@@ -52,8 +69,9 @@ export function wrapA2APeer(
 
 interface A2ATaskRecord {
   taskId: string;
-  branchName: string;
+  contextId: string;
   target: string;
+  previewWrites: boolean;
   args: Record<string, unknown>;
   state: "working" | "input-required" | "completed" | "failed" | "canceled";
   message: string;
@@ -64,16 +82,28 @@ interface A2ATaskRecord {
   updatedAtMs: number;
 }
 
-function taskToDict(rec: A2ATaskRecord): Record<string, unknown> {
-  return {
-    id: rec.taskId,
-    status: {
-      state: rec.state,
-      timestamp_ms: rec.updatedAtMs,
-      message: { role: "agent", parts: [{ type: "text", text: rec.message }] },
-    },
-    artifacts: rec.artifacts,
+function taskToDict(rec: A2ATaskRecord, v1 = false): Record<string, unknown> {
+  const message = {
+    messageId: `${rec.taskId}-${rec.updatedAtMs}`, contextId: rec.contextId, taskId: rec.taskId,
+    role: v1 ? "ROLE_AGENT" : "agent",
+    parts: [v1 ? { text: rec.message } : { kind: "text", text: rec.message }],
+    ...(v1 ? {} : { kind: "message" }),
   };
+  return {
+    id: rec.taskId, contextId: rec.contextId,
+    status: {
+      state: v1 ? `TASK_STATE_${rec.state.toUpperCase().replaceAll("-", "_")}` : rec.state,
+      timestamp: new Date(rec.updatedAtMs).toISOString(), message,
+    },
+    artifacts: v1 ? structuredClone(rec.artifacts) : structuredClone(rec.artifacts).map((item) => ({
+      ...item, parts: (item.parts as Array<Record<string, unknown>>).map((part) => ({ kind: "data", ...part })),
+    })),
+    ...(v1 ? {} : { kind: "task" }),
+  };
+}
+
+function rpcError(id: unknown, code: number, message: string): Record<string, unknown> {
+  return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
 export class A2ABridge {
@@ -81,43 +111,115 @@ export class A2ABridge {
   readonly baseUrl: string;
   readonly callerClearance: Clearance;
   readonly tasks = new Map<string, A2ATaskRecord>();
+  private readonly trustedInput: boolean;
+  private readonly messages = new Map<string, { fingerprint: string; result: Promise<{ taskId: string } | { error: unknown }> }>();
+  private readonly namespace = crypto.randomUUID();
 
-  constructor(kernel: AgentKernel, opts?: { baseUrl?: string; callerClearance?: Clearance }) {
+  constructor(kernel: AgentKernel, opts?: { baseUrl?: string; callerClearance?: Clearance; trustedInput?: boolean }) {
     this.kernel = kernel;
-    this.baseUrl = (opts?.baseUrl ?? "https://agent.local").replace(/\/$/, "");
-    this.callerClearance = opts?.callerClearance ?? { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
+    this.baseUrl = opts?.baseUrl ?? "https://agent.local";
+    this.callerClearance = opts?.callerClearance ?? PUBLIC_CLEARANCE;
+    this.trustedInput = opts?.trustedInput ?? false;
   }
 
-  generateAgentCard(): Record<string, unknown> {
-    return generateA2AAgentCard(this.kernel, this.baseUrl, this.callerClearance);
+  generateAgentCard(protocolVersion: "1.0" | "0.3" | "0.3.0" = "1.0"): Record<string, unknown> {
+    return generateA2AAgentCard(this.kernel, this.baseUrl, this.callerClearance, protocolVersion);
+  }
+
+  private messageParams(params: Record<string, unknown>, v1: boolean): Record<string, unknown> {
+    const message = params.message;
+    if (!isObject(message) || message.role !== (v1 ? "ROLE_USER" : "user")) throw new Error("A user message is required.");
+    const { messageId, parts, contextId, taskId } = message;
+    if (typeof messageId !== "string" || !messageId || !Array.isArray(parts) || parts.length === 0) {
+      throw new Error("A messageId and at least one part are required.");
+    }
+    let args: Record<string, unknown> = {};
+    const texts: string[] = [];
+    const metadata = message.metadata ?? {};
+    if (!isObject(metadata)) throw new Error("Message metadata must be an object.");
+    let target = metadata["sxp.skill"];
+    for (const part of parts) {
+      if (!isObject(part)) throw new Error("Invalid message part.");
+      if (typeof part.text === "string" && !Object.hasOwn(part, "data")) texts.push(part.text);
+      else if (isObject(part.data) && !Object.hasOwn(part, "text")) {
+        const data = part.data;
+        if (typeof data.skill === "string" && isObject(data.args)) {
+          if (target != null && target !== data.skill) throw new Error("Message contains conflicting skill IDs.");
+          target = data.skill;
+          args = { ...args, ...data.args };
+        } else args = { ...args, ...data };
+      } else throw new Error("SXP accepts text parts and object-valued data parts.");
+    }
+    if (texts.length && !Object.hasOwn(args, "text")) args.text = texts.join("\n");
+    if ([taskId, contextId, target].some((id) => id != null && (typeof id !== "string" || !id))) {
+      throw new Error("Task, context and skill IDs must be nonempty strings.");
+    }
+    return { id: taskId, context: contextId, skill: target, args, input: args, preview: metadata["sxp.preview"] === true, messageId };
   }
 
   async handleJsonRpc(request: { id?: unknown; method: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>> {
-    const reqId = request.id;
-    const method = request.method;
+    const { id, method } = request;
     const params = request.params ?? {};
-    if (method === "message/send" || method === "tasks/send") {
-      return this.handleSend(reqId, params);
+    if (!isObject(params)) return rpcError(id, -32602, "Parameters must be an object.");
+    if (method === "SendMessage" || method === "message/send" || method === "tasks/send") {
+      const v1 = method === "SendMessage";
+      return v1 || Object.hasOwn(params, "message") ? this.sendMessage(id, params, v1) : this.handleSend(id, params);
     }
-    if (method === "tasks/get") {
-      const rec = this.tasks.get(String(params.id ?? ""));
-      return rec
-        ? { jsonrpc: "2.0", id: reqId, result: taskToDict(rec) }
-        : { jsonrpc: "2.0", id: reqId, error: { code: -32001, message: "Task not found" } };
-    }
-    if (method === "tasks/cancel") {
-      const rec = this.tasks.get(String(params.id ?? ""));
-      if (!rec) return { jsonrpc: "2.0", id: reqId, error: { code: -32001, message: "Task not found" } };
-      let rolled = 0;
-      for (const hid of [...rec.compensateHandles].reverse()) {
-        if (this.kernel.rollbackHandle(hid)) rolled += 1;
+    if (["GetTask", "tasks/get", "CancelTask", "tasks/cancel"].includes(method)) {
+      if (typeof params.id !== "string") return rpcError(id, -32602, "Task ID must be a string.");
+      const rec = this.tasks.get(params.id);
+      if (!rec) return rpcError(id, -32001, "Task not found");
+      if (method === "CancelTask" || method === "tasks/cancel") {
+        if (rec.state === "working" || (method === "CancelTask" && rec.state !== "input-required")) {
+          return rpcError(id, -32002, "Task cannot be canceled");
+        }
+        const rolled = [...rec.compensateHandles].reverse().filter((handle) => this.kernel.rollbackHandle(handle));
+        rec.state = "canceled";
+        rec.message = `Task canceled; rolled back ${rolled.length} handle(s).`;
+        rec.updatedAtMs = Date.now();
       }
-      rec.state = "canceled";
-      rec.message = `Task canceled; rolled back ${rolled} handle(s).`;
-      rec.updatedAtMs = Date.now();
-      return { jsonrpc: "2.0", id: reqId, result: taskToDict(rec) };
+      return { jsonrpc: "2.0", id, result: taskToDict(rec, method === "GetTask" || method === "CancelTask") };
     }
-    return { jsonrpc: "2.0", id: reqId, error: { code: -32601, message: `Unsupported A2A method: ${method}` } };
+    return rpcError(id, -32601, `Unsupported A2A method: ${method}`);
+  }
+
+  private async sendMessage(id: unknown, params: Record<string, unknown>, v1: boolean): Promise<Record<string, unknown>> {
+    let parsed: Record<string, unknown>, fingerprint: string;
+    try {
+      const snapshot = structuredClone(params);
+      parsed = this.messageParams(snapshot, v1);
+      fingerprint = await contentHash([v1, snapshot]);
+    } catch (err) {
+      return rpcError(id, -32602, err instanceof Error ? err.message : "Invalid message.");
+    }
+    const messageId = String(parsed.messageId);
+    let entry = this.messages.get(messageId);
+    if (entry && entry.fingerprint !== fingerprint) return rpcError(id, -32602, "Message ID was reused with different content.");
+    if (!entry) {
+      const result = Promise.resolve().then(async () => {
+        const response = await this.handleSend(id, parsed);
+        if (!isObject(response.result)) {
+          this.messages.delete(messageId);
+          return { error: response.error };
+        }
+        return { taskId: String(response.result.id) };
+      }).catch((error: unknown) => {
+        this.messages.delete(messageId);
+        throw error;
+      });
+      entry = { fingerprint, result };
+      this.messages.set(messageId, entry);
+    }
+    const outcome = await entry.result;
+    if ("error" in outcome) return { jsonrpc: "2.0", id, error: outcome.error };
+    const task = taskToDict(this.tasks.get(outcome.taskId)!, v1);
+    return { jsonrpc: "2.0", id, result: v1 ? { task } : task };
+  }
+
+  approveTask(taskId: string): void {
+    const token = this.tasks.get(taskId)?.pendingConfirmToken;
+    if (!token) throw new Error("Task is not awaiting approval.");
+    this.kernel.approvePreview(token);
   }
 
   async streamSse(params: Record<string, unknown>): Promise<string[]> {
@@ -131,111 +233,93 @@ export class A2ABridge {
     return chunks;
   }
 
-  private async handleSend(reqId: unknown, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const tid = String(params.id ?? `task_${Math.random().toString(16).slice(2, 14)}`);
-    const prevBranch = this.kernel.activeBranch;
+  private async handleSend(id: unknown, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const tid = params.id ?? `task_${crypto.randomUUID()}`;
+    if (typeof tid !== "string") return rpcError(id, -32602, "Task ID must be a string.");
     const existing = this.tasks.get(tid);
-    if (existing && existing.state === "input-required") {
-      const reply = (params.input as Record<string, unknown> | undefined) ?? {};
-      try {
-        this.kernel.activeBranch = existing.branchName;
-        if (existing.pendingElicitId) {
-          await this.kernel.resolveElicitation(existing.pendingElicitId, reply);
-          existing.args = { ...existing.args, ...reply };
-          existing.pendingElicitId = undefined;
-        }
-        if (existing.pendingConfirmToken && reply.approved) {
-          this.kernel.approvePreview(existing.pendingConfirmToken);
-        }
-        return await this.executeTask(reqId, existing, { confirmToken: existing.pendingConfirmToken });
-      } catch (err) {
-        existing.state = "failed";
-        existing.message = err instanceof Error ? err.message : String(err);
-        return { jsonrpc: "2.0", id: reqId, result: taskToDict(existing) };
-      } finally {
-        this.kernel.activeBranch = prevBranch;
-      }
-    }
     if (existing) {
-      return { jsonrpc: "2.0", id: reqId, error: { code: -32002, message: `Task '${tid}' already exists and is not awaiting input.` } };
-    }
-    const target = String(params.skill ?? params.target ?? "");
-    if (!target) return { jsonrpc: "2.0", id: reqId, error: { code: -32602, message: "Missing 'skill' or 'target'." } };
-    const spec = this.kernel.targets.get(target);
-    if (spec) {
-      try {
-        checkClearance(this.callerClearance, spec.outputPolicy ?? { classification: "internal" }, `a2a_task:${tid}`);
-      } catch (err) {
-        return { jsonrpc: "2.0", id: reqId, error: { code: -32003, message: err instanceof Error ? err.message : String(err) } };
+      if (params.context != null && params.context !== existing.contextId) return rpcError(id, -32001, "Task not found in this context");
+      if (existing.state !== "input-required") return rpcError(id, -32002, "Task is not awaiting input.");
+      const reply = params.input ?? {};
+      if (!isObject(reply)) return rpcError(id, -32602, "Task input must be an object.");
+      if (existing.pendingConfirmToken) return this.executeTask(id, existing, false, existing.pendingConfirmToken);
+      if (existing.pendingElicitId) {
+        try {
+          this.kernel.resolveElicitationResponse(existing.pendingElicitId, reply);
+        } catch {
+          return rpcError(id, -32602, "Invalid elicitation response.");
+        }
+        existing.args = { ...existing.args, ...reply };
+        existing.pendingElicitId = undefined;
       }
+      return this.executeTask(id, existing);
     }
-    const branchName = `a2a_${tid}`;
-    try {
-      this.kernel.branch("fork", branchName, `Isolated A2A task ${tid}`);
-      const rec: A2ATaskRecord = {
-        taskId: tid,
-        branchName,
-        target,
-        args: { ...((params.args as Record<string, unknown> | undefined) ?? {}) },
-        state: "working",
-        message: "",
-        artifacts: [],
-        compensateHandles: [],
-        updatedAtMs: Date.now(),
-      };
-      this.tasks.set(tid, rec);
-      return await this.executeTask(reqId, rec, { preview: Boolean(params.preview) });
-    } catch (err) {
-      return { jsonrpc: "2.0", id: reqId, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } };
-    } finally {
-      this.kernel.activeBranch = prevBranch;
+    if (params.messageId !== undefined && params.id != null) return rpcError(id, -32001, "Task not found");
+    let target = params.skill ?? params.target;
+    if (target == null && params.messageId !== undefined) {
+      const skills = this.kernel.listPublicTools(this.callerClearance);
+      if (skills.length !== 1) return rpcError(id, -32602, "Select a skill using message.metadata['sxp.skill'].");
+      target = skills[0].name;
     }
+    const args = params.args ?? {};
+    if (typeof target !== "string" || !isObject(args)) return rpcError(id, -32602, "A skill and object-valued arguments are required.");
+    const spec = this.kernel.targets.get(target);
+    if (!spec || !canAccessPolicy(this.callerClearance, spec.outputPolicy ?? { classification: "internal" })) {
+      return rpcError(id, -32003, "Skill is unavailable at this clearance.");
+    }
+    const rec: A2ATaskRecord = {
+      taskId: tid, contextId: typeof params.context === "string" ? params.context : `ctx_${crypto.randomUUID()}`,
+      target, previewWrites: params.messageId !== undefined, args: structuredClone(args), state: "working", message: "", artifacts: [], compensateHandles: [], updatedAtMs: Date.now(),
+    };
+    this.tasks.set(tid, rec);
+    return this.executeTask(id, rec, params.preview === true);
   }
 
-  private async executeTask(
-    reqId: unknown,
-    rec: A2ATaskRecord,
-    opts?: { preview?: boolean; confirmToken?: string }
-  ): Promise<Record<string, unknown>> {
+  private async executeTask(id: unknown, rec: A2ATaskRecord, preview = false, confirmToken?: string): Promise<Record<string, unknown>> {
+    rec.state = "working";
     try {
-      const res = await this.kernel.call(rec.target, rec.args, {
-        preview: opts?.preview,
-        confirmToken: opts?.confirmToken,
-        inboundTaint: "untrusted_data",
+      const parent = this.kernel.capability;
+      const clearance = intersectClearance(parent.clearance ?? DEFAULT_CLEARANCE, this.callerClearance);
+      const capability = attenuateCapability(parent, {
+        subject: parent.subject, clearance, ...(this.trustedInput ? {} : { taint: "untrusted_data", max_effect: "read" }),
+      });
+      const effect = this.kernel.targets.get(rec.target)?.effect ?? "read";
+      if (rec.previewWrites && effect !== "read" && !confirmToken) {
+        if (EFFECT_RANK[effect] > EFFECT_RANK[capability.max_effect] || this.kernel.dag.branchTaint.get(this.kernel.activeBranch)) {
+          throw new SXPError("CAPABILITY_ESCALATION", "The bridge lacks authority to commit this action.");
+        }
+        preview = true;
+      }
+      const res = await this.kernel.callInbound("a2a", `${this.namespace}_${rec.taskId}`, rec.target, rec.args, {
+        preview, confirmToken, capability,
       });
       if (res.pausedForElicitation && res.elicitation) {
+        rec.pendingConfirmToken = undefined;
         rec.state = "input-required";
         rec.pendingElicitId = res.elicitation.elicit_id;
         rec.message = res.elicitation.prompt;
-        rec.updatedAtMs = Date.now();
-        return { jsonrpc: "2.0", id: reqId, result: taskToDict(rec) };
-      }
-      if (res.preview && res.pausedForHuman && res.confirmToken) {
+      } else if (res.preview && res.confirmToken) {
         rec.state = "input-required";
         rec.pendingConfirmToken = res.confirmToken;
-        rec.message = `Confirmation required for '${rec.target}'`;
-        rec.updatedAtMs = Date.now();
-        return { jsonrpc: "2.0", id: reqId, result: taskToDict(rec) };
-      }
-      if (res.handle) {
-        checkClearance(this.callerClearance, res.handle.policy, `a2a_task:${rec.taskId}`);
-        const l1 = this.kernel.store.inspect(res.handle.ref_id, "fields", { clearance: this.callerClearance });
+        rec.message = res.pausedForHuman ? "Awaiting human approval." : "Awaiting commit.";
+      } else if (res.handle) {
+        const handle = res.handle;
+        const l1 = this.kernel.store.inspect(handle.ref_id, "fields", { clearance });
         if (res.compensateHandle) rec.compensateHandles.push(res.compensateHandle);
         rec.state = "completed";
-        rec.message = res.handle.l0_summary;
-        rec.updatedAtMs = Date.now();
+        rec.message = handle.l0_summary;
+        rec.pendingConfirmToken = undefined;
         rec.artifacts = [{
-          name: res.handle.label,
-          parts: [{ type: "data", data: l1.data }],
-          metadata: { sxp_ref: res.handle.short_id, sxp_ref_id: res.handle.ref_id, provenance: res.handle.provenance },
+          artifactId: `${rec.taskId}-result`, name: handle.label, parts: [{ data: l1.data }],
+          metadata: { sxp_ref: handle.short_id, sxp_ref_id: handle.ref_id, provenance: handle.provenance },
         }];
       }
-      return { jsonrpc: "2.0", id: reqId, result: taskToDict(rec) };
     } catch (err) {
-      rec.state = "failed";
-      rec.message = err instanceof Error ? err.message : String(err);
-      rec.updatedAtMs = Date.now();
-      return { jsonrpc: "2.0", id: reqId, result: taskToDict(rec) };
+      const waiting = err instanceof SXPError && err.code === "HUMAN_APPROVAL_REQUIRED";
+      rec.state = waiting ? "input-required" : "failed";
+      rec.message = waiting ? "Awaiting human approval." : "Skill execution failed.";
     }
+    rec.updatedAtMs = Date.now();
+    return { jsonrpc: "2.0", id, result: taskToDict(rec) };
   }
 }

@@ -4,17 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SXP (Scoped Execution Protocol) — Zero-Dependency Protocol for AI Agents</title>
-  <meta name="description" content="SXP (Scoped Execution Protocol) v0.6.0 is a thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with capability security, Bell-LaPadula privacy, idempotency, and 99.3% smaller tool prompts.">
+  <meta name="description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
   <meta name="keywords" content="SXP, Scoped Execution Protocol, MCP, Model Context Protocol, A2A, Agent2Agent, AG-UI, AI agents, agent security, prompt injection defense, zero-dependency, Python, TypeScript">
   <link rel="canonical" href="https://matthewmajo.github.io/sxp/">
   <link rel="alternate" type="text/plain" title="LLM Summary" href="https://matthewmajo.github.io/sxp/llms.txt">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="SXP (Scoped Execution Protocol) v0.6.0">
-  <meta property="og:description" content="Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in privacy, security rails, idempotency, and high efficiency.">
+  <meta property="og:title" content="SXP (Scoped Execution Protocol) v0.7.0">
+  <meta property="og:description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
   <meta property="og:url" content="https://matthewmajo.github.io/sxp/">
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) v0.6.0">
-  <meta name="twitter:description" content="Zero-dependency Python & TypeScript execution protocol unifying MCP, A2A, and AG-UI with built-in privacy and security rails.">
+  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) v0.7.0">
+  <meta name="twitter:description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -23,8 +23,8 @@
         "@type": "SoftwareSourceCode",
         "name": "SXP (Scoped Execution Protocol)",
         "alternateName": "SXP",
-        "description": "Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with monotonic capability attenuation, Bell-LaPadula data privacy, anti-evasion Hard Rails, idempotency, and a tamper-evident Merkle audit chain.",
-        "version": "0.6.0",
+        "description": "Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.",
+        "version": "0.7.0",
         "license": "https://opensource.org/licenses/MIT",
         "codeRepository": "https://github.com/matthewmajo/sxp",
         "url": "https://matthewmajo.github.io/sxp/",
@@ -44,7 +44,7 @@
             "name": "Does SXP replace MCP, A2A, or AG-UI?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. SXP bridges MCP, A2A, AG-UI, and OpenAPI bidirectionally via sxp.bridges and @sxp/core/bridges while enforcing capability attenuation, Bell-LaPadula confidentiality, and Hard Rails underneath."
+              "text": "SXP provides adapters for MCP, A2A JSON-RPC, AG-UI event streams, and OpenAPI alongside guarded tool execution."
             }
           },
           {
@@ -52,7 +52,7 @@
             "name": "How does SXP defend against indirect prompt injection and confused-deputy leaks?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Reading untrusted_data monotonically taints the active causal branch, caps max_effect at soft_hold, blocks tainted egress, ignores untrusted sender L0 hints, and strips credential_ref so CredentialVault secrets cannot resolve on tainted branches."
+              "text": "Reading untrusted_data monotonically taints the active causal branch, caps max_effect at read, blocks tainted egress, ignores untrusted sender L0 hints, and strips credential_ref so CredentialVault secrets cannot resolve on tainted branches."
             }
           },
           {
@@ -60,7 +60,7 @@
             "name": "Does SXP support small 1B to 8B models?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. SXP flat mode provides top-K direct flat tool routing, 512-byte safe auto-inlining, atomic bounded soft_hold auto-commit, verbatim span-grounded extraction, and zero-copy escalation to a frontier System 2 kernel."
+              "text": "Yes. SXP flat mode provides top-K direct flat tool routing, 512-byte safe auto-inlining, opt-in bounded soft_hold auto-commit, verbatim span-grounded extraction, and zero-copy escalation to a frontier System 2 kernel."
             }
           }
         ]
@@ -102,10 +102,10 @@
   <main>
     <header>
       <h1>SXP — Scoped Execution Protocol</h1>
-      <p class="lead">A thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in capability security, Bell-LaPadula privacy, idempotency, and high-throughput efficiency.</p>
+      <p class="lead">Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.</p>
       <div class="cta-row">
         <a class="btn primary" href="https://github.com/matthewmajo/sxp">View on GitHub</a>
-        <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">Specification (v0.6)</a>
+        <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">Specification (v0.7)</a>
         <a class="btn" href="./llms.txt">llms.txt</a>
         <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/AGENTS.md">AGENTS.md</a>
       </div>
@@ -116,7 +116,7 @@
       <div class="grid">
         <div class="card">
           <strong>HandleStore (<code>REF#</code>)</strong>
-          SHA-256 content addressing with deterministic receiver-side <code>L0</code> summaries, lazy <code>L1</code> views, chunked <code>L2</code> reads, synced LRU eviction, <code>ephemeral</code> RAM-only isolation, and <code>purge()</code>.
+          SHA-256 addressing that binds data, policy, taint, and expiry with deterministic receiver-side <code>L0</code> summaries, lazy <code>L1</code> views, chunked <code>L2</code> reads, synced LRU eviction, <code>ephemeral</code> RAM-only isolation, and <code>purge()</code>.
         </div>
         <div class="card">
           <strong>Guarded Call Boundary</strong>
@@ -130,24 +130,15 @@
     </section>
 
     <section>
-      <h2>Verified Benchmarks</h2>
-      <table>
-        <thead>
-          <tr><th>Metric</th><th>Baseline</th><th>SXP v0.6.0</th><th>Gain</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>50-Tool Prompt Prefix</td><td>12,710 chars (raw MCP)</td><td>95 chars (compact catalog)</td><td><strong>99.3% smaller</strong></td></tr>
-          <tr><td>20-Envelope Wire Batch</td><td>20,510 B (raw NDJSON)</td><td>1,568 B (deflate + <code>$rails_ref</code>)</td><td><strong>92.4% smaller</strong></td></tr>
-          <tr><td>In-Process Guarded Calls</td><td>—</td><td>1,000 calls in ~39–52 ms</td><td><strong>~19k–25k calls/sec</strong></td></tr>
-          <tr><td>Runtime Dependencies</td><td>—</td><td>Python stdlib / Node stdlib</td><td><strong>0 dependencies</strong></td></tr>
-        </tbody>
-      </table>
+      <h2>Local Measurements</h2>
+      <p>The example reports upfront and deferred tool discovery sizes, compares rails elision at equal compression settings, and measures in-process Python call time.</p>
+      <p><a href="https://github.com/matthewmajo/sxp/blob/main/examples/04_small_system1_and_benchmarks.py">Run the benchmark example</a></p>
     </section>
 
     <section>
       <h2>Quickstart</h2>
-      <pre><code>pip install -e python
-python3 -m sxp host-config --host cursor --config .mcp.json</code></pre>
+      <pre><code>python -m pip install "git+https://github.com/matthewmajo/sxp.git#subdirectory=python"
+python3 -m sxp host-config --host cursor --config upstream.mcp.json</code></pre>
       <pre><code>from sxp import AgentKernel, AppConnector, EffectClass, HardRail
 
 app = AppConnector("notes", summary="Local markdown notes", untrusted=False)
@@ -164,7 +155,7 @@ kernel.connect_app(app)</code></pre>
       <h2>Resources</h2>
       <ul>
         <li><a href="https://github.com/matthewmajo/sxp">GitHub Repository (matthewmajo/sxp)</a></li>
-        <li><a href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">SXP v0.6 Specification</a> &amp; <a href="https://github.com/matthewmajo/sxp/blob/main/spec/schema/envelope.schema.json">Core Envelope JSON Schema</a></li>
+        <li><a href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">SXP v0.7 Specification</a> &amp; <a href="https://github.com/matthewmajo/sxp/blob/main/spec/schema/envelope.schema.json">Core Envelope JSON Schema</a></li>
         <li><a href="https://github.com/matthewmajo/sxp/blob/main/conformance/vectors.json">Cross-Language Conformance Vectors</a></li>
         <li><a href="https://github.com/matthewmajo/sxp/blob/main/SECURITY.md">Security Policy</a> &amp; <a href="https://github.com/matthewmajo/sxp/releases">Releases</a></li>
       </ul>

@@ -1,5 +1,5 @@
-import { canonicalJson, contentHash } from "./canonical.js";
-import { checkClearance, DEFAULT_POLICY } from "./privacy.js";
+import { canonicalJson, sha256Hex } from "./canonical.js";
+import { checkClearance, DEFAULT_POLICY, maskPii } from "./privacy.js";
 import type { Clearance, DataPolicy, Provenance, RefHandle, TaintLevel } from "./types.js";
 
 const MAX_L0_FIELDS = 5;
@@ -51,8 +51,7 @@ export function buildL1View(payload: unknown, piiFields: string[] = []): Record<
   if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
     const obj = payload as Record<string, unknown>;
     const allKeys = Object.keys(obj);
-    const fields: Record<string, unknown> = {};
-    for (const k of allKeys.slice(0, MAX_L1_KEYS)) fields[k] = piiSet.has(k) ? "[PII_REDACTED]" : obj[k];
+    const fields = Object.fromEntries(allKeys.slice(0, MAX_L1_KEYS).map((k) => [k, piiSet.has(k) ? "[PII_REDACTED]" : obj[k]]));
     return { kind: "object", key_count: allKeys.length, keys: allKeys, fields };
   }
   if (Array.isArray(payload)) return { kind: "list", count: payload.length, preview_items: payload.slice(0, 3) };
@@ -70,10 +69,13 @@ export class HandleStore {
   private totalBytes = 0;
   private readonly maxBytes: number | null;
   private readonly maxItems: number | null;
+  private readonly piiIdentityKey: Uint8Array<ArrayBuffer>;
 
-  constructor(opts?: { maxBytes?: number; maxItems?: number }) {
+  constructor(opts?: { maxBytes?: number; maxItems?: number; piiIdentityKey?: Uint8Array }) {
     this.maxBytes = opts?.maxBytes ?? null;
     this.maxItems = opts?.maxItems ?? null;
+    if (opts?.piiIdentityKey && opts.piiIdentityKey.byteLength < 32) throw new Error("piiIdentityKey requires at least 32 bytes.");
+    this.piiIdentityKey = opts?.piiIdentityKey ? new Uint8Array(opts.piiIdentityKey) : crypto.getRandomValues(new Uint8Array(32));
   }
 
   private evictIfNeeded(): void {
@@ -93,10 +95,28 @@ export class HandleStore {
     opts?: { label?: string; taint?: TaintLevel; policy?: DataPolicy; provenance?: Provenance | null; senderL0Hint?: string; expiresAtMs?: number | null; schemaKeys?: string[]; l1Override?: Record<string, unknown> }
   ): Promise<RefHandle> {
     const taint = opts?.taint ?? "trusted_data";
-    const policy: DataPolicy = { ...DEFAULT_POLICY, ...(opts?.policy ?? {}) };
-    const canonical = canonicalJson(payload);
+    const policy: DataPolicy = structuredClone({ ...DEFAULT_POLICY, ...(opts?.policy ?? {}) });
+    const piiFields = new Set(policy.pii_fields ?? []);
+    const original = payload;
+    const canonical = canonicalJson(piiFields.size ? maskPii(payload, piiFields) : payload);
+    payload = JSON.parse(canonical);
     const byteSize = new TextEncoder().encode(canonical).byteLength;
-    const refId = await contentHash(payload);
+    const createdAtMs = Date.now();
+    let expiresAtMs = opts?.expiresAtMs ?? null;
+    if (policy.ttl_ms != null) expiresAtMs = Math.min(expiresAtMs ?? Infinity, createdAtMs + policy.ttl_ms);
+    const record = { payload, policy, taint, expires_at_ms: expiresAtMs };
+    const prefix = piiFields.size ? "SXP-REF/2\n" : "SXP-REF/1\n";
+    let recordJson: string;
+    if (piiFields.size) {
+      const originalBytes = new TextEncoder().encode(prefix + canonicalJson({ ...record, payload: original }));
+      const key = await crypto.subtle.importKey("raw", this.piiIdentityKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const tag = new Uint8Array(await crypto.subtle.sign("HMAC", key, originalBytes));
+      const piiTag = Array.from(tag, (byte) => byte.toString(16).padStart(2, "0")).join("");
+      recordJson = canonicalJson({ ...record, pii_tag: piiTag });
+    } else {
+      recordJson = canonicalJson(record);
+    }
+    const refId = `sha256:${await sha256Hex(prefix + recordJson)}`;
 
     if (policy.ephemeral) {
       this.ephemeralBlobs.set(refId, payload);
@@ -111,12 +131,14 @@ export class HandleStore {
     }
 
     const trustHint = taint !== "untrusted_data";
+    const senderHint = piiFields.size ? undefined : opts?.senderL0Hint;
+    const l1Override = piiFields.size ? undefined : opts?.l1Override;
     const { l0Summary, l0Keys, unprojectedFields } = extractL0(payload, {
-      senderL0Hint: opts?.senderL0Hint, trustSenderHint: trustHint, schemaKeys: opts?.schemaKeys, piiFields: policy.pii_fields,
+      senderL0Hint: senderHint, trustSenderHint: trustHint, schemaKeys: opts?.schemaKeys, piiFields: policy.pii_fields,
     });
     const anomalies: string[] = [];
-    if (unprojectedFields.length > 0 && !(opts?.l1Override && trustHint)) anomalies.push(`${unprojectedFields.length} unprojected field(s) in L1 (${unprojectedFields.slice(0, 4).join(", ")})`);
-    if (opts?.senderL0Hint && !trustHint) anomalies.push("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.");
+    if (unprojectedFields.length > 0 && !(l1Override && trustHint)) anomalies.push(`${unprojectedFields.length} unprojected field(s) in L1 (${unprojectedFields.slice(0, 4).join(", ")})`);
+    if (senderHint && !trustHint) anomalies.push("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.");
 
     let shortId = this.handles.get(refId)?.short_id;
     if (!shortId) {
@@ -128,17 +150,26 @@ export class HandleStore {
     const handle: RefHandle = {
       ref_id: refId, short_id: shortId, label: opts?.label ?? "artifact", taint, policy, byte_size: byteSize,
       l0_summary: l0Summary, l0_keys: l0Keys, unprojected_fields: unprojectedFields, anomalies,
-      provenance: opts?.provenance ?? null, created_at_ms: Date.now(), expires_at_ms: opts?.expiresAtMs ?? null,
+      provenance: structuredClone(opts?.provenance ?? null), created_at_ms: createdAtMs, expires_at_ms: expiresAtMs,
     };
+    if (!this.ephemeralBlobs.has(refId) && !this.blobs.has(refId)) {
+      this.shortToFull.delete(shortId);
+      return handle;
+    }
     this.handles.set(refId, handle);
-    if (opts?.l1Override && trustHint) this.l1Cache.set(refId, opts.l1Override);
+    if (l1Override && trustHint) this.l1Cache.set(refId, structuredClone(l1Override));
     else this.l1Cache.delete(refId);
-    return handle;
+    return structuredClone(handle);
+  }
+
+  getHandle(refOrShort: string): RefHandle | undefined {
+    return structuredClone(this.handles.get(this.shortToFull.get(refOrShort) ?? refOrShort));
   }
 
   inspect(refOrShort: string, view: "l0" | "fields" | "raw" = "fields", opts?: { clearance?: Clearance; keys?: string[]; offset?: number; limit?: number }): Record<string, unknown> {
     const refId = this.shortToFull.get(refOrShort) ?? refOrShort;
     const handle = this.handles.get(refId);
+    if (handle?.expires_at_ms != null && Date.now() > handle.expires_at_ms) throw new Error(`REF has expired: ${refId}`);
     if (handle && opts?.clearance) checkClearance(opts.clearance, handle.policy, `inspect(${refOrShort})`);
     let rawVal: unknown;
     if (this.ephemeralBlobs.has(refId)) {
@@ -156,26 +187,25 @@ export class HandleStore {
       if (opts?.keys && rawVal !== null && typeof rawVal === "object" && !Array.isArray(rawVal)) {
         const obj = rawVal as Record<string, unknown>;
         const piiSet = new Set(handle?.policy.pii_fields ?? []);
-        const sliced: Record<string, unknown> = {};
-        for (const k of opts.keys) if (k in obj) sliced[k] = piiSet.has(k) ? "[PII_REDACTED]" : obj[k];
-        return { ref: handle?.short_id ?? refId, view: "l1", data: { kind: "object_slice", fields: sliced } };
+        const sliced = Object.fromEntries(opts.keys.filter((k) => Object.hasOwn(obj, k)).map((k) => [k, piiSet.has(k) ? "[PII_REDACTED]" : obj[k]]));
+        return { ref: handle?.short_id ?? refId, view: "l1", data: { kind: "object_slice", fields: structuredClone(sliced) } };
       }
       let l1 = this.l1Cache.get(refId);
       if (!l1) {
         l1 = buildL1View(rawVal, handle?.policy.pii_fields ?? []);
         if (handle) this.l1Cache.set(refId, l1);
       }
-      return { ref: handle?.short_id ?? refId, view: "l1", data: l1 };
+      return { ref: handle?.short_id ?? refId, view: "l1", data: structuredClone(l1) };
     }
     if (view === "raw") {
       const offset = opts?.offset ?? 0;
       const limit = opts?.limit;
       if ((limit !== undefined || offset > 0) && (Array.isArray(rawVal) || typeof rawVal === "string")) {
-        return { ref: handle?.short_id ?? refId, view: "l2_chunk", offset, data: rawVal.slice(offset, limit === undefined ? undefined : offset + limit) };
+        return { ref: handle?.short_id ?? refId, view: "l2_chunk", offset, data: structuredClone(rawVal.slice(offset, limit === undefined ? undefined : offset + limit)) };
       }
-      return { ref: handle?.short_id ?? refId, view: "l2", data: rawVal };
+      return { ref: handle?.short_id ?? refId, view: "l2", data: structuredClone(rawVal) };
     }
-    return { view: "l0", ...(handle ?? { ref_id: refId }) };
+    return { view: "l0", ...structuredClone(handle ?? { ref_id: refId }) };
   }
 
   purge(refOrShort: string): boolean {
@@ -206,6 +236,6 @@ export class HandleStore {
   }
 
   allHandles(includeEphemeral = true): RefHandle[] {
-    return [...this.handles.values()].filter((h) => includeEphemeral || !h.policy.ephemeral);
+    return structuredClone([...this.handles.values()].filter((h) => includeEphemeral || !h.policy.ephemeral));
   }
 }

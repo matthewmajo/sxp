@@ -4,11 +4,11 @@
 
 SXP enforces five structural security boundaries below the model reasoning layer:
 
-1. **Monotonic Branch Tainting:** Reading untrusted data monotonically taints the active causal branch and sheds privileged capabilities. Use `QuarantinedReducer` to extract strict primitive schemas from untrusted sources without tainting a privileged parent branch.
-2. **Attenuating Capabilities:** Tokens can only strictly narrow permissions, resource scopes, effect ceilings, and TTL across hops.
-3. **Hard Rails:** Cryptographically pinned constraints enforced in the runtime dispatcher before any tool or remote call executes.
+1. **Monotonic Branch Tainting:** Reading untrusted data monotonically taints the active causal branch and sheds privileged capabilities. Use `Reducer.extract()` or `Reducer.extract_spans()` on quarantined data to validate primitive fields.
+2. **Attenuating Capabilities:** Attenuation preserves or narrows permissions, resource scopes, effect ceilings, and expiry. Native wire receivers intersect the incoming capability with local authority and permit read effects only.
+3. **Hard Rails:** The runtime enforces receiver-configured rails before dispatch. Wire authentication covers the envelope body, including its rail declarations. The receiver evaluates its local rails. Standalone rail signatures can be checked with the signing and verification API.
 4. **Receiver-Side L0 Extraction:** Untrusted senders cannot spoof summaries (`L0`); receivers extract deterministic `L0` views over `L1` and surface unprojected-field anomalies.
-5. **CAS Preview Leases:** State-changing calls bind confirmation tokens to a cryptographic state hash and expiry lease to prevent TOCTOU drift.
+5. **CAS Preview Leases:** Preview leases bind confirmation to the arguments, caller, branch, expiry, and the snapshot supplied by the integration. The default snapshot contains the arguments. For atomic protection against concurrent external changes, the tool integration must use a conditional write against the external system.
 
 ## Honest Non-Goals
 

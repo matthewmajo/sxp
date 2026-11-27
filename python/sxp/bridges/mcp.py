@@ -10,10 +10,30 @@ import sys
 from typing import Any, Callable, Dict, IO, Iterable, List, Optional
 import urllib.parse
 import urllib.request
+from .. import __version__
 from ..apps import AppConnector
 from ..canonical import content_hash
 from ..privacy import Clearance, DataPolicy
-from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, TaintLevel, WrappedResult
+from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, WrappedResult
+
+_MCP_VERSION = "2025-06-18"
+
+
+def _initialize_request() -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": "sxp-mcp-init", "method": "initialize", "params": {
+        "protocolVersion": _MCP_VERSION, "clientInfo": {"name": "sxp", "version": __version__}, "capabilities": {},
+    }}
+
+
+def _initialized_notification() -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+def _validate_initialization(response: Dict[str, Any]) -> str:
+    version = (response.get("result") or {}).get("protocolVersion")
+    if version != _MCP_VERSION:
+        raise ValueError(f"MCP peer did not negotiate {_MCP_VERSION}.")
+    return version
 
 _ENV_EXPR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -58,19 +78,26 @@ def effect_to_mcp_annotations(effect: EffectClass) -> Dict[str, bool]:
     return {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
 
 
+def _sse_messages(lines: Iterable[str]) -> Iterable[Dict[str, Any]]:
+    data = []
+    for line in lines:
+        line = line.rstrip("\r\n")
+        if not line and data:
+            payload = "\n".join(data)
+            data.clear()
+            if payload != "[DONE]":
+                message = json.loads(payload)
+                if isinstance(message, dict):
+                    yield message
+        elif line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+
+
 def _parse_mcp_http_response(raw_text: str, content_type: str = "application/json") -> Dict[str, Any]:
     if "text/event-stream" in content_type.lower():
         last_obj: Optional[Dict[str, Any]] = None
-        for line in raw_text.splitlines():
-            s = line.strip()
-            if not s.startswith("data:"):
-                continue
-            payload = s[5:].strip()
-            if not payload or payload == "[DONE]":
-                continue
-            obj = json.loads(payload)
-            if isinstance(obj, dict):
-                last_obj = obj
+        for obj in _sse_messages(raw_text.splitlines()):
+            last_obj = obj
         if last_obj is None:
             raise ValueError("Empty text/event-stream response from MCP server.")
         return last_obj
@@ -113,12 +140,14 @@ def wrap_mcp_server(
     server_origin: str,
     rpc_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     mutating_tools: Optional[Iterable[str]] = None,
+    read_only_tools: Optional[Iterable[str]] = None,
     summary: str = "",
     sink_clearance: Optional[Clearance] = None,
 ) -> AppConnector:
     """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector."""
     mut_set = set(mutating_tools or ())
-    connector = AppConnector(
+    read_only_set = set(read_only_tools or ())
+    connector = _McpConnector(
         app_id,
         summary=summary or f"Bridged MCP server at {server_origin}",
         untrusted=True,
@@ -126,8 +155,7 @@ def wrap_mcp_server(
         sink_clearance=sink_clearance or Clearance(max_classification=DataClassification.INTERNAL),
     )
 
-    tools_resp = rpc_fn({"jsonrpc": "2.0", "id": "sxp-init-tools", "method": "tools/list", "params": {}})
-    for t in (tools_resp.get("result") or {}).get("tools", []):
+    for t in _list_mcp(rpc_fn, "tools", optional=False):
         tname = t["name"]
         is_mut = tname in mut_set
 
@@ -137,6 +165,8 @@ def wrap_mcp_server(
                 if "error" in resp:
                     raise RuntimeError(f"MCP error: {resp['error'].get('message')}")
                 raw = resp.get("result")
+                if isinstance(raw, dict) and raw.get("isError"):
+                    raise RuntimeError("Upstream MCP tool returned an execution error.")
                 prov = Provenance(
                     roots=[ProvenanceRoot(hash=content_hash({"origin": server_origin, "tool": tool_name, "raw": raw}), origin=f"mcp://{server_origin}/{tool_name}", substrate=f"mcp:{server_origin}", verified=False)],
                     substrate=f"mcp:{server_origin}",
@@ -144,7 +174,9 @@ def wrap_mcp_server(
                 return WrappedResult(data=raw, provenance=prov)
             return _run
 
-        eff = map_mcp_annotations_to_effect(t.get("annotations"), default_mutating=is_mut)
+        eff = map_mcp_annotations_to_effect(t.get("annotations"), default_mutating=tname not in read_only_set)
+        if is_mut and eff.rank < EffectClass.UNVERIFIED_WRITE.rank:
+            eff = EffectClass.UNVERIFIED_WRITE
         connector.action(
             tname,
             _make_action(tname),
@@ -155,8 +187,7 @@ def wrap_mcp_server(
             external_egress=(eff != EffectClass.READ),
         )
 
-    res_resp = rpc_fn({"jsonrpc": "2.0", "id": "sxp-init-res", "method": "resources/list", "params": {}})
-    for r in (res_resp.get("result") or {}).get("resources", []):
+    for r in _list_mcp(rpc_fn, "resources", optional=True):
         uri = r["uri"]
 
         def _make_reader(resource_uri: str):
@@ -171,6 +202,30 @@ def wrap_mcp_server(
     return connector
 
 
+class _McpConnector(AppConnector):
+    """An upstream connector whose results already use MCP response shapes."""
+
+
+def _list_mcp(rpc_fn: Callable[[Dict[str, Any]], Dict[str, Any]], kind: str, *, optional: bool) -> Iterable[Dict[str, Any]]:
+    params: Dict[str, Any] = {}
+    seen = set()
+    while True:
+        resp = rpc_fn({"jsonrpc": "2.0", "id": f"sxp-list-{kind}-{len(seen)}", "method": f"{kind}/list", "params": params})
+        if "error" in resp:
+            if optional and not seen and resp["error"].get("code") == -32601:
+                return
+            raise RuntimeError(f"MCP {kind}/list failed: {resp['error'].get('message')}")
+        result = resp.get("result") or {}
+        yield from result.get(kind, [])
+        cursor = result.get("nextCursor")
+        if not cursor:
+            return
+        if not isinstance(cursor, str) or cursor in seen:
+            raise ValueError(f"Invalid MCP {kind}/list cursor.")
+        seen.add(cursor)
+        params = {"cursor": cursor}
+
+
 class McpStdioClient:
     def __init__(self, command: str, args: Optional[List[str]] = None, *, env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None) -> None:
         self.command = command
@@ -183,11 +238,13 @@ class McpStdioClient:
         if self._proc is not None:
             return
         proc_env = {**os.environ, **{k: str(v) for k, v in (self.env or {}).items()}}
-        self._proc = subprocess.Popen([self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=proc_env, cwd=self.cwd)
-        self.rpc({"jsonrpc": "2.0", "id": "sxp-mcp-init", "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "sxp", "version": "0.6.0"}, "capabilities": {}}})
-        assert self._proc.stdin is not None
-        self._proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}, separators=(",", ":")) + "\n").encode("utf-8"))
-        self._proc.stdin.flush()
+        self._proc = subprocess.Popen([self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=proc_env, cwd=self.cwd)
+        try:
+            _validate_initialization(self.rpc(_initialize_request()))
+            self.rpc(_initialized_notification())
+        except Exception:
+            self.close()
+            raise
 
     def rpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
         if self._proc is None:
@@ -195,6 +252,8 @@ class McpStdioClient:
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         self._proc.stdin.write((json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8"))
         self._proc.stdin.flush()
+        if "id" not in request:
+            return {}
         req_id = request.get("id")
         while True:
             raw = self._proc.stdout.readline()
@@ -203,6 +262,15 @@ class McpStdioClient:
             if not raw.strip():
                 continue
             msg = json.loads(raw.decode("utf-8"))
+            if "method" in msg and "id" in msg:
+                reply = {"jsonrpc": "2.0", "id": msg["id"]}
+                if msg["method"] == "ping":
+                    reply["result"] = {}
+                else:
+                    reply["error"] = {"code": -32601, "message": "Method not supported"}
+                self._proc.stdin.write((json.dumps(reply) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+                continue
             if "id" not in msg:
                 continue  # Skip server-initiated JSON-RPC notifications
             if req_id is not None and msg.get("id") != req_id:
@@ -216,7 +284,10 @@ class McpStdioClient:
                 self._proc.wait(timeout=2.0)
             except Exception:
                 self._proc.kill()
+                self._proc.wait()
             finally:
+                self._proc.stdin.close()
+                self._proc.stdout.close()
                 self._proc = None
 
     def __enter__(self) -> "McpStdioClient":
@@ -236,18 +307,37 @@ class McpHttpClient:
         self.headers = dict(headers or {})
         self.timeout_s = timeout_s
         self.session_id: Optional[str] = None
+        self.protocol_version: Optional[str] = None
 
     def rpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if request.get("method") == "initialize" or self.protocol_version is None:
+            init = self._post(request if request.get("method") == "initialize" else _initialize_request())
+            self.protocol_version = _validate_initialization(init)
+            self._post(_initialized_notification())
+            if request.get("method") == "initialize":
+                return init
+        return self._post(request)
+
+    def _post(self, request: Dict[str, Any]) -> Dict[str, Any]:
         body = json.dumps(request, separators=(",", ":")).encode("utf-8")
         req_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **self.headers}
         if self.session_id:
             req_headers["Mcp-Session-Id"] = self.session_id
+        if self.protocol_version:
+            req_headers["MCP-Protocol-Version"] = self.protocol_version
         req = urllib.request.Request(self.url, data=body, method="POST", headers=req_headers)
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             sid = resp.headers.get("Mcp-Session-Id")
             if sid:
                 self.session_id = sid
+            if "id" not in request:
+                return {}
             ctype = resp.headers.get("Content-Type", "application/json")
+            if "text/event-stream" in ctype.lower():
+                for message in _sse_messages(line.decode("utf-8") for line in resp):
+                    if message.get("id") == request["id"] and ("result" in message or "error" in message):
+                        return message
+                raise ValueError("MCP SSE closed before the requested response.")
             return _parse_mcp_http_response(resp.read().decode("utf-8"), ctype)
 
 
@@ -270,6 +360,12 @@ def connect_mcp_config(
     for server_id, entry in sorted(servers.items()):
         if entry.get("disabled"):
             continue
+        sxp_options = entry.get("sxp", {})
+        if not isinstance(sxp_options, dict):
+            raise ValueError(f"MCP config entry '{server_id}' requires an object for 'sxp'.")
+        read_only_tools = sxp_options.get("readOnlyTools", [])
+        if not isinstance(read_only_tools, list) or any(not isinstance(name, str) for name in read_only_tools):
+            raise ValueError(f"MCP config entry '{server_id}' requires a list of tool names for 'sxp.readOnlyTools'.")
         if rpc_factory is not None:
             rpc_fn = rpc_factory(server_id, entry)
             origin = entry.get("url") or entry.get("command") or server_id
@@ -284,7 +380,11 @@ def connect_mcp_config(
         else:
             raise ValueError(f"MCP config entry '{server_id}' requires 'command' or 'url'.")
 
-        app = wrap_mcp_server(server_id, server_origin=str(origin), rpc_fn=rpc_fn, mutating_tools=mut_map.get(server_id), summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance)
+        app = wrap_mcp_server(
+            server_id, server_origin=str(origin), rpc_fn=rpc_fn,
+            mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
+            summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
+        )
         connected[server_id] = kernel.connect_app(app)
     return {"connected": connected, "clients": clients}
 
@@ -295,13 +395,20 @@ def handle_inbound_mcp_jsonrpc(
     *,
     caller_clearance: Optional[Clearance] = None,
     progressive_facade: bool = False,
+    trusted_input: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    method = request.get("method")
+    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    method = request["method"]
     if "id" not in request or (request.get("id") is None and str(method or "").startswith("notifications/")):
         return None
     req_id = request.get("id")
     params = request.get("params") or {}
-    clearance = caller_clearance or Clearance(max_classification=DataClassification.INTERNAL)
+    parent = kernel._branch_capabilities[kernel.active_branch]
+    clearance = parent.clearance.intersect(caller_clearance or Clearance(max_classification=DataClassification.INTERNAL))
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "initialize":
         return {
@@ -309,8 +416,8 @@ def handle_inbound_mcp_jsonrpc(
             "id": req_id,
             "result": {
                 "protocolVersion": "2025-06-18",
-                "serverInfo": {"name": f"sxp:{kernel.agent_id}", "version": "0.6.0"},
-                "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": True, "listChanged": False}, "prompts": {"listChanged": False}},
+                "serverInfo": {"name": f"sxp:{kernel.agent_id}", "version": __version__},
+                "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}, "prompts": {"listChanged": False}},
             },
         }
 
@@ -340,16 +447,16 @@ def handle_inbound_mcp_jsonrpc(
 
     if method == "tools/call":
         name = params.get("name")
-        arguments = dict(params.get("arguments") or {})
         try:
-            if name == "sxp_inspect":
+            arguments = dict(params.get("arguments") or {})
+            if progressive_facade and name == "sxp_inspect":
                 ref_arg = arguments["ref"]
                 if ref_arg in kernel._resource_index:
-                    ref_arg = kernel.read_resource(ref_arg, subscribe=False)["handle"].ref_id
+                    ref_arg = kernel.read_resource(ref_arg, caller_clearance=clearance)["handle"].ref_id
                 inspected = kernel.store.inspect(ref_arg, view=arguments.get("view", "fields"), clearance=clearance, keys=arguments.get("keys"))
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(inspected)}]}}
 
-            if name == "sxp_call":
+            if progressive_facade and name == "sxp_call":
                 name, call_args = arguments["target"], dict(arguments.get("args") or {})
                 preview, confirm_token = bool(arguments.get("preview", False)), arguments.get("confirm_token")
             else:
@@ -360,20 +467,30 @@ def handle_inbound_mcp_jsonrpc(
             if spec is not None:
                 # Pre-execution AuthZ: block unauthorized callers BEFORE any side-effect or read executes!
                 clearance.permits(spec.output_policy, context_label="inbound_mcp_caller")
-            prev_branch = kernel.active_branch
-            if "_mcp_inbound" not in kernel.dag.branches:
-                kernel.branch("fork", "_mcp_inbound", reason="Isolated inbound MCP calls")
-            else:
-                kernel.active_branch = "_mcp_inbound"
-            try:
-                res = kernel.call(name, call_args, inbound_taint=TaintLevel.UNTRUSTED_DATA, preview=preview, confirm_token=confirm_token)
-            finally:
-                kernel.active_branch = prev_branch
+            if spec is None:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Unknown MCP tool."}}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
+
+        cap = parent.attenuate(subject=parent.subject, clearance=clearance)
+        if not trusted_input:
+            cap = cap.shed_for_taint()
+        namespace = content_hash([kernel.active_branch, parent.canonical_payload(), clearance.to_dict(), trusted_input])
+        try:
+            res = kernel._call_inbound("mcp", namespace, name, call_args, preview=preview, confirm_token=confirm_token, capability=cap)
             if res.get("paused_for_elicitation"):
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"status": "elicitation_required", "elicitation": res["elicitation"].to_public_dict()})}], "isError": False}}
 
             handle = res["handle"]
             clearance.permits(handle.policy, context_label="inbound_mcp_caller")
+            meta = {"sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id}
+            if res.get("preview"):
+                meta.update(confirm_token=res["lease"].confirm_token, status=res["lease"].status)
+            elif isinstance(kernel.apps.get(spec.app_id), _McpConnector):
+                raw_result = kernel.store.get_l2(handle.ref_id, clearance=clearance)
+                if isinstance(raw_result, dict) and isinstance(raw_result.get("content"), list):
+                    result = {key: raw_result[key] for key in ("content", "structuredContent") if key in raw_result}
+                    return {"jsonrpc": "2.0", "id": req_id, "result": {**result, "_meta": meta}}
             if handle.byte_size <= 4096:
                 structured = kernel.store.inspect(handle.ref_id, view="fields", clearance=clearance)["data"]
                 text_out = json.dumps(structured, separators=(",", ":"))
@@ -381,13 +498,10 @@ def handle_inbound_mcp_jsonrpc(
                 text_out = f"{handle.l0_summary} (full data via resources/read uri='sxp://ref/{handle.short_id}')"
                 structured = {"summary": handle.l0_summary, "resource_uri": f"sxp://ref/{handle.short_id}"}
 
-            meta: Dict[str, Any] = {"content": [{"type": "text", "text": text_out}], "structuredContent": structured, "sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id}
-            if res.get("preview"):
-                meta["confirm_token"] = res["lease"].confirm_token
-                meta["status"] = res["lease"].status
-            return {"jsonrpc": "2.0", "id": req_id, "result": meta}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text_out}], "structuredContent": structured, "_meta": meta}}
         except Exception as exc:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
+            message = exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else "Tool execution failed."
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": message}], "isError": True}}
 
     if method == "resources/list":
         resources = [
@@ -397,7 +511,7 @@ def handle_inbound_mcp_jsonrpc(
         ] + [
             {"uri": f"sxp://ref/{h.short_id}", "name": h.label, "description": h.l0_summary, "mimeType": "application/json"}
             for h in kernel.store.all_handles()
-            if clearance.can_access(h.policy)
+            if clearance.can_access(h.policy) and not h.is_expired()
         ]
         return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": resources}}
 
@@ -410,7 +524,11 @@ def handle_inbound_mcp_jsonrpc(
                 conn = kernel._resource_index.get(uri)
                 if conn is not None:
                     clearance.permits(conn.resources[uri].data_policy, context_label="inbound_mcp_resource")
-                ref_key = kernel.read_resource(uri, subscribe=False)["handle"].ref_id
+                ref_key = kernel.read_resource(uri, caller_clearance=clearance)["handle"].ref_id
+                if isinstance(conn, _McpConnector):
+                    upstream = kernel.store.get_l2(ref_key, clearance=clearance)
+                    if isinstance(upstream, dict) and isinstance(upstream.get("contents"), list):
+                        return {"jsonrpc": "2.0", "id": req_id, "result": {"contents": upstream["contents"]}}
             data = kernel.store.inspect(ref_key, view="fields", clearance=clearance)
             return {"jsonrpc": "2.0", "id": req_id, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data)}]}}
         except Exception as exc:
@@ -448,6 +566,7 @@ def serve_mcp_stdio(
     writer: Optional[IO[bytes]] = None,
     caller_clearance: Optional[Clearance] = None,
     progressive_facade: bool = False,
+    trusted_input: bool = False,
 ) -> int:
     inp = reader if reader is not None else sys.stdin.buffer
     out = writer if writer is not None else sys.stdout.buffer
@@ -455,7 +574,12 @@ def serve_mcp_stdio(
     for line in inp:
         if not line.strip():
             continue
-        resp = handle_inbound_mcp_jsonrpc(kernel, json.loads(line.decode("utf-8")), caller_clearance=caller_clearance, progressive_facade=progressive_facade)
+        try:
+            request = json.loads(line)
+        except (UnicodeDecodeError, ValueError):
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        else:
+            resp = handle_inbound_mcp_jsonrpc(kernel, request, caller_clearance=caller_clearance, progressive_facade=progressive_facade, trusted_input=trusted_input)
         if resp is not None:
             out.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
             out.flush()

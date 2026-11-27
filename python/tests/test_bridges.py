@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import sys
 import unittest
-from sxp import AgentKernel, AppConnector, Clearance, DataClassification, DataPolicy, EffectClass, ElicitationNeeded, FieldRule, HardRail
+from sxp import AgentKernel, AppConnector, Capability, Clearance, DataClassification, DataPolicy, EffectClass, ElicitationNeeded, FieldRule, HardRail
 from sxp.bridges import (
     A2ABridge,
     AGUIBridge,
@@ -66,7 +66,7 @@ class TestBidirectionalBridges(unittest.TestCase):
         )
         self.assertEqual(len(out["connected"]), 10)
         self.assertEqual(len(k10.targets), 150)
-        self.assertLess(len(k10.project_immutable_prefix()), 1200)
+        self.assertNotIn("inputSchema", k10.project_immutable_prefix())
 
         # Stdio server loop + CLI host-config
         stdin_buf, stdout_buf = io.BytesIO((json.dumps({"jsonrpc": "2.0", "id": 9, "method": "prompts/list"}) + "\n").encode()), io.BytesIO()
@@ -80,7 +80,7 @@ class TestBidirectionalBridges(unittest.TestCase):
 
     def test_bidirectional_a2a_agui_openapi_and_providers(self):
         ledger = {"held": 0}
-        k = AgentKernel(agent_id="booker")
+        k = AgentKernel(agent_id="booker", capability=Capability(max_effect=EffectClass.SOFT_HOLD), rails=[])
 
         def reserve(args):
             if "cabin" not in args:
@@ -91,7 +91,7 @@ class TestBidirectionalBridges(unittest.TestCase):
         k.register_tool("reserve", reserve, effect=EffectClass.SOFT_HOLD, output_policy=DataPolicy(classification=DataClassification.PUBLIC), undo_factory=lambda a, _: (lambda: ledger.__setitem__("held", ledger["held"] - 1)))
         k.register_tool("secret", lambda _: {}, output_policy=DataPolicy(classification=DataClassification.RESTRICTED))
 
-        bridge = A2ABridge(k, caller_clearance=Clearance(max_classification=DataClassification.PUBLIC))
+        bridge = A2ABridge(k, trusted_input=True, caller_clearance=Clearance(max_classification=DataClassification.PUBLIC))
         card = bridge.generate_agent_card()
         self.assertIn("reserve", [s["id"] for s in card["skills"]])
         self.assertNotIn("secret", [s["id"] for s in card["skills"]])
@@ -117,7 +117,7 @@ class TestBidirectionalBridges(unittest.TestCase):
         k2.register_tool(wrap_http_endpoint("status", lambda _: {"ok": True}, origin_url="https://status.test"))
         k2.connect_app(wrap_openapi_spec("billing", {"info": {"title": "Billing"}, "paths": {"/inv/{id}": {"get": {"operationId": "get_inv"}}}}, lambda m, p, a: {"m": m}))
         evs = AGUIBridge(k2).run_call_stream("r1", "delete_repo", {"repo": "x"}, preview=True)
-        self.assertEqual(next(e for e in evs if e["type"] == "INTERRUPT")["a2ui"]["component"], "ConfirmCard")
+        self.assertEqual(evs[-1]["outcome"]["interrupts"][0]["metadata"]["a2ui"]["component"], "ConfirmCard")
         self.assertEqual(len(export_tools_openai(k2)), 3)
         self.assertEqual(len(export_tools_anthropic(k2)), 3)
         self.assertEqual(len(export_tools_gemini(k2)), 3)

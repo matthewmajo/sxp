@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sxp"
-version = "0.6.0"
-description = "SXP (Scoped Execution Protocol) — Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in privacy, security rails, and high efficiency."
+name = "scoped-execution-protocol"
+version = "0.7.0"
+description = "Python SDK for SXP (Scoped Execution Protocol), with guarded tool execution and MCP, A2A, and AG-UI adapters."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Matthew Major" }]
 keywords = [
   "ai-agents",
@@ -31,7 +32,6 @@ keywords = [
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",

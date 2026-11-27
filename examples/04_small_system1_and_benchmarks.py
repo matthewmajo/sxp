@@ -1,7 +1,9 @@
 """Example 4: Small/System 1 (`flat` mode) + Zero-Copy System 2 Escalation + Live Benchmarks."""
 import json
+from statistics import median
 import time
-from sxp import AgentKernel, AppConnector, Budget, CoreEnvelope, EffectClass, FieldRule, HardRail, MemoryBackend, Reducer
+import zlib
+from sxp import AgentKernel, AppConnector, Budget, Capability, CoreEnvelope, EffectClass, FieldRule, HardRail, MemoryBackend, Reducer
 from sxp.bridges.providers import export_tools_openai
 from sxp.transport import encode_batch, encode_ndjson_frame
 
@@ -12,6 +14,8 @@ def main() -> None:
     sys1 = AgentKernel(
         agent_id="local-3b",
         mode="flat",
+        capability=Capability(max_effect=EffectClass.SOFT_HOLD),
+        auto_commit_within_rails=True,
         budget=Budget(wall_ms=15_000, tokens=4_000, depth=4),
         rails=[HardRail.require_preview_for_writes(), HardRail.max_spend(5_000, "total_usd"), HardRail.block_tainted_egress()],
     )
@@ -41,27 +45,45 @@ def main() -> None:
     print("System 1 turn (tiny outputs auto-inlined):", sys1.project_turn().splitlines()[-1])
     print("System 2 tools:", [t["function"]["name"] for t in export_tools_openai(sys2)], "| zero-copy hold:", sys2.store.get_l2(h["handle"].short_id))
 
-    # Live benchmarks
+    # Synthetic discovery fixture: compare upfront size and include deferred manifest cost.
     big_app = AppConnector("saas", summary="50 SaaS actions")
+    tools = []
     for i in range(50):
-        big_app.action(f"op_{i:02d}", lambda _: {"ok": True}, description=f"Action {i}", input_schema={"type": "object", "properties": {"id": {"type": "string"}, "opts": {"type": "object"}}})
+        name, description = f"op_{i:02d}", f"Action {i}"
+        schema = {"type": "object", "properties": {"id": {"type": "string"}, "opts": {"type": "object"}}}
+        big_app.action(name, lambda _: {"ok": True}, description=description, input_schema=schema)
+        tools.append({"name": name, "description": description, "inputSchema": schema})
     bk = AgentKernel(backend=MemoryBackend(max_items=64), mode="compact", max_dag_nodes=128)
-    bk.connect_app(big_app)
-    raw_mcp_chars, sxp_chars = len(json.dumps(big_app.manifest_l2())), len(bk.project_immutable_prefix())
+    catalog = bk.connect_app(big_app)
+    manifest = bk.store.get_l2(catalog.ref_id)
+    mcp_tool_list = len(json.dumps({"tools": tools}, separators=(",", ":")).encode("utf-8"))
+    sxp_prefix = len(bk.project_immutable_prefix().encode("utf-8"))
+    all_schemas = len(json.dumps(manifest, separators=(",", ":")).encode("utf-8"))
+    print(f"50 synthetic tools, upfront UTF-8 bytes: MCP tools/list fixture {mcp_tool_list:,}; SXP prefix {sxp_prefix:,}")
+    print(f"SXP full discovery (prefix + deferred manifest): {sxp_prefix + all_schemas:,} bytes. Prefix alone omits schemas.")
 
+    # Same envelopes, batch size and compression level. Change only rails elision.
     rails = [HardRail.require_preview_for_writes().to_dict(), HardRail.block_tainted_egress().to_dict()]
-    envs = [CoreEnvelope(causal_parent=f"sha256:{'a'*64}", capability=bk.capability.to_dict(), budget=bk.budget.limit.to_dict(), effect=EffectClass.READ, rails=rails, payload={"target": "saas.op_00", "args": {"id": i}}) for i in range(20)]
-    ndjson_b = sum(len(encode_ndjson_frame(e)) for e in envs)
-    batch_b = len(encode_batch(envs, compress=True, rails_cache={}))
+    envs = [
+        CoreEnvelope(causal_parent=f"sha256:{'a'*64}", capability=bk.capability.to_dict(),
+                     budget=bk.budget.limit.to_dict(), effect=EffectClass.READ, rails=rails,
+                     payload={"target": "saas.op_00", "args": {"id": i}})
+        for i in range(20)
+    ]
+    ndjson = b"".join(encode_ndjson_frame(env) for env in envs)
+    elided = encode_batch(envs, compress=False, rails_cache={})
+    print(f"20 envelopes, uncompressed: full rails {len(ndjson):,} B; elided rails {len(elided):,} B")
+    print(f"20 envelopes, zlib level 6: full rails {len(zlib.compress(ndjson, 6)):,} B; elided rails {len(zlib.compress(elided, 6)):,} B")
 
-    bk.register_tool("noop", lambda a: {"i": a["i"]})
-    t0 = time.perf_counter()
-    for i in range(1000):
-        bk.call("noop", {"i": i})
-    dt = time.perf_counter() - t0
-    print(f"50-tool prompt: raw MCP={raw_mcp_chars:,} chars vs SXP={sxp_chars:,} chars ({(1 - sxp_chars/raw_mcp_chars)*100:.1f}% smaller)")
-    print(f"20-envelope wire: NDJSON={ndjson_b:,} B vs zlib+rails_elision batch={batch_b:,} B ({(1 - batch_b/ndjson_b)*100:.1f}% smaller)")
-    print(f"In-process guarded throughput: 1,000 calls in {dt*1000:.1f} ms ({1000/dt:,.0f} calls/sec)")
+    samples = []
+    for _ in range(5):
+        bench_kernel = AgentKernel(backend=MemoryBackend(max_items=64), max_dag_nodes=128)
+        bench_kernel.register_tool("echo", lambda args: {"echo": args["value"]})
+        t0 = time.perf_counter()
+        for i in range(1000):
+            bench_kernel.call("echo", {"value": i})
+        samples.append(time.perf_counter() - t0)
+    print(f"Local Python microbenchmark: 1,000 in-process echo calls, median of 5 runs {median(samples)*1000:.1f} ms. No transport.")
 
 
 if __name__ == "__main__":

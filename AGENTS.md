@@ -1,6 +1,6 @@
 # AGENTS.md — Coding Agent Guide for SXP
 
-This repository implements **SXP (Scoped Execution Protocol)** v0.6.0 across Python (`sxp`) and TypeScript (`@sxp/core`).
+This repository implements **SXP (Scoped Execution Protocol)** v0.7.0 across Python (`sxp`) and TypeScript (`@sxp/core`).
 
 ## Repository Layout
 
@@ -16,7 +16,7 @@ This repository implements **SXP (Scoped Execution Protocol)** v0.6.0 across Pyt
 ## Build, Lint & Test Commands
 
 ```bash
-# Python test suite (31 tests)
+# Python test suite
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 
 # Python examples & CLI smoke check
@@ -27,11 +27,10 @@ PYTHONPATH=python python3 examples/04_small_system1_and_benchmarks.py
 PYTHONPATH=python python3 -m sxp host-config --host cursor --config .mcp.json
 
 # Editable Python install check
-python3 -m pip install --no-deps --no-build-isolation -e python
+python3 -m pip install --no-deps -e python
 
 # TypeScript strict typecheck, build, conformance, and runtime tests
-node typescript/test/conformance.mjs
-cd typescript && npx --yes -p typescript tsc --noEmit && npx --yes -p typescript tsc && npm test
+cd typescript && npm ci && npm test
 ```
 
 ## Non-Negotiable Invariants

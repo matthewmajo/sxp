@@ -7,7 +7,9 @@ from typing import Any, Dict, Optional
 from .apps import AppConnector
 from .bridges.mcp import connect_mcp_config, serve_mcp_stdio
 from .kernel import AgentKernel
-from .security import HardRail
+from .privacy import Clearance
+from .security import Capability
+from .types import DataClassification, EffectClass
 
 
 def build_host_config(
@@ -18,6 +20,8 @@ def build_host_config(
     proxy_config: Optional[str] = None,
     progressive: bool = True,
     python_bin: str = "python3",
+    trusted_input: bool = False,
+    max_effect: EffectClass = EffectClass.READ,
 ) -> Dict[str, Any]:
     if proxy_config:
         args = ["-m", "sxp", "proxy", "--config", proxy_config]
@@ -27,6 +31,12 @@ def build_host_config(
         args = ["-m", "sxp", "proxy", "--config", ".mcp.json"]
     if progressive:
         args.append("--progressive")
+    elif not target:
+        args.append("--flat")
+    if trusted_input:
+        args.append("--trusted-input")
+    if max_effect != EffectClass.READ:
+        args.extend(["--max-effect", max_effect.value])
     entry: Dict[str, Any] = {"command": python_bin, "args": args}
     if host == "vscode-legacy":
         return {"servers": {server_name: {"type": "stdio", **entry}}}
@@ -60,24 +70,33 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_prx.add_argument("--progressive", action="store_true", default=True)
     p_prx.add_argument("--flat", action="store_true")
 
+    for command in (p_cfg, p_srv, p_prx):
+        command.add_argument("--trusted-input", action="store_true", help="Trust arguments from this locally controlled stdio client")
+        command.add_argument("--max-effect", type=EffectClass, choices=list(EffectClass), metavar="EFFECT",
+                             help="Maximum effect for an AppConnector or proxy kernel (default: read)")
+
     args = parser.parse_args(argv)
     if args.cmd == "host-config":
-        print(json.dumps(build_host_config(args.host, server_name=args.name, target=args.target, proxy_config=args.config, progressive=not args.flat), indent=2))
+        print(json.dumps(build_host_config(args.host, server_name=args.name, target=args.target, proxy_config=args.config, progressive=not args.flat, trusted_input=args.trusted_input, max_effect=args.max_effect or EffectClass.READ), indent=2))
         return 0
     if args.cmd == "serve":
         obj = _load_object(args.target)
         if isinstance(obj, AppConnector):
-            obj.serve_mcp_stdio(rails=[HardRail.require_preview_for_writes(), HardRail.block_tainted_egress()], progressive_facade=args.progressive)
+            obj.serve_mcp_stdio(progressive_facade=args.progressive, trusted_input=args.trusted_input, max_effect=args.max_effect or EffectClass.READ)
             return 0
         if isinstance(obj, AgentKernel):
-            serve_mcp_stdio(obj, progressive_facade=args.progressive)
+            if args.max_effect is not None:
+                p_srv.error("Configure the maximum effect on the exported AgentKernel capability.")
+            serve_mcp_stdio(obj, progressive_facade=args.progressive, trusted_input=args.trusted_input)
             return 0
         raise TypeError(f"{args.target} must be an AppConnector or AgentKernel.")
     if args.cmd == "proxy":
-        kernel = AgentKernel(agent_id="sxp-proxy", rails=[HardRail.require_preview_for_writes(), HardRail.block_tainted_egress()])
+        kernel = AgentKernel(agent_id="sxp-proxy", capability=Capability(
+            subject="sxp-proxy", max_effect=args.max_effect or EffectClass.READ, clearance=Clearance(max_classification=DataClassification.INTERNAL),
+        ))
         res = connect_mcp_config(kernel, args.config)
         try:
-            serve_mcp_stdio(kernel, progressive_facade=(not args.flat))
+            serve_mcp_stdio(kernel, progressive_facade=(not args.flat), trusted_input=args.trusted_input)
         finally:
             for c in res["clients"]:
                 if hasattr(c, "close"):

@@ -1,6 +1,23 @@
 {
-  "spec_version": "0.6",
+  "spec_version": "0.7.0",
   "canonical_hashing": [
+    {
+      "name": "binary64_numbers_and_utf8_key_order",
+      "input": {
+        "z": [
+          1.0,
+          1e-06,
+          1e-07,
+          -0.0,
+          1e+20,
+          1e+21
+        ],
+        "\ud800\udc00": "supplementary",
+        "\ue000": "BMP"
+      },
+      "expected_canonical": "{\"z\":[1,0.000001,1e-7,0,100000000000000000000,1e+21],\"\ue000\":\"BMP\",\"\ud800\udc00\":\"supplementary\"}",
+      "expected_hash": "sha256:4619ddf6242d19328b926926f56769bd4a54aa7bb4696cf2537ecd22f64fcc7d"
+    },
     {
       "name": "nested_unicode_key_sorting",
       "input": {
@@ -547,6 +564,27 @@
   ],
   "hardrail_anti_evasion": [
     {
+      "name": "allow_different_hostname_with_same_suffix_text",
+      "kind": "deny_domains",
+      "domains": ["evil.com"],
+      "args": {"url": "https://notevil.com/"},
+      "should_block": false
+    },
+    {
+      "name": "allow_different_hostname_with_longer_domain",
+      "kind": "deny_domains",
+      "domains": ["evil.com"],
+      "args": {"url": "https://evil.com.example/"},
+      "should_block": false
+    },
+    {
+      "name": "deny_subdomain_and_trailing_dot",
+      "kind": "deny_domains",
+      "domains": ["evil.com"],
+      "args": {"url": "https://www.evil.com./"},
+      "should_block": true
+    },
+    {
       "name": "block_tab_obfuscated_domain",
       "kind": "deny_domains",
       "domains": ["evil.com"],
@@ -609,5 +647,90 @@
       "default_mutating": false,
       "expected_effect": "unverified_write"
     }
-  ]
+  ],
+  "wire_hmac": {
+    "secret": "sxp-conformance-only",
+    "envelope": {
+      "budget": {
+        "reserve_ratio": 0.1
+      },
+      "capability": {
+        "allowed_actions": [
+          "echo"
+        ],
+        "allowed_scopes": [
+          "*"
+        ],
+        "issuer": "fixture",
+        "max_effect": "read",
+        "subject": "test",
+        "taint": "instruction",
+        "token_id": "fixture-cap"
+      },
+      "causal_parent": null,
+      "effect": "read",
+      "payload": {
+        "args": {
+          "z": [
+            1,
+            1e-06,
+            1e-07,
+            0,
+            100000000000000000000,
+            1e+21
+          ],
+          "\ue000": "BMP",
+          "\ud800\udc00": "supplementary"
+        },
+        "target": "echo"
+      },
+      "profile": {
+        "active": "sxp:core/0.1",
+        "supported": [
+          "sxp:core/0.1"
+        ]
+      },
+      "provenance": null,
+      "rails": [],
+      "id": "sha256:433f6f3ecf3374f9dd368b1702b3a82e65f05af6aa255fb6562c1490ef0b2f53"
+    },
+    "signature": "hmac-sha256:4d1606f55f88f4f3cf9911fccfd0e2cb1305552bbeed2c285b989ea139b431ff"
+  },
+  "ref_policy_addressing": {
+    "payload": {
+      "data": {
+        "z": [
+          1.0,
+          1e-06,
+          1e-07,
+          -0.0,
+          1e+20,
+          1e+21
+        ],
+        "\ud800\udc00": "supplementary",
+        "\ue000": "BMP"
+      },
+      "nested": [
+        {
+          "mail": "fictional@example.test"
+        }
+      ]
+    },
+    "policy": {
+      "classification": "restricted",
+      "residency": "eu",
+      "allowed_purposes": [],
+      "ephemeral": false,
+      "ttl_ms": null,
+      "pii_fields": [
+        "mail"
+      ]
+    },
+    "taint": "untrusted_data",
+    "expected_ref_id": "sha256:3c9d4450371147f019c0f9041a0d95ba5007cf0c9764eea21be13e340ecf8caa"
+  },
+  "ref_policy_addressing_v2": {
+    "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "expected_ref_id": "sha256:fdb029f225f30804398c5a4d0e286389bdab135e802b27e0969a39facccef7e2"
+  }
 }

@@ -1,5 +1,5 @@
 """Example 3: Orthogonal Bell-LaPadula Privacy + Inbound A2A & AG-UI/A2UI Bridges."""
-from sxp import AgentKernel, Clearance, DataClassification, DataPolicy, PrivacyViolationError
+from sxp import AgentKernel, Capability, Clearance, DataClassification, DataPolicy, PrivacyViolationError
 from sxp.bridges.a2a import A2ABridge
 from sxp.bridges.agui import AGUIBridge
 
@@ -8,6 +8,7 @@ def main() -> None:
     kernel = AgentKernel(
         agent_id="eu-finance",
         substrate="us-cloud-llm",
+        capability=Capability(clearance=Clearance(max_classification=DataClassification.CONFIDENTIAL, allowed_residencies=("eu",))),
         substrate_clearance=Clearance(max_classification=DataClassification.INTERNAL, allowed_residencies=("us",)),
         mode="compact",
     )
@@ -30,9 +31,12 @@ def main() -> None:
 
     pub = AgentKernel(agent_id="public-hub")
     pub.register_tool("quote", lambda a: {"sku": a["sku"], "usd": 4200}, output_policy=DataPolicy(classification=DataClassification.PUBLIC))
-    a2a = A2ABridge(pub).handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"skill": "quote", "args": {"sku": "A-40"}}})
+    a2a = A2ABridge(pub).handle_jsonrpc({
+        "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+        "params": {"message": {"role": "ROLE_USER", "messageId": "quote-request", "parts": [{"data": {"sku": "A-40"}}]}},
+    })
     agui = AGUIBridge(pub).run_call_stream("run-1", "quote", {"sku": "A-40"})
-    print(f"A2A state={a2a['result']['status']['state']} | AG-UI={[e['type'] for e in agui]}")
+    print(f"A2A state={a2a['result']['task']['status']['state']} | AG-UI={[e['type'] for e in agui]}")
 
 
 if __name__ == "__main__":

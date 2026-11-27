@@ -5,7 +5,7 @@
  * - Mid-call ElicitationNeeded pause for OAuth consent, 2FA, or disambiguation
  * - Edge-resolved scoped CredentialVault (secrets never enter prompts or envelopes)
  */
-import { EFFECT_RANK, SXPError, type CapabilityToken, type EffectClass } from "./types.js";
+import { EFFECT_RANK, SXPError, type CapabilityToken, type Clearance, type DataPolicy, type EffectClass } from "./types.js";
 
 export class ElicitationNeeded extends Error {
   readonly kind: "disambiguate" | "consent" | "2fa" | "input";
@@ -30,6 +30,9 @@ export interface AppActionConfig {
   requiresHumanApproval?: boolean;
   requiredScopes?: string[];
   stateSnapshot?: (args: Record<string, unknown>) => unknown;
+  outputPolicy?: DataPolicy;
+  sinkClearance?: Clearance;
+  externalEgress?: boolean;
 }
 
 export interface AppResourceConfig {
@@ -40,6 +43,7 @@ export interface AppResourceConfig {
   untrusted?: boolean;
   subscribable?: boolean;
   requiredScopes?: string[];
+  dataPolicy?: DataPolicy;
 }
 
 export class AppConnector {

@@ -1,6 +1,6 @@
 import time
 import unittest
-from sxp import AgentKernel, AppConnector, EffectClass, FieldRule, HardRail, HardRailViolationError, MemoryBackend, Reducer, TaintLevel
+from sxp import AgentKernel, AppConnector, Capability, EffectClass, FieldRule, HardRail, HardRailViolationError, MemoryBackend, Reducer, TaintLevel
 from sxp.bridges.providers import export_tools_gemini, export_tools_openai
 
 
@@ -11,6 +11,8 @@ class TestSLMAndEfficiency(unittest.TestCase):
         sys1 = AgentKernel(
             agent_id="slm-3b",
             mode="flat",
+            capability=Capability(max_effect=EffectClass.IRREVERSIBLE),
+            auto_commit_within_rails=True,
             rails=[HardRail.require_preview_for_writes(), HardRail.require_human_approval_for_irreversible(), HardRail.max_spend(5000, "amount"), HardRail.block_tainted_egress()],
         )
         crm = AppConnector("crm", summary="CRM", untrusted=False)

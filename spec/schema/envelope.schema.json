@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sxp.dev/schema/envelope.schema.json",
-  "title": "SXP Core Envelope v0.5",
+  "title": "SXP Core Envelope v0.7",
   "type": "object",
   "required": [
     "id",
@@ -9,6 +9,8 @@
     "capability",
     "budget",
     "effect",
+    "rails",
+    "provenance",
     "profile",
     "payload"
   ],
@@ -27,8 +29,12 @@
     "capability": {
       "type": "object",
       "required": [
+        "token_id",
+        "issuer",
+        "subject",
         "taint",
         "allowed_actions",
+        "allowed_scopes",
         "max_effect"
       ],
       "properties": {
@@ -100,6 +106,7 @@
         },
         "clearance": {
           "type": "object",
+          "required": ["max_classification", "allowed_residencies", "allowed_purposes"],
           "properties": {
             "max_classification": {
               "type": "string",
@@ -190,7 +197,8 @@
     "profile": {
       "type": "object",
       "required": [
-        "active"
+        "active",
+        "supported"
       ],
       "properties": {
         "active": {

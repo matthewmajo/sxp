@@ -24,8 +24,12 @@ jobs:
       - name: Smoke-test CLI & editable packaging
         run: |
           PYTHONPATH=python python3 -m sxp host-config --host cursor --config .mcp.json
-          python3 -m pip install --no-deps --no-build-isolation -e python
+          python3 -m pip install --no-deps -e python
           sxp host-config --host cursor --config .mcp.json
+      - name: Build Python distributions
+        run: |
+          python3 -m pip install build
+          python3 -m build python
 
   typescript:
     runs-on: ubuntu-latest
@@ -34,9 +38,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Run Node.js conformance suite
-        run: node typescript/test/conformance.mjs
-      - name: Typecheck & build TypeScript SDK
-        run: cd typescript && npx --yes -p typescript tsc --noEmit && npx --yes -p typescript tsc
-      - name: Run TypeScript runtime & security tests
-        run: node typescript/test/kernel.mjs
+      - name: Test and package TypeScript SDK
+        working-directory: typescript
+        run: |
+          npm ci
+          npm test
+          npm pack --dry-run

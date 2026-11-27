@@ -20,7 +20,7 @@ Any new language SDK or core modification **must** pass `conformance/vectors.jso
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 
 # TypeScript / Node.js
-node typescript/test/conformance.mjs
+cd typescript && npm ci && npm test
 ```
 
 ## Pull Request Checklist

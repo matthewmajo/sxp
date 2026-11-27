@@ -1,14 +1,16 @@
 """Bidirectional A2A (Agent-to-Agent) bridge: outbound `wrap_a2a_peer` & inbound `A2ABridge`."""
 from __future__ import annotations
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import secrets
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from .. import __version__
 from ..apps import ElicitationNeeded
 from ..canonical import content_hash
 from ..privacy import Clearance
-from ..realtime import ControlSignal
-from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, TaintLevel, WrappedResult, now_ms
+from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, WrappedResult, now_ms
 
 
 def wrap_a2a_peer(
@@ -20,11 +22,15 @@ def wrap_a2a_peer(
     description: str = "",
     sink_clearance: Optional[Clearance] = None,
 ) -> Dict[str, Any]:
-    def handler(args: Dict[str, Any]) -> Dict[str, Any]:
+    def handler(args: Dict[str, Any]) -> WrappedResult:
         raw = send_task_fn(args)
-        if isinstance(raw, dict) and (raw.get("status") or {}).get("state") == "input-required":
-            msg = ((raw.get("status") or {}).get("message") or {}).get("text") or "Remote A2A agent requires input."
-            raise ElicitationNeeded(msg, kind="input", input_schema=(raw.get("status") or {}).get("inputSchema") or {"type": "object"})
+        if isinstance(raw, dict):
+            task = raw.get("task", raw)
+            status = task.get("status") or {}
+            if status.get("state") in ("input-required", "TASK_STATE_INPUT_REQUIRED"):
+                message = status.get("message") or {}
+                text = "\n".join(part["text"] for part in message.get("parts", []) if isinstance(part.get("text"), str))
+                raise ElicitationNeeded(text or message.get("text") or "Remote A2A agent requires input.", kind="input", input_schema=status.get("inputSchema") or {"type": "object"})
         prov = Provenance(
             roots=[ProvenanceRoot(hash=content_hash({"origin": peer_origin, "agent": agent_name, "raw": raw}), origin=f"a2a://{peer_origin}/{agent_name}", substrate=f"a2a:{peer_origin}", verified=False)],
             substrate=f"a2a:{peer_origin}",
@@ -45,10 +51,11 @@ def wrap_a2a_peer(
 @dataclass(slots=True)
 class _A2ATask:
     task_id: str
-    branch_name: str
+    context_id: str
     target: str
     args: Dict[str, Any]
     state: str
+    preview_writes: bool = False
     message: str = ""
     artifacts: List[Dict[str, Any]] = field(default_factory=list)
     pending_elicit_id: Optional[str] = None
@@ -56,47 +63,158 @@ class _A2ATask:
     compensate_handles: List[str] = field(default_factory=list)
     updated_at_ms: int = field(default_factory=now_ms)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": self.task_id,
-            "status": {"state": self.state, "timestamp_ms": self.updated_at_ms, "message": {"role": "agent", "parts": [{"type": "text", "text": self.message}]}},
-            "artifacts": self.artifacts,
+    def to_dict(self, *, v1: bool = False) -> Dict[str, Any]:
+        message = {
+            "messageId": f"{self.task_id}-{self.updated_at_ms}", "contextId": self.context_id,
+            "taskId": self.task_id, "role": "ROLE_AGENT" if v1 else "agent",
+            "parts": [{"text": self.message} if v1 else {"kind": "text", "text": self.message}],
         }
+        result = {
+            "id": self.task_id, "contextId": self.context_id,
+            "status": {
+                "state": f"TASK_STATE_{self.state.upper().replace('-', '_')}" if v1 else self.state,
+                "timestamp": datetime.fromtimestamp(self.updated_at_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z"),
+                "message": message,
+            },
+            "artifacts": deepcopy(self.artifacts),
+        }
+        if not v1:
+            result["kind"] = "task"
+            message["kind"] = "message"
+            result["artifacts"] = [
+                {**item, "parts": [{"kind": "data", **part} for part in item["parts"]]} for item in result["artifacts"]
+            ]
+        return result
 
 
 class A2ABridge:
-    def __init__(self, kernel: Any, *, base_url: str = "https://agent.local", caller_clearance: Optional[Clearance] = None) -> None:
+    def __init__(
+        self, kernel: Any, *, base_url: str = "https://agent.local",
+        caller_clearance: Optional[Clearance] = None, trusted_input: bool = False,
+    ) -> None:
         self.kernel = kernel
         self.base_url = base_url.rstrip("/")
         self.caller_clearance = caller_clearance or Clearance(max_classification=DataClassification.PUBLIC)
+        self.trusted_input = trusted_input
         self.tasks: Dict[str, _A2ATask] = {}
+        self._messages: Dict[str, Tuple[str, Optional[str]]] = {}
+        self._namespace = secrets.token_hex(12)
 
-    def generate_agent_card(self) -> Dict[str, Any]:
+    def generate_agent_card(self, *, protocol_version: str = "1.0") -> Dict[str, Any]:
         skills = [
-            {"id": n, "name": n, "description": s.description or f"Execute {n}", "tags": [s.effect.value] + ([f"app:{s.app_id}"] if s.app_id else []), "inputSchema": s.input_schema}
+            {"id": n, "name": n, "description": s.description or f"Execute {n}", "tags": [s.effect.value]}
             for n, s in sorted(self.kernel.targets.items())
             if self.caller_clearance.can_access(s.output_policy)
         ]
-        return {
-            "name": self.kernel.agent_id,
-            "url": self.base_url,
-            "version": "0.6.0",
-            "protocolVersion": "1.0",
-            "capabilities": {"streaming": True, "pushNotifications": False, "stateTransitionHistory": True},
-            "skills": skills,
-            "extensions": {"sxp_native": True, "sxp_profiles": list(self.kernel.supported_profiles)},
+        card = {
+            "name": self.kernel.agent_id, "description": f"Run registered tools on {self.kernel.agent_id}.",
+            "version": __version__, "capabilities": {"streaming": False, "pushNotifications": False},
+            "defaultInputModes": ["text/plain", "application/json"],
+            "defaultOutputModes": ["application/json"], "skills": skills,
         }
+        if protocol_version in ("0.3", "0.3.0"):
+            return {**card, "url": self.base_url, "protocolVersion": "0.3.0", "preferredTransport": "JSONRPC"}
+        if protocol_version != "1.0":
+            raise ValueError("Supported A2A versions are 1.0 and 0.3.")
+        return {**card, "supportedInterfaces": [
+            {"url": self.base_url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+            {"url": self.base_url, "protocolBinding": "JSONRPC", "protocolVersion": "0.3"},
+        ]}
+
+    @staticmethod
+    def _error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    def _message_params(self, params: Dict[str, Any], *, v1: bool) -> Dict[str, Any]:
+        message = params.get("message")
+        if not isinstance(message, dict) or message.get("role") not in (("ROLE_USER",) if v1 else ("user",)):
+            raise ValueError("A user message is required.")
+        message_id = message.get("messageId")
+        parts = message.get("parts")
+        if not isinstance(message_id, str) or not message_id or not isinstance(parts, list) or not parts:
+            raise ValueError("A messageId and at least one part are required.")
+        args: Dict[str, Any] = {}
+        text = []
+        metadata = message.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            raise ValueError("Message metadata must be an object.")
+        target = metadata.get("sxp.skill")
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ValueError("Invalid message part.")
+            if isinstance(part.get("text"), str) and "data" not in part:
+                text.append(part["text"])
+            elif isinstance(part.get("data"), dict) and "text" not in part:
+                data = part["data"]
+                if isinstance(data.get("skill"), str) and isinstance(data.get("args"), dict):
+                    if target is not None and target != data["skill"]:
+                        raise ValueError("Message contains conflicting skill IDs.")
+                    target = data["skill"]
+                    data = data["args"]
+                args.update(data)
+            else:
+                raise ValueError("SXP accepts text parts and object-valued data parts.")
+        if text:
+            args.setdefault("text", "\n".join(text))
+        context = message.get("contextId")
+        tid = message.get("taskId")
+        if any(key is not None and (not isinstance(key, str) or not key) for key in (tid, context, target)):
+            raise ValueError("Task, context and skill IDs must be nonempty strings.")
+        return {"id": tid, "context": context, "skill": target, "args": args, "input": args,
+                "preview": metadata.get("sxp.preview") is True, "message_id": message_id}
 
     def handle_jsonrpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
         req_id, method, params = request.get("id"), request.get("method"), request.get("params") or {}
-        if method in ("message/send", "tasks/send"):
+        if not isinstance(params, dict):
+            return self._error(req_id, -32602, "Parameters must be an object.")
+        if method in ("SendMessage", "message/send", "tasks/send"):
+            v1 = method == "SendMessage"
+            if v1 or "message" in params:
+                return self._send_message(req_id, params, v1=v1)
             return self._handle_send(req_id, params)
-        if method == "tasks/get":
+        if method in ("GetTask", "tasks/get"):
+            if not isinstance(params.get("id"), str):
+                return self._error(req_id, -32602, "Task ID must be a string.")
             rec = self.tasks.get(params.get("id"))
-            return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()} if rec else {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "Task not found"}}
-        if method == "tasks/cancel":
-            return self._handle_cancel(req_id, params)
-        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unsupported A2A method: {method}"}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(v1=method == "GetTask")} if rec else self._error(req_id, -32001, "Task not found")
+        if method in ("CancelTask", "tasks/cancel"):
+            return self._handle_cancel(req_id, params, v1=method == "CancelTask")
+        return self._error(req_id, -32601, f"Unsupported A2A method: {method}")
+
+    def _send_message(self, req_id: Any, params: Dict[str, Any], *, v1: bool) -> Dict[str, Any]:
+        try:
+            parsed = self._message_params(params, v1=v1)
+            fingerprint = content_hash([v1, params])
+        except (TypeError, ValueError) as exc:
+            return self._error(req_id, -32602, str(exc))
+        message_id = parsed["message_id"]
+        reservation = (fingerprint, None)
+        entry = self._messages.setdefault(message_id, reservation)
+        if entry is not reservation:
+            if entry[0] != fingerprint:
+                return self._error(req_id, -32602, "Message ID was reused with different content.")
+            if entry[1] is None:
+                return self._error(req_id, -32002, "Message is currently being processed.")
+            task = self.tasks[entry[1]]
+        else:
+            try:
+                response = self._handle_send(req_id, parsed)
+                if "error" in response:
+                    return response
+                task = self.tasks[response["result"]["id"]]
+                self._messages[message_id] = (fingerprint, task.task_id)
+            finally:
+                if self._messages.get(message_id) is reservation:
+                    del self._messages[message_id]
+        result = {"task": task.to_dict(v1=True)} if v1 else task.to_dict()
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    def approve_task(self, task_id: str) -> None:
+        """Approve a task at the application edge after human authorization."""
+        token = self.tasks[task_id].pending_confirm_token
+        if token is None:
+            raise ValueError("Task is not awaiting approval.")
+        self.kernel.approve_preview(token)
 
     def stream_sse(self, params: Dict[str, Any]) -> Iterator[str]:
         resp = self._handle_send("sse", params)
@@ -109,74 +227,94 @@ class A2ABridge:
             yield f"event: task.artifact\ndata: {json.dumps({'id': task['id'], 'artifact': art})}\n\n"
 
     def _handle_send(self, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-        tid = params.get("id") or f"task_{secrets.token_hex(6)}"
-        prev_branch = self.kernel.active_branch
-        if tid in self.tasks and self.tasks[tid].state == "input-required":
-            rec = self.tasks[tid]
+        tid = params.get("id") or f"task_{secrets.token_hex(16)}"
+        if not isinstance(tid, str):
+            return self._error(req_id, -32602, "Task ID must be a string.")
+        rec = self.tasks.get(tid)
+        if rec is not None:
+            if params.get("context") not in (None, rec.context_id):
+                return self._error(req_id, -32001, "Task not found in this context")
+            if rec.state != "input-required":
+                return self._error(req_id, -32002, "Task is not awaiting input.")
             reply = params.get("input") or {}
-            try:
-                self.kernel.active_branch = rec.branch_name
-                if rec.pending_elicit_id:
-                    self.kernel.resolve_elicitation(rec.pending_elicit_id, reply)
-                    rec.args = {**rec.args, **reply}
-                    rec.pending_elicit_id = None
-                if rec.pending_confirm_token and reply.get("approved"):
-                    self.kernel.approve_preview(rec.pending_confirm_token, approver="a2a_caller")
+            if not isinstance(reply, dict):
+                return self._error(req_id, -32602, "Task input must be an object.")
+            if rec.pending_confirm_token:
                 return self._execute(req_id, rec, confirm_token=rec.pending_confirm_token)
-            except Exception as exc:
-                rec.state, rec.message = "failed", exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)
-                return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
-            finally:
-                self.kernel.active_branch = prev_branch
-
-        if tid in self.tasks:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": f"Task '{tid}' already exists and is not awaiting input."}}
+            if rec.pending_elicit_id:
+                try:
+                    resolved = self.kernel.resolve_elicitation(rec.pending_elicit_id, reply, _publish=False)
+                except Exception:
+                    return self._error(req_id, -32602, "Invalid elicitation response.")
+                rec.args = {**rec.args, **resolved["request"].response}
+                rec.pending_elicit_id = None
+            return self._execute(req_id, rec)
+        if "message_id" in params and params.get("id") is not None:
+            return self._error(req_id, -32001, "Task not found")
         target = params.get("skill") or params.get("target")
-        if not target:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Missing 'skill' or 'target'."}}
+        if target is None and "message_id" in params:
+            skills = self.generate_agent_card()["skills"]
+            if len(skills) != 1:
+                return self._error(req_id, -32602, "Select a skill using message.metadata['sxp.skill'].")
+            target = skills[0]["id"]
+        args = params.get("args") or {}
+        if not isinstance(target, str) or not isinstance(args, dict):
+            return self._error(req_id, -32602, "A skill and object-valued arguments are required.")
         spec = self.kernel.targets.get(target)
-        if spec is not None:
-            try:
-                self.caller_clearance.permits(spec.output_policy, context_label=f"a2a_task:{tid}")
-            except Exception as exc:
-                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
-        branch_name = f"a2a_{tid}"
-        try:
-            self.kernel.branch("fork", branch_name, reason=f"Isolated A2A task {tid}")
-            rec = _A2ATask(task_id=tid, branch_name=branch_name, target=target, args=dict(params.get("args") or {}), state="working")
-            self.tasks[tid] = rec
-            return self._execute(req_id, rec, preview=bool(params.get("preview", False)))
-        except Exception as exc:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-        finally:
-            self.kernel.active_branch = prev_branch
+        if spec is None or not self.caller_clearance.can_access(spec.output_policy):
+            return self._error(req_id, -32003, "Skill is unavailable at this clearance.")
+        rec = _A2ATask(tid, params.get("context") or f"ctx_{secrets.token_hex(16)}", target, deepcopy(args), "working", preview_writes="message_id" in params)
+        self.tasks[tid] = rec
+        return self._execute(req_id, rec, preview=params.get("preview") is True)
 
     def _execute(self, req_id: Any, rec: _A2ATask, *, preview: bool = False, confirm_token: Optional[str] = None) -> Dict[str, Any]:
+        rec.state = "working"
         try:
-            res = self.kernel.call(rec.target, rec.args, preview=preview, confirm_token=confirm_token, inbound_taint=TaintLevel.UNTRUSTED_DATA)
+            parent = self.kernel._branch_capabilities[self.kernel.active_branch]
+            clearance = parent.clearance.intersect(self.caller_clearance)
+            cap = parent.attenuate(subject=parent.subject, clearance=clearance)
+            if not self.trusted_input or self.kernel.dag.branch_taint.get(self.kernel.active_branch):
+                cap = cap.shed_for_taint()
+            effect = self.kernel.targets[rec.target].effect
+            if rec.preview_writes and effect != EffectClass.READ and confirm_token is None:
+                cap.permits(rec.target, effect)
+                preview = True
+            res = self.kernel._call_inbound(
+                "a2a", f"{self._namespace}_{rec.task_id}", rec.target, rec.args,
+                preview=preview, confirm_token=confirm_token, capability=cap,
+            )
             if res.get("paused_for_elicitation"):
-                rec.state, rec.pending_elicit_id, rec.message, rec.updated_at_ms = "input-required", res["elicitation"].elicit_id, res["elicitation"].prompt, now_ms()
-                return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
-            if res.get("preview") and res.get("paused_for_human"):
-                rec.state, rec.pending_confirm_token, rec.message, rec.updated_at_ms = "input-required", res["lease"].confirm_token, f"Confirmation required: {res['lease'].impact_summary}", now_ms()
-                return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
-            h = res["handle"]
-            self.caller_clearance.permits(h.policy, context_label=f"a2a_task:{rec.task_id}")
-            l1 = self.kernel.store.inspect(h.ref_id, view="fields", clearance=self.caller_clearance)
-            if res.get("compensate_handle"):
-                rec.compensate_handles.append(res["compensate_handle"])
-            rec.state, rec.message, rec.updated_at_ms = "completed", h.l0_summary, now_ms()
-            rec.artifacts = [{"name": h.label, "parts": [{"type": "data", "data": l1["data"]}], "metadata": {"sxp_ref": h.short_id, "sxp_ref_id": h.ref_id, "provenance": l1.get("provenance")}}]
-            return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
+                rec.pending_confirm_token = None
+                rec.state, rec.pending_elicit_id, rec.message = "input-required", res["elicitation"].elicit_id, res["elicitation"].prompt
+            elif res.get("preview"):
+                lease = res["lease"]
+                rec.state, rec.pending_confirm_token = "input-required", lease.confirm_token
+                rec.message = "Awaiting human approval." if lease.requires_human_approval else "Awaiting commit."
+            else:
+                handle = res["handle"]
+                l1 = self.kernel.store.inspect(handle.ref_id, view="fields", clearance=clearance)
+                if res.get("compensate_handle"):
+                    rec.compensate_handles.append(res["compensate_handle"])
+                rec.state, rec.message = "completed", handle.l0_summary
+                rec.pending_confirm_token = None
+                rec.artifacts = [{
+                    "artifactId": f"{rec.task_id}-result", "name": handle.label, "parts": [{"data": l1["data"]}],
+                    "metadata": {"sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id, "provenance": l1.get("provenance")},
+                }]
         except Exception as exc:
-            rec.state, rec.message, rec.updated_at_ms = "failed", exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc), now_ms()
-            return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
+            waiting = getattr(exc, "code", "") == "HUMAN_APPROVAL_REQUIRED"
+            rec.state, rec.message = ("input-required", "Awaiting human approval.") if waiting else ("failed", "Skill execution failed.")
+        rec.updated_at_ms = now_ms()
+        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
 
-    def _handle_cancel(self, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_cancel(self, req_id: Any, params: Dict[str, Any], *, v1: bool = False) -> Dict[str, Any]:
+        if not isinstance(params.get("id"), str):
+            return self._error(req_id, -32602, "Task ID must be a string.")
         rec = self.tasks.get(params.get("id"))
         if rec is None:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "Task not found"}}
-        self.kernel.realtime.send_signal(ControlSignal(kind="abort", payload={"task_id": rec.task_id, "branch": rec.branch_name}))
-        rolled = [h for h in reversed(rec.compensate_handles) if self.kernel.effects.rollback_handle(h)]
+            return self._error(req_id, -32001, "Task not found")
+        if v1 and rec.state not in ("input-required", "working"):
+            return self._error(req_id, -32002, "Task cannot be canceled")
+        rolled = [handle for handle in reversed(rec.compensate_handles) if self.kernel.effects.rollback_handle(handle)]
         rec.state, rec.message, rec.updated_at_ms = "canceled", f"Task canceled; rolled back {len(rolled)} handle(s).", now_ms()
-        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict()}
+        return {"jsonrpc": "2.0", "id": req_id, "result": rec.to_dict(v1=v1)}

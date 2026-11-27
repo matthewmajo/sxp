@@ -1,15 +1,61 @@
 import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { contentHash } from "./canonical.js";
-import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, mergePolicyWatermark, Reducer } from "./privacy.js";
+import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
 import { HandleStore } from "./store.js";
 import { CORE_PROFILE, decodeNdjsonFrame, ReplayGuard } from "./transport.js";
 import {
-  EFFECT_RANK, SXPError, TAINT_RANK,
+  CLASSIFICATION_RANK, EFFECT_RANK, SXPError, TAINT_RANK,
   type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
   type EffectClass, type ElicitationRequest, type HardRail, type ProjectionMode, type RefHandle,
 } from "./types.js";
 
 const GENESIS_AUDIT_HASH = `sha256:${"0".repeat(64)}`;
+const INTERNAL_CLEARANCE: Clearance = { ...DEFAULT_CLEARANCE, max_classification: "internal" };
+
+function readCapability(value: CapabilityToken): CapabilityToken {
+  const strings = (items: unknown): items is string[] => Array.isArray(items) && items.every((item) => typeof item === "string");
+  if (!value || typeof value !== "object" ||
+      ![value.token_id, value.issuer, value.subject].every((part) => typeof part === "string" && part.length > 0) ||
+      typeof value.taint !== "string" || !Object.hasOwn(TAINT_RANK, value.taint) ||
+      typeof value.max_effect !== "string" || !Object.hasOwn(EFFECT_RANK, value.max_effect) ||
+      !strings(value.allowed_actions) || !strings(value.allowed_scopes) ||
+      (value.credential_scopes !== undefined && !strings(value.credential_scopes)) ||
+      (value.credential_ref != null && typeof value.credential_ref !== "string") ||
+      (value.expires_at_ms != null && (!Number.isSafeInteger(value.expires_at_ms) || value.expires_at_ms < 0))) {
+    throw new SXPError("INVALID_CAPABILITY", "Malformed wire capability.");
+  }
+  const clearance = value.clearance === undefined ? DEFAULT_CLEARANCE : value.clearance;
+  if (!clearance || typeof clearance.max_classification !== "string" || !Object.hasOwn(CLASSIFICATION_RANK, clearance.max_classification) ||
+      !strings(clearance.allowed_residencies) || !strings(clearance.allowed_purposes)) {
+    throw new SXPError("INVALID_CAPABILITY", "Malformed wire clearance.");
+  }
+  return { ...value, expires_at_ms: value.expires_at_ms ?? null, clearance };
+}
+
+function permitsCall(cap: CapabilityToken, target: string, effect: EffectClass, scope?: string): void {
+  if (cap.expires_at_ms != null && Date.now() > cap.expires_at_ms) throw new SXPError("CAPABILITY_ESCALATION", "Capability token has expired.");
+  if (!cap.allowed_actions.includes("*") && !cap.allowed_actions.includes(target)) throw new SXPError("CAPABILITY_ESCALATION", `Action '${target}' not in allowed_actions.`);
+  if (!cap.allowed_scopes.includes("*") && (scope === undefined || !cap.allowed_scopes.includes(scope))) throw new SXPError("CAPABILITY_ESCALATION", "A permitted scope is required for this call.");
+  if (EFFECT_RANK[effect] > EFFECT_RANK[cap.max_effect]) throw new SXPError("CAPABILITY_ESCALATION", `Effect '${effect}' exceeds max_effect '${cap.max_effect}'.`);
+}
+
+function shedForTaint(cap: CapabilityToken): CapabilityToken {
+  return { ...cap, taint: "untrusted_data", max_effect: "read", credential_ref: null, credential_scopes: [], signature: null };
+}
+
+function normalizeDomainName(name: string): string {
+  const normalized = name.normalize("NFKC").replace(/[\u3002\uff0e\uff61]/g, ".").toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (/[^\x00-\x7f]/.test(normalized)) {
+    try { return new URL(`http://${normalized}`).hostname; } catch { /* retain the normalized token */ }
+  }
+  return normalized;
+}
+
+const DEFAULT_RAILS: HardRail[] = [
+  { id: "require_preview_for_writes", kind: "require_preview", description: "Preview writes before committing", params: { min_effect_rank: EFFECT_RANK.idempotent } },
+  { id: "require_human_approval_for_irreversible", kind: "require_human_approval", description: "Require human approval for irreversible writes", params: { min_effect_rank: EFFECT_RANK.irreversible } },
+  { id: "block_tainted_egress", kind: "block_tainted_egress", description: "Block tainted egress", params: {} },
+];
 
 export interface AuditEntry {
   seq: number;
@@ -245,20 +291,20 @@ export class AgentKernel {
     this.mode = opts?.mode ?? "standard";
     this.inlineMaxBytes = opts?.inlineMaxBytes ?? (this.mode === "flat" ? 512 : 0);
     this.includeOrientation = opts?.includeOrientation ?? (this.mode === "standard");
-    this.autoCommitWithinRails = opts?.autoCommitWithinRails ?? (this.mode === "flat");
+    this.autoCommitWithinRails = opts?.autoCommitWithinRails ?? false;
     this.store = opts?.store ?? new HandleStore({ maxBytes: opts?.maxStoreBytes, maxItems: opts?.maxStoreItems });
     this.railTotals = opts?.railTotals ?? new Map<string, number>();
     this.dag = opts?.dag ?? new CausalDAG();
     this.budget = new BudgetAccount(opts?.budget ?? { wall_ms: 60_000, tokens: 32_000, depth: 6 });
-    this.rails = opts?.rails ? [...opts.rails] : [];
+    this.rails = structuredClone(opts?.rails ?? DEFAULT_RAILS);
     this.vault = opts?.vault ?? new CredentialVault();
-    this.substrateClearance = opts?.substrateClearance ?? DEFAULT_CLEARANCE;
+    this.substrateClearance = opts?.substrateClearance ?? opts?.capability?.clearance ?? INTERNAL_CLEARANCE;
     this.onEvent = opts?.onEvent;
     this.maxAuditEntries = opts?.maxAuditEntries ?? 10_000;
     const rootCap: CapabilityToken = opts?.capability ?? {
-      token_id: "cap_root", issuer: "local", subject: this.agentId, taint: "instruction",
-      allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: "irreversible",
-      expires_at_ms: null, credential_ref: null, credential_scopes: [], clearance: DEFAULT_CLEARANCE, signature: null,
+      token_id: `cap_${crypto.randomUUID()}`, issuer: "local", subject: this.agentId, taint: "instruction",
+      allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: "read",
+      expires_at_ms: null, credential_ref: null, credential_scopes: [], clearance: INTERNAL_CLEARANCE, signature: null,
     };
     this.branchCapabilities.set("main", rootCap);
     this.branchPolicies.set("main", { classification: "public" });
@@ -284,9 +330,21 @@ export class AgentKernel {
     this.branchPolicies.set(this.activeBranch, p);
   }
 
-  private async recordAudit(
+  private auditTail: Promise<unknown> = Promise.resolve();
+
+  private recordAudit(
     event: string,
     opts?: { branch?: string; target?: string | null; effect?: string | null; status?: string; refId?: string | null; details?: Record<string, unknown> }
+  ): Promise<AuditEntry> {
+    const snapshot = structuredClone({ branch: this.activeBranch, ...opts });
+    const next = this.auditTail.then(() => this.appendAudit(event, snapshot));
+    this.auditTail = next.catch(() => {});
+    return next;
+  }
+
+  private async appendAudit(
+    event: string,
+    opts: { branch: string; target?: string | null; effect?: string | null; status?: string | null; refId?: string | null; details?: Record<string, unknown> },
   ): Promise<AuditEntry> {
     this.auditSeq += 1;
     const body: Record<string, unknown> = {
@@ -309,13 +367,13 @@ export class AgentKernel {
       this.auditLog.splice(0, this.auditLog.length - this.maxAuditEntries);
     }
     if (this.onEvent) {
-      try { this.onEvent({ ...entry }); } catch { /* ignore observer failures */ }
+      try { this.onEvent(structuredClone(entry)); } catch { /* ignore observer failures */ }
     }
     return entry;
   }
 
   exportAuditLog(): AuditEntry[] {
-    return this.auditLog.map((e) => ({ ...e }));
+    return structuredClone(this.auditLog);
   }
 
   static async verifyAuditChain(entries: AuditEntry[]): Promise<boolean> {
@@ -370,6 +428,7 @@ export class AgentKernel {
         untrusted: action.untrusted ?? connector.untrusted, description: action.description, inputSchema: action.inputSchema,
         appId: connector.appId, requiredScopes: action.requiredScopes, requiresHumanApproval: action.requiresHumanApproval,
         hiddenFromFlatPrefix: true, stateSnapshot: action.stateSnapshot,
+        outputPolicy: action.outputPolicy, sinkClearance: action.sinkClearance, externalEgress: action.externalEgress,
       });
     }
     for (const uri of connector.resources.keys()) this.resourceIndex.set(uri, connector);
@@ -378,15 +437,22 @@ export class AgentKernel {
     return catalogHandle;
   }
 
-  async readResource(uri: string, opts?: { subscribe?: boolean }): Promise<{ uri: string; handle: RefHandle }> {
+  async readResource(uri: string, opts?: { subscribe?: boolean; callerClearance?: Clearance }): Promise<{ uri: string; handle: RefHandle }> {
     const connector = this.resourceIndex.get(uri);
     if (!connector) throw new SXPError("UNKNOWN_RESOURCE", `Resource URI '${uri}' not found.`);
     const spec = connector.resources.get(uri)!;
-    if (spec.requiredScopes?.length) this.vault.resolveForTransport(this.capability, connector.appId, spec.requiredScopes);
+    const branch = this.activeBranch;
+    const policy = spec.dataPolicy ?? DEFAULT_POLICY;
+    const cap = this.capability;
+    checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, policy, "resource_branch");
+    if (opts?.callerClearance) checkClearance(opts.callerClearance, policy, "resource_caller");
+    if (spec.requiredScopes?.length) this.vault.resolveForTransport(opts?.callerClearance ? shedForTaint(cap) : cap, connector.appId, spec.requiredScopes);
     const data = await spec.readFn();
     const taint = spec.untrusted ? "untrusted_data" : "trusted_data";
-    if (taint === "untrusted_data") this.taintBranch();
-    const handle = await this.store.put(data, { label: uri, taint });
+    const handle = await this.store.put(data, { label: uri, taint, policy });
+    if (opts?.callerClearance) return { uri, handle };
+    if (taint === "untrusted_data") this.taintBranch(branch);
+    this.branchPolicies.set(branch, mergePolicyWatermark(this.branchPolicies.get(branch) ?? DEFAULT_POLICY, policy));
     this.pendingHandles.push(handle);
     if (opts?.subscribe) this.resourceLeases.set(uri, { uri, expectedHash: await contentHash(data), active: true });
     return { uri, handle };
@@ -433,31 +499,31 @@ export class AgentKernel {
   }
 
   async resolveElicitation(elicitId: string, response: Record<string, unknown>): Promise<RefHandle> {
-    const req = this.elicitations.get(elicitId);
-    if (!req || req.status !== "pending") throw new SXPError("ELICIT_INVALID", "Unknown or resolved elicitation.");
-    req.status = "resolved";
-    req.response = response;
+    const req = this.resolveElicitationResponse(elicitId, response);
     const handle = await this.store.put(response, { label: `elicit:${req.source_id}`, taint: "trusted_data" });
     this.pendingHandles.push(handle);
     return handle;
   }
 
+  resolveElicitationResponse(elicitId: string, response: Record<string, unknown>): ElicitationRequest {
+    const req = this.elicitations.get(elicitId);
+    if (!req || req.status !== "pending" || Date.now() > req.expires_at_ms) throw new SXPError("ELICIT_INVALID", "Unknown, expired or resolved elicitation.");
+    req.status = "resolved";
+    req.response = structuredClone(response);
+    return req;
+  }
+
   async redact(refOrShort: string, reducer: Reducer, label = "redacted_data"): Promise<RefHandle> {
     const raw = this.store.inspect(refOrShort, "raw", { clearance: this.capability.clearance }).data;
-    const { data, policy } = reducer.redact(raw);
+    const { data, policy } = reducer.redact(raw, this.store.getHandle(refOrShort)?.policy);
     const out = await this.store.put(data, { label, taint: "trusted_data", policy });
     this.pendingHandles.push(out);
     return out;
   }
 
-  private taintBranch(): void {
-    const branch = this.activeBranch;
+  private taintBranch(branch = this.activeBranch): void {
     this.dag.branchTaint.set(branch, true);
-    const cur = this.capability;
-    this.branchCapabilities.set(branch, {
-      ...cur, taint: "untrusted_data", credential_ref: null, credential_scopes: [],
-      max_effect: EFFECT_RANK[cur.max_effect] <= EFFECT_RANK.soft_hold ? cur.max_effect : "soft_hold",
-    });
+    this.branchCapabilities.set(branch, shedForTaint(this.branchCapabilities.get(branch)!));
   }
 
   branch(op: "fork" | "merge", name: string, reason = ""): { op: string; branch?: string; from?: string; into?: string; node_id: string } {
@@ -498,57 +564,53 @@ export class AgentKernel {
 
   async call(
     target: string, args: Record<string, unknown>,
-    opts?: { preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean; inboundTaint?: "instruction" | "trusted_data" | "untrusted_data"; idempotencyKey?: string }
+    opts?: { preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean; inboundTaint?: "instruction" | "trusted_data" | "untrusted_data"; idempotencyKey?: string; scope?: string; branch?: string; namespace?: string }
   ): Promise<CallResult> {
-    const idemKey = opts?.idempotencyKey && !opts?.preview ? `${target}::${opts.idempotencyKey}` : null;
-    let idemArgsHash: string | null = null;
-    if (idemKey) {
-      if (this.idempotencyInFlight.has(idemKey)) {
-        throw new SXPError("IDEMPOTENCY_IN_FLIGHT", `Idempotency key '${opts?.idempotencyKey}' for '${target}' is in flight.`);
-      }
-      idemArgsHash = await contentHash(args);
-      const cached = this.idempotencyCache.get(idemKey);
-      if (cached) {
-        if (cached.argsHash !== idemArgsHash) {
-          throw new SXPError("IDEMPOTENCY_CONFLICT", `Idempotency key '${opts?.idempotencyKey}' reused with different arguments.`);
-        }
-        return { ...cached.result, idempotentReplay: true };
-      }
-    }
-
+    const branch = opts?.branch ?? this.activeBranch;
+    const namespace = opts?.namespace ?? branch;
+    const idemKey = opts?.idempotencyKey && !opts.preview ? JSON.stringify([namespace, target, opts.idempotencyKey]) : null;
+    args = structuredClone(args);
+    let argsHash: string | undefined;
+    let argsHashError: unknown;
+    try { argsHash = await contentHash(args); } catch (err) { argsHashError = err; }
     const spec = this.targets.get(target);
     if (!spec) {
-      await this.recordAudit("call.blocked", { target, status: "UNKNOWN_TARGET" });
+      await this.recordAudit("call.blocked", { branch, target, status: "UNKNOWN_TARGET" });
       throw new SXPError("UNKNOWN_TARGET", `Target '${target}' not registered.`);
     }
-    if (opts?.inboundTaint === "untrusted_data" && this.capability.taint !== "untrusted_data") {
-      this.taintBranch();
+    if (opts?.inboundTaint === "untrusted_data" || this.branchCapabilities.get(branch)!.taint === "untrusted_data" || this.dag.branchTaint.get(branch)) {
+      this.taintBranch(branch);
     }
-
     const effect = spec.effect ?? "read";
-    const branch = this.activeBranch;
-    const cap = this.capability;
+    const cap = this.branchCapabilities.get(branch)!;
+    const branchPolicy = this.branchPolicies.get(branch) ?? DEFAULT_POLICY;
+    const branchTainted = cap.taint === "untrusted_data";
 
     try {
-      this.budget.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
-
-      if (!cap.allowed_actions.includes("*") && !cap.allowed_actions.includes(target)) {
-        throw new SXPError("CAPABILITY_ESCALATION", `Action '${target}' not in allowed_actions.`);
-      }
-      const requiredEffectRank = opts?.preview ? EFFECT_RANK.read : EFFECT_RANK[effect];
-      if (requiredEffectRank > EFFECT_RANK[cap.max_effect]) {
-        throw new SXPError("CAPABILITY_ESCALATION", `Effect '${effect}' exceeds max_effect '${cap.max_effect}'.`);
-      }
-
+      permitsCall(cap, target, opts?.preview ? "read" : effect, opts?.scope);
       if (spec.sinkClearance || spec.externalEgress) {
         const sink = spec.sinkClearance ?? DEFAULT_CLEARANCE;
-        checkClearance(sink, this.branchPolicy, `target '${target}'`);
+        checkClearance(sink, branchPolicy, `target '${target}'`);
       }
       const outPolicy = spec.outputPolicy ?? DEFAULT_POLICY;
       checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, outPolicy, "active_branch");
 
-      if (this.autoCommitWithinRails && !opts?.preview && !opts?.confirmToken && effect === "soft_hold" && spec.undoFactory && !spec.requiresHumanApproval && !this.branchTainted) {
-        const prev = await this.call(target, args, { preview: true, teardown: opts?.teardown, inboundTaint: opts?.inboundTaint });
+      if (idemKey) {
+        if (argsHash === undefined) throw argsHashError;
+        if (this.idempotencyInFlight.has(idemKey)) {
+          throw new SXPError("IDEMPOTENCY_IN_FLIGHT", `Idempotency key '${opts?.idempotencyKey}' for '${target}' is in flight.`);
+        }
+        const cached = this.idempotencyCache.get(idemKey);
+        if (cached) {
+          if (cached.argsHash !== argsHash) throw new SXPError("IDEMPOTENCY_CONFLICT", "Idempotency key reused with different arguments.");
+          if (cached.result.handle) checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, cached.result.handle.policy, "active_branch");
+          return { ...cached.result, idempotentReplay: true };
+        }
+      }
+      this.budget.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
+
+      if (!opts?.branch && this.autoCommitWithinRails && !opts?.preview && !opts?.confirmToken && effect === "soft_hold" && spec.undoFactory && !spec.requiresHumanApproval && !branchTainted) {
+        const prev = await this.call(target, args, { preview: true, teardown: opts?.teardown, inboundTaint: opts?.inboundTaint, scope: opts?.scope });
         this.pendingHandles.pop();
         return this.call(target, args, { ...opts, preview: false, confirmToken: prev.confirmToken });
       }
@@ -565,23 +627,23 @@ export class AgentKernel {
         }
         return out;
       };
-      const canonStrings = (obj: unknown, depth = 0): string => {
-        if (depth > 12) return "";
+      const canonStrings = (obj: unknown): string => {
         if (typeof obj === "string") {
           let s = obj;
           for (let i = 0; i < 3; i++) { try { const u = decodeURIComponent(s); if (u === s) break; s = u; } catch { break; } }
-          return s.normalize("NFKC").replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]/g, "").toLowerCase();
+          return s.normalize("NFKC").replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]/g, "").replace(/[\u3002\uff0e\uff61]/g, ".").toLowerCase();
         }
-        if (Array.isArray(obj)) return obj.map((v) => canonStrings(v, depth + 1)).join(" ");
-        if (obj !== null && typeof obj === "object") return Object.entries(obj as Record<string, unknown>).map(([k, v]) => `${canonStrings(k, depth + 1)} ${canonStrings(v, depth + 1)}`).join(" ");
+        if (Array.isArray(obj)) return obj.map(canonStrings).join(" ");
+        if (obj !== null && typeof obj === "object") return Object.entries(obj as Record<string, unknown>).map(([k, v]) => `${canonStrings(k)} ${canonStrings(v)}`).join(" ");
         return "";
       };
 
+      let domainNames: string[] | undefined;
       for (const rail of this.rails) {
-        if ((rail.kind === "require_preview" || rail.kind === "require_human_approval") && EFFECT_RANK[effect] >= EFFECT_RANK.soft_hold && !opts?.preview && !opts?.confirmToken) {
+        if ((rail.kind === "require_preview" || rail.kind === "require_human_approval") && EFFECT_RANK[effect] >= Number(rail.params.min_effect_rank ?? (rail.kind === "require_preview" ? EFFECT_RANK.soft_hold : EFFECT_RANK.irreversible)) && !opts?.preview && !opts?.confirmToken) {
           throw new SXPError(`HARD_RAIL:${rail.id}`, `Action '${target}' (${effect}) requires preview before commit.`);
         }
-        if (rail.kind === "block_tainted_egress" && this.branchTainted && (EFFECT_RANK[effect] >= EFFECT_RANK.soft_hold || spec.externalEgress) && !opts?.preview) {
+        if (rail.kind === "block_tainted_egress" && branchTainted && (EFFECT_RANK[effect] > EFFECT_RANK.read || spec.externalEgress) && !opts?.preview) {
           throw new SXPError(`HARD_RAIL:${rail.id}`, `Branch tainted; '${target}' blocked.`);
         }
         if (rail.kind === "max_numeric_arg") {
@@ -608,10 +670,10 @@ export class AgentKernel {
         if (rail.kind === "deny_domains") {
           const domains = Array.isArray(rail.params.domains) ? (rail.params.domains as string[]) : [];
           if (domains.length > 0) {
-            const text = canonStrings(args);
+            domainNames ??= (canonStrings(args).match(/[\p{L}\p{N}\p{M}_-]+(?:\.[\p{L}\p{N}\p{M}_-]+)*/gu) ?? []).map(normalizeDomainName);
             for (const d of domains) {
-              const norm = d.normalize("NFKC").toLowerCase().replace(/^\.+|\.+$/g, "");
-              if (norm && text.includes(norm)) throw new SXPError(`HARD_RAIL:${rail.id}`, `Blocked denied domain '${d}'.`);
+              const norm = normalizeDomainName(d);
+              if (norm && domainNames.some((name) => name === norm || name.endsWith(`.${norm}`))) throw new SXPError(`HARD_RAIL:${rail.id}`, `Blocked denied domain '${d}'.`);
             }
           }
         }
@@ -619,99 +681,106 @@ export class AgentKernel {
 
       const resolvedCred = spec.requiredScopes?.length ? this.vault.resolveForTransport(cap, spec.appId ?? target, spec.requiredScopes) : undefined;
 
+      if (argsHash === undefined) throw argsHashError;
+
       if (opts?.preview) {
         const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
-        const confirmToken = `cfm_${Math.random().toString(16).slice(2, 14)}`;
-        const requiresHuman = Boolean(spec.requiresHumanApproval) || this.rails.some((r) => r.kind === "require_human_approval" && effect === "irreversible");
+        const confirmToken = `cfm_${crypto.randomUUID()}`;
+        const requiresHuman = Boolean(spec.requiresHumanApproval) || this.rails.some((r) => r.kind === "require_human_approval" && EFFECT_RANK[effect] >= Number(r.params.min_effect_rank ?? EFFECT_RANK.irreversible));
         this.leases.set(confirmToken, {
           action: target,
-          argsHash: await contentHash(args),
+          argsHash,
           stateHash: await contentHash(stateObj),
           expiresAtMs: Date.now() + 30_000,
           requiresHuman,
           humanApproved: false,
           consumed: false,
           boundSubject: cap.subject,
-          boundBranch: branch,
+          boundBranch: namespace,
         });
-        const handle = await this.store.put({ preview: true, status: requiresHuman ? "pause_for_human" : "ready_to_commit", action: target, effect, confirm_token: confirmToken }, { label: `preview:${target}`, taint: this.branchTainted ? "untrusted_data" : "trusted_data", policy: this.branchPolicy });
-        this.pendingHandles.push(handle);
-        await this.recordAudit("call.preview", { branch, target, effect, status: requiresHuman ? "pause_for_human" : "ready", refId: handle.ref_id });
+        const handle = await this.store.put({ preview: true, status: requiresHuman ? "pause_for_human" : "ready_to_commit", action: target, effect, confirm_token: confirmToken }, { label: `preview:${target}`, taint: branchTainted ? "untrusted_data" : "trusted_data", policy: branchPolicy });
+        if (!opts?.branch) this.pendingHandles.push(handle);
+        await this.recordAudit("call.preview", { branch, target, effect, status: requiresHuman ? "pause_for_human" : "ready", refId: handle.ref_id, details: { args_hash: argsHash } });
         return { preview: true, pausedForHuman: requiresHuman, handle, confirmToken };
       }
 
-      if (opts?.confirmToken) {
-        const token = opts.confirmToken;
-        if (this.inFlightLeases.has(token)) {
-          throw new SXPError("STATE_DRIFT", "Preview confirm_token is already being committed.");
-        }
-        const lease = this.leases.get(token);
-        if (!lease || lease.consumed || lease.action !== target || Date.now() > lease.expiresAtMs || lease.boundSubject !== cap.subject || lease.boundBranch !== branch) {
-          throw new SXPError("STATE_DRIFT", "State drifted, lease expired, or subject/branch mismatch.");
-        }
-        if (lease.requiresHuman && !lease.humanApproved) {
-          throw new SXPError("HUMAN_APPROVAL_REQUIRED", `PreviewLease '${token}' awaits human approval.`);
-        }
-        this.inFlightLeases.add(token);
-        try {
-          const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
-          if ((await contentHash(args)) !== lease.argsHash || (await contentHash(stateObj)) !== lease.stateHash) {
-            throw new SXPError("STATE_DRIFT", "State drifted or arguments changed before commit.");
-          }
-          lease.consumed = true;
-          this.leases.delete(token);
-        } finally {
-          this.inFlightLeases.delete(token);
-        }
-      }
-
-      // Optimistically reserve cumulative rails & idempotency key BEFORE awaiting spec.fn to prevent async races!
       this.reserveRails(pendingRailInc);
       if (idemKey) this.idempotencyInFlight.add(idemKey);
-
-      let result: unknown;
+      let committed = false;
       try {
-        result = await spec.fn(args, resolvedCred);
+        if (opts?.confirmToken) {
+          const token = opts.confirmToken;
+          if (this.inFlightLeases.has(token)) {
+            throw new SXPError("STATE_DRIFT", "Preview confirm_token is already being committed.");
+          }
+          const lease = this.leases.get(token);
+          if (!lease || lease.consumed || lease.action !== target || Date.now() > lease.expiresAtMs || lease.boundSubject !== cap.subject || lease.boundBranch !== namespace) {
+            throw new SXPError("STATE_DRIFT", "State drifted, lease expired, or subject/branch mismatch.");
+          }
+          if (lease.requiresHuman && !lease.humanApproved) {
+            throw new SXPError("HUMAN_APPROVAL_REQUIRED", `PreviewLease '${token}' awaits human approval.`);
+          }
+          this.inFlightLeases.add(token);
+          try {
+            const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
+            if (argsHash !== lease.argsHash || (await contentHash(stateObj)) !== lease.stateHash) {
+              throw new SXPError("STATE_DRIFT", "State drifted or arguments changed before commit.");
+            }
+            lease.consumed = true;
+            this.leases.delete(token);
+          } finally {
+            this.inFlightLeases.delete(token);
+          }
+        }
+
+        let result: unknown;
+        try {
+          result = await spec.fn(args, resolvedCred);
+        } catch (err) {
+          if (err instanceof ElicitationNeeded) {
+            this.refundRails(pendingRailInc);
+            const req: ElicitationRequest = { elicit_id: `elicit_${Math.random().toString(16).slice(2, 14)}`, source_id: spec.appId ?? target, kind: err.kind, prompt: err.message, input_schema: err.inputSchema, expires_at_ms: Date.now() + 300_000, status: "pending" };
+            this.elicitations.set(req.elicit_id, req);
+            if (!opts?.branch) this.pendingWarnings.push(`Paused for user elicitation [${req.elicit_id}] from '${req.source_id}': ${req.prompt}`);
+            await this.recordAudit("call.elicitation", { branch, target, effect, status: "paused", details: { elicit_id: req.elicit_id } });
+            return { preview: false, pausedForElicitation: true, elicitation: req, handle: null };
+          }
+          if (resolvedCred !== undefined && err instanceof Error) {
+            throw new Error(String(this.vault.scrubSecrets(err.message)));
+          }
+          throw err;
+        }
+        committed = true;
+
+        if (resolvedCred !== undefined) {
+          result = this.vault.scrubSecrets(result);
+        }
+
+        let compensateHandle: string | undefined;
+        if (spec.undoFactory) {
+          compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
+          this.compensations.push({ handleId: compensateHandle, undo: spec.undoFactory(args, result), done: false });
+        }
+
+        const taint = spec.untrusted || branchTainted ? "untrusted_data" : "trusted_data";
+        if (taint === "untrusted_data") this.taintBranch(branch);
+        this.branchPolicies.set(branch, mergePolicyWatermark(this.branchPolicies.get(branch) ?? branchPolicy, outPolicy));
+        const handle = await this.store.put(result, { label: target, taint, policy: outPolicy });
+        if (!opts?.branch) this.pendingHandles.push(handle);
+        this.dag.append(branch, "call", `${target} -> ${handle.short_id}`, { tainted: taint === "untrusted_data" });
+        await this.recordAudit("call.commit", { branch, target, effect, status: "ok", refId: handle.ref_id, details: { args_hash: argsHash } });
+
+        const out: CallResult = { preview: false, pausedForElicitation: false, handle, compensateHandle };
+        if (idemKey) {
+          this.idempotencyCache.set(idemKey, { argsHash, result: out });
+        }
+        return out;
       } catch (err) {
-        this.refundRails(pendingRailInc);
-        if (err instanceof ElicitationNeeded) {
-          const req: ElicitationRequest = { elicit_id: `elicit_${Math.random().toString(16).slice(2, 14)}`, source_id: spec.appId ?? target, kind: err.kind, prompt: err.message, input_schema: err.inputSchema, expires_at_ms: Date.now() + 300_000, status: "pending" };
-          this.elicitations.set(req.elicit_id, req);
-          this.pendingWarnings.push(`Paused for user elicitation [${req.elicit_id}] from '${req.source_id}': ${req.prompt}`);
-          await this.recordAudit("call.elicitation", { branch, target, effect, status: "paused", details: { elicit_id: req.elicit_id } });
-          return { preview: false, pausedForElicitation: true, elicitation: req, handle: null };
-        }
-        if (resolvedCred !== undefined && err instanceof Error) {
-          throw new Error(String(this.vault.scrubSecrets(err.message)));
-        }
+        if (!committed) this.refundRails(pendingRailInc);
         throw err;
       } finally {
         if (idemKey) this.idempotencyInFlight.delete(idemKey);
       }
-
-      if (resolvedCred !== undefined) {
-        result = this.vault.scrubSecrets(result);
-      }
-
-      let compensateHandle: string | undefined;
-      if (spec.undoFactory) {
-        compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
-        this.compensations.push({ handleId: compensateHandle, undo: spec.undoFactory(args, result), done: false });
-      }
-
-      const taint = spec.untrusted ? "untrusted_data" : "trusted_data";
-      if (taint === "untrusted_data") this.taintBranch();
-      this.branchPolicy = mergePolicyWatermark(this.branchPolicy, outPolicy);
-      const handle = await this.store.put(result, { label: target, taint, policy: outPolicy });
-      this.pendingHandles.push(handle);
-      this.dag.append(branch, "call", `${target} -> ${handle.short_id}`, { tainted: taint === "untrusted_data" });
-      await this.recordAudit("call.commit", { branch, target, effect, status: "ok", refId: handle.ref_id });
-
-      const out: CallResult = { preview: false, pausedForElicitation: false, handle, compensateHandle };
-      if (idemKey && idemArgsHash) {
-        this.idempotencyCache.set(idemKey, { argsHash: idemArgsHash, result: out });
-      }
-      return out;
     } catch (err) {
       const code = err instanceof SXPError ? err.code : (err instanceof Error ? err.name : "ERROR");
       await this.recordAudit("call.blocked", { branch, target, effect, status: code });
@@ -736,8 +805,21 @@ export class AgentKernel {
     ];
   }
 
+  async inspect(ref: string, view: "l0" | "fields" | "raw" = "fields", keys?: string[]): Promise<Record<string, unknown>> {
+    const refId = this.resourceIndex.has(ref) ? (await this.readResource(ref, { callerClearance: this.substrateClearance })).handle.ref_id : ref;
+    const branch = this.activeBranch;
+    const clearance = intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance);
+    const result = this.store.inspect(refId, view, { clearance, keys });
+    const handle = this.store.getHandle(refId);
+    if (handle) {
+      this.branchPolicy = mergePolicyWatermark(this.branchPolicy, handle.policy);
+      if (handle.taint === "untrusted_data") this.taintBranch(branch);
+    }
+    return result;
+  }
+
   async dispatchToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-    if (toolName === "inspect") return this.store.inspect(String(args.ref), (args.view as "fields" | "raw") ?? "fields", { clearance: this.capability.clearance, keys: Array.isArray(args.keys) ? (args.keys as string[]) : undefined });
+    if (toolName === "inspect") return this.inspect(String(args.ref), (args.view as "fields" | "raw") ?? "fields", Array.isArray(args.keys) ? (args.keys as string[]) : undefined);
     if (toolName === "call") return this.call(String(args.target), (args.args as Record<string, unknown>) ?? {}, { preview: Boolean(args.preview), confirmToken: typeof args.confirm_token === "string" ? args.confirm_token : undefined, idempotencyKey: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined });
     if (toolName === "branch") return this.branch(String(args.op) as "fork" | "merge", String(args.name), typeof args.reason === "string" ? args.reason : "");
     const realTarget = this.targets.has(toolName) ? toolName : this.flatToTarget.get(toolName);
@@ -826,6 +908,9 @@ export class AgentKernel {
       railsCache?: Map<string, HardRail[]>;
     }
   ): Promise<CoreEnvelope> {
+    if (typeof envelopeOrLine !== "string" && opts?.signingSecret !== undefined) {
+      throw new Error("Wire authentication requires a signed frame.");
+    }
     const env = typeof envelopeOrLine === "string"
       ? await decodeNdjsonFrame(envelopeOrLine, opts?.railsCache, { signingSecret: opts?.signingSecret })
       : envelopeOrLine;
@@ -840,27 +925,39 @@ export class AgentKernel {
     const preview = Boolean(payload.preview);
     const confirmToken = typeof payload.confirm_token === "string" ? payload.confirm_token : undefined;
     const idempotencyKey = typeof payload.idempotency_key === "string" ? payload.idempotency_key : undefined;
-    const clearance: Clearance = opts?.callerClearance ?? { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
-
+    const scope = payload.scope;
+    if (scope !== undefined && scope !== null && typeof scope !== "string") throw new SXPError("INVALID_SCOPE", "Wire scope must be a string.");
+    const profilePayload = payload.profile_payload;
+    if (profilePayload && typeof profilePayload === "object") {
+      for (const key of ["bypass_rails", "override_taint", "clear_taint", "disable_budget", "downgrade_effect"]) {
+        if (Object.hasOwn(profilePayload, key)) throw new SXPError("INVARIANT_VIOLATION", `Profile may not override '${key}'.`);
+      }
+    }
+    const remote = readCapability(env.capability);
+    const local = this.capability;
+    const clearance = intersectClearance(intersectClearance(local.clearance ?? DEFAULT_CLEARANCE, remote.clearance!), opts?.callerClearance ?? INTERNAL_CLEARANCE);
+    const expiresAtMs = Math.min(local.expires_at_ms ?? Infinity, remote.expires_at_ms ?? Infinity);
+    let cap = attenuateCapability(local, {
+      allowed_actions: intersectGrants(local.allowed_actions, remote.allowed_actions),
+      allowed_scopes: intersectGrants(local.allowed_scopes, remote.allowed_scopes),
+      max_effect: EFFECT_RANK[local.max_effect] <= EFFECT_RANK[remote.max_effect] ? local.max_effect : remote.max_effect,
+      taint: TAINT_RANK[local.taint] >= TAINT_RANK[remote.taint] ? local.taint : remote.taint,
+      expires_at_ms: expiresAtMs === Infinity ? null : expiresAtMs,
+      credential_ref: local.credential_ref === remote.credential_ref ? local.credential_ref ?? null : null,
+      credential_scopes: intersectGrants(local.credential_scopes ?? [], remote.credential_scopes ?? []),
+      clearance, subject: local.subject,
+    });
     const spec = this.targets.get(target);
-    if (spec) {
-      checkClearance(clearance, spec.outputPolicy ?? DEFAULT_POLICY, "sxp_wire_caller");
-    }
-
-    const prevBranch = this.activeBranch;
-    const wireBranch = `_wire_${env.id.split(":").pop()?.slice(0, 12) ?? "req"}`;
-    if (!this.dag.branches.has(wireBranch)) {
-      this.branch("fork", wireBranch, `Inbound SXP envelope ${env.id.slice(0, 19)}`);
-    } else {
-      this.activeBranch = wireBranch;
-    }
-
-    let res: CallResult;
-    try {
-      res = await this.call(target, args, { preview, confirmToken, inboundTaint: "untrusted_data", idempotencyKey });
-    } finally {
-      this.activeBranch = prevBranch;
-    }
+    if (!spec) throw new SXPError("UNKNOWN_TARGET", `Target '${target}' not registered.`);
+    const effect = spec.effect ?? "read";
+    if (env.effect !== effect) throw new SXPError("INVALID_EFFECT", "Envelope effect must match the registered target effect.");
+    permitsCall(cap, target, effect, scope ?? undefined);
+    cap = shedForTaint(cap);
+    permitsCall(cap, target, effect, scope ?? undefined);
+    checkClearance(clearance, spec.outputPolicy ?? DEFAULT_POLICY, "sxp_wire_caller");
+    const { signature: _signature, ...claims } = remote;
+    const namespace = await contentHash([this.activeBranch, claims, scope ?? null]);
+    const res = await this.callInbound("wire", namespace, target, args, { preview, confirmToken, capability: cap, idempotencyKey, scope: scope ?? undefined });
 
     const replyPayload: Record<string, unknown> = { ok: true, target, preview: res.preview };
     if (res.idempotentReplay) replyPayload.idempotent_replay = true;
@@ -880,7 +977,7 @@ export class AgentKernel {
 
     const replyBody: Omit<CoreEnvelope, "id"> = {
       causal_parent: env.id,
-      capability: this.capability,
+      capability: cap,
       budget: this.budget.limit,
       effect: spec?.effect ?? "read",
       rails: this.rails,
@@ -889,6 +986,25 @@ export class AgentKernel {
       payload: replyPayload,
     };
     return { ...replyBody, id: await contentHash(replyBody) };
+  }
+
+  async callInbound(
+    bridge: string, namespace: string, target: string, args: Record<string, unknown>,
+    opts: { preview: boolean; confirmToken?: string; capability: CapabilityToken; idempotencyKey?: string; scope?: string },
+  ): Promise<CallResult> {
+    const parent = this.activeBranch;
+    const branch = `_${bridge}_${crypto.randomUUID()}`;
+    this.dag.fork(parent, branch, `Inbound ${bridge} call`);
+    this.branchCapabilities.set(branch, opts.capability);
+    this.branchPolicies.set(branch, this.branchPolicies.get(parent)!);
+    try {
+      return await this.call(target, args, { ...opts, branch, namespace: `_${bridge}_${namespace}_` });
+    } finally {
+      this.branchCapabilities.delete(branch);
+      this.branchPolicies.delete(branch);
+      this.dag.branches.delete(branch);
+      this.dag.branchTaint.delete(branch);
+    }
   }
 
   projectImmutablePrefix(): string {
@@ -921,7 +1037,9 @@ export class AgentKernel {
   projectTurn(): string {
     const lines = [`[BUDGET] active${this.branchTainted ? (this.mode === "standard" ? " | BRANCH TAINTED" : " | TAINTED") : ""}`];
     for (const h of this.pendingHandles) {
-      if (!canAccessPolicy(this.substrateClearance, h.policy)) {
+      if (!this.store.getHandle(h.ref_id)) continue;
+      if (h.expires_at_ms != null && Date.now() > h.expires_at_ms) continue;
+      if (!canAccessPolicy(intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance), h.policy)) {
         lines.push(`[${h.short_id}] ${h.label} [REDACTED: exceeds LLM substrate clearance (${h.policy.classification})]`);
         continue;
       }

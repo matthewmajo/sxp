@@ -1,11 +1,11 @@
-"""Native Agent-to-App Connector primitives (strict MCP superset with FastMCP-style decorators)."""
+"""Native Agent-to-App Connector primitives with progressive discovery."""
 from __future__ import annotations
 from dataclasses import dataclass, field
 import inspect as _py_inspect
 from typing import Any, Callable, Dict, List, Optional
 from .canonical import content_hash
 from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule
-from .types import EffectClass, Provenance, ProvenanceRoot
+from .types import DataClassification, EffectClass, Provenance, ProvenanceRoot
 
 _PY_TYPE_TO_JSON: Dict[Any, str] = {
     str: "string",
@@ -267,12 +267,16 @@ class AppConnector:
         rails: Optional[List[Any]] = None,
         progressive_facade: bool = False,
         caller_clearance: Optional[Clearance] = None,
+        trusted_input: bool = False,
+        max_effect: EffectClass = EffectClass.READ,
         reader: Optional[Any] = None,
         writer: Optional[Any] = None,
     ) -> int:
         from .bridges.mcp import serve_mcp_stdio as _serve
         from .kernel import AgentKernel
+        from .security import Capability
 
-        kernel = AgentKernel(agent_id=self.app_id, rails=rails)
+        capability = Capability(subject=self.app_id, max_effect=max_effect, clearance=Clearance(max_classification=DataClassification.INTERNAL))
+        kernel = AgentKernel(agent_id=self.app_id, rails=rails, capability=capability)
         kernel.connect_app(self)
-        return _serve(kernel, reader=reader, writer=writer, caller_clearance=caller_clearance, progressive_facade=progressive_facade)
+        return _serve(kernel, reader=reader, writer=writer, caller_clearance=caller_clearance, progressive_facade=progressive_facade, trusted_input=trusted_input)

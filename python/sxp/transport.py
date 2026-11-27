@@ -107,7 +107,13 @@ def decode_ndjson_frame(
         raise ValueError(f"NDJSON frame exceeds max size ({max_frame_bytes} bytes).")
     text = line.decode("utf-8") if isinstance(line, bytes) else line
     data = json.loads(text.strip())
+    if not isinstance(data, dict):
+        raise ValueError("Wire frame must contain an envelope object.")
     wire_sig = data.pop("$sig", None)
+    if set(data) != {"id", "causal_parent", "capability", "budget", "effect", "rails", "provenance", "profile", "payload"}:
+        raise ValueError("Wire frame has missing or unexpected envelope fields.")
+    if not all(isinstance(data[field], dict) for field in ("capability", "budget", "profile", "payload")) or not isinstance(data["rails"], list):
+        raise ValueError("Wire envelope contains invalid field types.")
     rails = data.get("rails")
     used_ref = False
     if rails_cache is not None and isinstance(rails, list) and len(rails) == 1 and isinstance(rails[0], dict) and "$rails_ref" in rails[0]:
@@ -117,11 +123,12 @@ def decode_ndjson_frame(
         data["rails"] = rails_cache[rh]
         used_ref = True
 
+    expected_id = content_hash({key: value for key, value in data.items() if key != "id"})
+    if data["id"] != expected_id:
+        raise ValueError("Envelope integrity error: declared ID does not match the wire body.")
     env = CoreEnvelope.from_dict(data)
-    expected_id = env.compute_id()
-    if env.id and env.id != expected_id:
-        raise ValueError(f"Envelope integrity error: declared id {env.id} != computed {expected_id}")
-    env.id = expected_id
+    if env.compute_id() != expected_id:
+        raise ValueError("Envelope body does not match the canonical schema.")
 
     if signing_secret is not None:
         if not isinstance(wire_sig, str) or not verify_envelope(env, signing_secret, wire_sig):
@@ -249,7 +256,10 @@ class SXPHttpServer:
         replay_guard: Optional[ReplayGuard] = None,
         caller_clearance: Optional[Clearance] = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        allow_unsigned: bool = False,
     ) -> None:
+        if signing_secret == b"" or (signing_secret is None and not allow_unsigned):
+            raise ValueError("Provide a wire signing secret or explicitly enable unsigned requests.")
         self.kernel = kernel
         self.signing_secret = signing_secret
         self.replay_guard = replay_guard or ReplayGuard()

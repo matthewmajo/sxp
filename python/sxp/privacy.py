@@ -25,6 +25,14 @@ _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 
 
+def _mask_pii(value: Any, fields: set[str]) -> Any:
+    if isinstance(value, dict):
+        return {key: "[PII_REDACTED]" if key in fields else _mask_pii(item, fields) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask_pii(item, fields) for item in value]
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class DataPolicy:
     classification: DataClassification = DataClassification.INTERNAL
@@ -98,6 +106,13 @@ class Clearance:
     max_classification: DataClassification = DataClassification.RESTRICTED
     allowed_residencies: Tuple[str, ...] = ("*",)
     allowed_purposes: Tuple[str, ...] = ("*",)
+
+    def intersect(self, other: "Clearance") -> "Clearance":
+        return Clearance(
+            min(self.max_classification, other.max_classification, key=lambda value: value.rank),
+            tuple(sorted(_intersect_grants(self.allowed_residencies, other.allowed_residencies))),
+            tuple(sorted(_intersect_grants(self.allowed_purposes, other.allowed_purposes))),
+        )
 
     def permits(self, policy: DataPolicy, *, context_label: str = "sink", declared_purpose: Optional[str] = None) -> None:
         if policy.classification.rank > self.max_classification.rank:
@@ -175,6 +190,15 @@ class Clearance:
 
 DEFAULT_CLEARANCE = Clearance()
 DEFAULT_POLICY = DataPolicy()
+
+
+def _intersect_grants(left: Iterable[str], right: Iterable[str]) -> Set[str]:
+    left_set, right_set = set(left), set(right)
+    if "*" in left_set:
+        return right_set
+    if "*" in right_set:
+        return left_set
+    return left_set & right_set
 
 
 @dataclass(frozen=True, slots=True)

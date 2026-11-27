@@ -5,7 +5,9 @@ from sxp import (
     Capability,
     CapabilityEscalationError,
     Clearance,
+    CoreEnvelope,
     DataClassification,
+    DataPolicy,
     EffectClass,
     FieldRule,
     HandleStore,
@@ -16,9 +18,10 @@ from sxp import (
 )
 from sxp.bridges.mcp import map_mcp_annotations_to_effect
 from sxp.budget import BudgetAccount
-from sxp.canonical import canonical_json, content_hash
+from sxp.canonical import canonical_bytes, canonical_json, content_hash
 from sxp.realtime import negotiate_0rtt_profile
 from sxp.security import HardRail, evaluate_hard_rails
+from sxp.transport import decode_ndjson_frame, encode_ndjson_frame, sign_envelope
 
 VECTORS_PATH = pathlib.Path(__file__).resolve().parents[2] / "conformance" / "vectors.json"
 
@@ -33,6 +36,23 @@ class TestConformanceVectors(unittest.TestCase):
             with self.subTest(case["name"]):
                 self.assertEqual(canonical_json(case["input"]), case["expected_canonical"])
                 self.assertEqual(content_hash(case["input"]), case["expected_hash"])
+
+    def test_wire_hmac_and_policy_addressing(self):
+        case = self.vectors["wire_hmac"]
+        envelope = CoreEnvelope.from_dict(case["envelope"])
+        secret = case["secret"].encode()
+        self.assertEqual(sign_envelope(envelope, secret), case["signature"])
+        frame = encode_ndjson_frame(envelope, signing_secret=secret)
+        self.assertEqual(decode_ndjson_frame(frame, signing_secret=secret).id, case["envelope"]["id"])
+        case = self.vectors["ref_policy_addressing"]
+        v2 = self.vectors["ref_policy_addressing_v2"]
+        store = HandleStore(pii_identity_key=bytes.fromhex(v2["key_hex"]))
+        ref = store.put(case["payload"], policy=DataPolicy.from_dict(case["policy"]), taint=TaintLevel(case["taint"]))
+        self.assertEqual(ref.ref_id, v2["expected_ref_id"])
+        masked = {**case["payload"], "nested": [{"mail": "[PII_REDACTED]"}]}
+        legacy = {"payload": masked, "policy": case["policy"], "taint": case["taint"], "expires_at_ms": None}
+        store.backend.put_raw(case["expected_ref_id"], b"SXP-REF/1\n" + canonical_bytes(legacy))
+        self.assertEqual(store.get_l2(case["expected_ref_id"]), masked)
 
     def test_capability_attenuation(self):
         for case in self.vectors["capability_attenuation"]:

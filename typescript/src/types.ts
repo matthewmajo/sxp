@@ -1,3 +1,5 @@
+export const SXP_VERSION = "0.7.0";
+
 export type TaintLevel = "instruction" | "trusted_data" | "untrusted_data";
 export type DataClassification = "public" | "internal" | "confidential" | "restricted";
 export type EffectClass = "read" | "idempotent" | "soft_hold" | "best_effort_undo" | "unverified_write" | "irreversible";

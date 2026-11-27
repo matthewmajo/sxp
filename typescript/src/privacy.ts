@@ -22,6 +22,31 @@ export const DEFAULT_POLICY: DataPolicy = {
   pii_fields: [],
 };
 
+export function maskPii(value: unknown, fields: Set<string>): unknown {
+  if (Array.isArray(value)) return value.map((item) => maskPii(item, fields));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      key, fields.has(key) ? "[PII_REDACTED]" : maskPii(item, fields),
+    ]));
+  }
+  return value;
+}
+
+export function intersectGrants(left: string[], right: string[]): string[] {
+  if (left.includes("*")) return [...new Set(right)].sort();
+  if (right.includes("*")) return [...new Set(left)].sort();
+  return [...new Set(left.filter((value) => right.includes(value)))].sort();
+}
+
+export function intersectClearance(left: Clearance, right: Clearance): Clearance {
+  return {
+    max_classification: CLASSIFICATION_RANK[left.max_classification] <= CLASSIFICATION_RANK[right.max_classification]
+      ? left.max_classification : right.max_classification,
+    allowed_residencies: intersectGrants(left.allowed_residencies, right.allowed_residencies),
+    allowed_purposes: intersectGrants(left.allowed_purposes, right.allowed_purposes),
+  };
+}
+
 export interface FieldRule {
   kind: "bool" | "int" | "float" | "enum" | "regex";
   allowed?: unknown[];
@@ -202,21 +227,24 @@ export class Reducer {
     }
     const data: Record<string, unknown> = {};
     const spans: VerifiedSpan[] = [];
+    const characters = [...sourceText];
     for (const [field, rule] of Object.entries(this.schema)) {
       const entry = extracted[field];
       if (!entry) throw new SXPError("REDUCER_SCHEMA", `Missing span for '${field}'.`);
       const [start, end] = entry;
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > sourceText.length) {
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > characters.length) {
         throw new SXPError("SPAN_OUT_OF_BOUNDS", `Span (${start}, ${end}) out of bounds.`);
       }
-      const verbatim = sourceText.slice(start, end);
+      const verbatim = characters.slice(start, end).join("");
       const trimmed = verbatim.trim();
       let parsed: unknown;
       if (rule.kind === "int") {
-        parsed = Number.parseInt(trimmed.replace(/[,$\s£€]/g, ""), 10);
+        const number = trimmed.replace(/[,$\s£€]/g, "");
+        parsed = /^[+-]?\d+$/.test(number) ? Number(number) : NaN;
         if (entry.length === 3 && entry[2] !== parsed) throw new SXPError("SPAN_GROUNDING_MISMATCH", `Int mismatch for '${field}'.`);
       } else if (rule.kind === "float") {
-        parsed = Number.parseFloat(trimmed.replace(/[,$\s£€]/g, ""));
+        const number = trimmed.replace(/[,$\s£€]/g, "");
+        parsed = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(number) ? Number(number) : NaN;
         if (entry.length === 3 && Math.abs(Number(entry[2]) - Number(parsed)) > 1e-9) throw new SXPError("SPAN_GROUNDING_MISMATCH", `Float mismatch for '${field}'.`);
       } else if (rule.kind === "bool") {
         const low = trimmed.toLowerCase();

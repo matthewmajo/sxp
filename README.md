@@ -2,7 +2,7 @@
 
 # SXP — Scoped Execution Protocol
 
-**Thin-waist, zero-dependency execution protocol unifying MCP, A2A, and AG-UI with built-in privacy, security rails, idempotency, and high-throughput efficiency.**
+**Guarded tool execution in Python and TypeScript, with adapters for MCP, A2A, AG-UI, and OpenAPI.**
 
 [![CI](https://github.com/matthewmajo/sxp/actions/workflows/ci.yml/badge.svg)](https://github.com/matthewmajo/sxp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/matthewmajo/sxp?label=Release)](https://github.com/matthewmajo/sxp/releases/latest)
@@ -10,9 +10,9 @@
 [![Zero Dependencies](https://img.shields.io/badge/Core%20Dependencies-0-brightgreen.svg)](#)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/pyproject.toml)
 [![TypeScript ESM](https://img.shields.io/badge/TypeScript-ESM-3178C6.svg)](typescript/package.json)
-[![Spec v0.6.0](https://img.shields.io/badge/Spec-v0.6.0-informational.svg)](spec/SPEC.md)
+[![Spec v0.7.0](https://img.shields.io/badge/Spec-v0.7.0-informational.svg)](spec/SPEC.md)
 
-[Quickstart](#60-second-quickstart) · [Architecture](#thin-waist-architecture) · [Comparison](#how-sxp-compares-to-mcp-a2a-and-ag-ui) · [Benchmarks](#verified-benchmarks) · [IDE Setup](#drop-into-cursor-vs-code-claude-desktop-or-claude-code) · [Spec](spec/SPEC.md) · [`llms.txt`](llms.txt) · [FAQ](#faq)
+[Quickstart](#60-second-quickstart) · [Architecture](#thin-waist-architecture) · [Bridge coverage](#bridge-coverage) · [Measurements](#local-measurements) · [IDE Setup](#drop-into-cursor-vs-code-claude-desktop-or-claude-code) · [Spec](spec/SPEC.md) · [`llms.txt`](llms.txt) · [FAQ](#faq)
 
 </div>
 
@@ -20,24 +20,17 @@
 
 ## Why SXP
 
-Modern AI agents need **Agent-to-App** tools (MCP / OpenAPI), **Agent-to-Agent** delegation (A2A), and **Agent-to-User** streaming UIs (AG-UI / A2UI). Running those protocols raw leaves every host solving prompt bloat, indirect prompt injection, confused-deputy secret leaks, TOCTOU write drift, salami-splitting spend attacks, and cross-border PII egress from scratch.
-
-SXP solves all of them at a **single zero-dependency thin waist** in both **Python (`sxp`, 25 root exports)** and **TypeScript (`@sxp/core`)**, while remaining **100% bidirectionally compatible** with your existing `.mcp.json`, A2A peers, AG-UI frontends, and OpenAPI services.
+SXP gives tool hosts one place to enforce capabilities, data policies, preview leases, and spending limits. Both SDKs have zero runtime dependencies.
 
 ### Core Capabilities
 
 * **3-Primitive Thin Core (0 Dependencies):**
-  1. `HandleStore` (`REF#` SHA-256 content addressing, deterministic receiver-side `L0` summaries, lazy `L1` views, chunked `L2` raw reads, synced LRU eviction, `ephemeral` RAM-only isolation, and right-to-erasure `purge()`).
+  1. `HandleStore` (`REF#` SHA-256 addressing that binds stored data, policy, taint, and expiry, deterministic receiver-side `L0` summaries, lazy `L1` views, chunked `L2` raw reads, synced LRU eviction, `ephemeral` RAM-only isolation, and right-to-erasure `purge()`).
   2. Guarded Call Boundary (`call` / `acall` / `handle_envelope` with the 7-field `CoreEnvelope`, CAS `PreviewLease`, `idempotency_key`, and LIFO compensating rollbacks).
   3. 3-Mode Prefix-Cache-Safe Cognitive Projection (`standard`, `compact`, and `flat` for 1B–8B System 1 models + zero-copy `spawn_system2_escalation()`).
 * **Authenticated Wire Transport & Native HTTP Server:** `NDJSON` + bounded `deflate` compression, `$rails_ref` elision, HMAC-SHA256 `$sig` envelope authentication, bounded `ReplayGuard`, `AgentKernel.handle_envelope()`, `SXPHttpServer` (Python), and `createSxpFetchHandler` / `SxpHttpClient` (TypeScript).
 * **Orthogonal Integrity & Confidentiality:** Monotonic `Capability` attenuation, branch tainting, edge-only `CredentialVault` (with reflected secret scrubbing), Bell-LaPadula `DataPolicy` / `Clearance` watermarks, `substrate_clearance` LLM gating, anti-evasion `HardRail` enforcement, and unified deterministic `Reducer` (`extract`, `extract_spans`, `redact`, `attest`).
-* **Tamper-Evident Audit Ledger:** Sequential SHA-256 hash-chained `export_audit_log()` / `verify_audit_chain()` with non-blocking `on_event` telemetry observers.
-* **Bidirectional Bridges (`sxp.bridges` / `@sxp/core/bridges`):**
-  * **MCP (`2025-06-18`):** 1-line `.mcp.json` / `.cursor/mcp.json` / `claude_desktop_config.json` import (`connect_mcp_config`), `ToolAnnotations` ↔ `EffectClass`, `Mcp-Session-Id` + SSE parsing, and a 2-tool `progressive_facade`.
-  * **A2A (`1.0`):** Clearance-filtered Agent Card, isolated untrusted branch per task, `input-required` ↔ elicitation/approval, `tasks/cancel` → LIFO rollback, and SSE streaming.
-  * **AG-UI / A2UI:** Typed frontend SSE events + declarative `ConfirmCard` / `ElicitForm`.
-  * **OpenAPI / REST & LLM Providers:** `wrap_openapi_spec`, `wrap_http_endpoint`, and `export_tools_{openai,anthropic,gemini}`.
+* **Tamper-Evident Audit Ledger:** Sequential SHA-256 hash-chained `export_audit_log()` / `verify_audit_chain()` with argument hashes, result references, and optional `on_event` observers.
 
 ---
 
@@ -46,8 +39,8 @@ SXP solves all of them at a **single zero-dependency thin waist** in both **Pyth
 ```mermaid
 flowchart LR
   Host["LLM Host or IDE (Cursor / Claude / Custom)"] -->|"standard / compact / flat"| Kernel["AgentKernel (SXP Core)"]
-  UI["AG-UI / A2UI Frontend"] <-->|"SSE Events + ConfirmCard"| Kernel
-  Peer["Remote A2A / SXP Peer"] <-->|"$sig NDJSON / deflate / ReplayGuard"| Kernel
+  Kernel -->|"AG-UI events"| UI["Frontend"]
+  Peer["Remote SXP peer"] <-->|"Authenticated NDJSON"| Kernel
 
   subgraph Core["SXP Zero-Dependency Thin Waist"]
     Kernel --> Store["HandleStore (REF# L0/L1/L2 + Ephemeral + Purge)"]
@@ -62,47 +55,53 @@ flowchart LR
 
 ---
 
-## How SXP Compares to MCP, A2A, and AG-UI
+## Bridge coverage
 
-SXP does not ask you to throw away MCP, A2A, or AG-UI—it unifies and hardens them behind one execution boundary:
+| Interface | Implemented |
+| --- | --- |
+| Native SXP wire | Read-only data exchange, with signed envelopes and receiver-side capability checks. Write execution and write previews are available through trusted host integrations. |
+| MCP 2025-06-18 | Inbound JSON-RPC tool calls, discovery, resources and prompts in both SDKs. Python supports stdio serving and upstream clients over stdio and Streamable HTTP. The TypeScript upstream adapter takes a host-provided RPC function. |
+| A2A JSON-RPC | Agent cards and blocking message submission, task retrieval, cancellation, and input continuation. Supports A2A 1.0 `SendMessage` and the 0.3.0 `message/send` binding. The host serves the card and RPC endpoint and authenticates callers. |
+| AG-UI | Tool call and run events serialized as SSE, including state patches and interrupt outcomes. Confirm and elicitation metadata use SXP card objects. |
+| OpenAPI and models | OpenAPI/REST function adapters and tool schema export for OpenAI, Anthropic, and Gemini. |
 
-| Capability | Raw MCP (`2025-06-18`) | Raw A2A (`1.0`) | Raw AG-UI | **SXP v0.6.0** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Scope** | Agent-to-Tool / Data | Agent-to-Agent | Agent-to-Frontend | **All 3 + In-Process MAS + Bridges** |
-| **Prompt Bloat Control** | Full schemas upfront | Agent Card skills | N/A | **Progressive `L0`/`L1`/`L2` + Top-K `flat` (99.3% smaller)** |
-| **Prompt Injection & Taint** | Host responsibility | Host responsibility | Host responsibility | **Monotonic branch taint + quarantined `Reducer`** |
-| **Write Safety / TOCTOU** | Advisory annotations | Task state only | UI confirm only | **CAS `PreviewLease` + LIFO rollback + `idempotency_key`** |
-| **Spend / Domain Hard Rails** | None | None | None | **Anti-evasion `HardRail` (async race + NFKC + URL decode safe)** |
-| **Data Privacy / Residency** | None | None | None | **Bell-LaPadula `DataPolicy` / `Clearance` + `ephemeral` + `purge()`** |
-| **Credential Isolation** | Per-server OAuth | Auth headers | Session auth | **Edge-only `CredentialVault` + reflected secret scrubbing** |
-| **Audit & Wire Auth** | JSON-RPC / TLS | JSON-RPC / TLS | SSE / TLS | **HMAC-SHA256 `$sig` + `ReplayGuard` + Merkle Audit Chain** |
-| **Runtime Dependencies** | SDK + transport deps | SDK + HTTP deps | SDK + frontend deps | **0 runtime dependencies (Python & TypeScript)** |
+For A2A, send text parts to a bridge with a single visible skill, or select a skill using `params.message.metadata["sxp.skill"]`. Object-valued data parts become tool arguments. A regular task message can supply elicitation input. A bridge configured for trusted input previews authorized writes on initial submission and returns an input-required task. For human-gated effects, the host calls `approve_task()` or `approveTask()` before the caller sends a continuation with the task ID and a new message ID. Accepted messages with the same ID and content return the current task. A request rejected before task creation can be retried with the same ID.
 
----
+Agent cards default to public clearance. With default kernel tool policies, mark the tools intended for public callers as `PUBLIC`, or configure a caller clearance appropriate for an authenticated host. Declining input uses the A2A task cancellation method. The bridge keeps tasks and accepted message IDs in memory for the lifetime of the instance. Hosts exposing long-lived endpoints should enforce per-caller request and task limits.
 
-## Verified Benchmarks
+AG-UI sends actual argument fields when the host supplies an `argument_policy` or `argumentPolicy` that the UI clearance permits. It masks declared PII keys. Tool results render clearance-checked summaries, and a visible preview emits a confirmation interrupt with structured card metadata.
 
-Measured directly by [`examples/04_small_system1_and_benchmarks.py`](examples/04_small_system1_and_benchmarks.py) and our test suites:
+## Local measurements
 
-| Metric | Baseline | With SXP v0.6.0 | Result |
-| :--- | :--- | :--- | :--- |
-| **50-Tool Prompt Prefix** | `12,710 chars` (raw MCP tool list) | `95 chars` (compact catalog) | **99.3% smaller** |
-| **20-Envelope Wire Batch** | `20,510 B` (raw NDJSON) | `1,568 B` (`zlib` + `$rails_ref` elision) | **92.4% smaller** |
-| **In-Process Guarded Calls** | — | `1,000` calls in `38.9–51.8 ms` | **~19,200–25,700 calls/sec** |
-| **External Runtime Dependencies** | — | Python stdlib / Node stdlib | **0 dependencies** |
-| **Root API Surface** | — | [`python/sxp/__init__.py`](python/sxp/__init__.py) | **25 root exports** |
+Run `PYTHONPATH=python python examples/04_small_system1_and_benchmarks.py`. It prints:
 
----
+- Upfront bytes for a synthetic 50-tool MCP list and an SXP prefix, plus the cost of retrieving the deferred SXP manifest.
+- Identical 20-envelope batches with full or elided rails, under both uncompressed and equal-level zlib encoding.
+- Median local Python call time on a small in-process echo handler.
 
 ## Install
 
-```bash
-# Python SDK & CLI (Python 3.10+, zero runtime dependencies)
-pip install -e python
+Install the Python SDK from Git. The distribution name is `scoped-execution-protocol` and the import and CLI are both `sxp`.
 
-# TypeScript / ESM SDK (@sxp/core, Node 20+, zero runtime dependencies)
-cd typescript && npx --yes -p typescript tsc --noEmit && npx --yes -p typescript tsc
+```bash
+python -m pip install "git+https://github.com/matthewmajo/sxp.git#subdirectory=python"
 ```
+
+From a source checkout, build and pack the TypeScript SDK for installation in another project.
+
+```bash
+cd typescript
+npm ci
+npm pack
+# In your project, npm install the resulting sxp-core-*.tgz
+```
+
+## Security defaults and upgrade notes
+
+- An implicit kernel capability is read-only with internal clearance. To enable writes, supply an explicit capability. Default rails require preview before writes and human approval for irreversible effects. Flat-mode auto-commit requires explicit opt-in.
+- Tainted branches lose credentials and retain read-only authority. Inbound wire calls are always tainted and checked against the intersection of the envelope capability and receiver policy. The native HTTP helpers require a signing secret by default. Use receiver-controlled grants per trust domain. A signer with a shared HMAC key can choose the claims it signs, subject to the receiver's limits.
+- New references bind policy, taint, and expiry into their hash. Declared PII keys at any depth are masked before REF storage. A keyed tag distinguishes records whose stored values match after masking. Python requires an explicit `pii_identity_key` for persistent writes with declared PII fields. Configure it on `AgentKernel` or `HandleStore` and keep the key separate from the backend. In-memory storage generates a key by default and accepts a shared key for stable IDs across instances (`pii_identity_key` in Python, `piiIdentityKey` in TypeScript). Existing policy-bearing records remain readable. To recover distinctions already lost in older masked records, re-ingest them from their original source. Older Python blobs without policy metadata need to be re-stored with a policy for clearance-checked access.
+- References and canonical encodings are shared protocol inputs. Upgrade both ends of a signed connection together when migrating from an earlier SDK.
 
 ---
 
@@ -137,7 +136,7 @@ kernel.connect_app(app)
 ### TypeScript (`@sxp/core`)
 
 ```ts
-import { AgentKernel, AppConnector } from "./typescript/dist/index.js";
+import { AgentKernel, AppConnector } from "@sxp/core";
 
 const app = new AppConnector("notes", { summary: "Local markdown notes", untrusted: false }).action({
   name: "search",
@@ -158,20 +157,26 @@ const res = await kernel.call("notes.search", { query: "sxp" }, { idempotencyKey
 
 ## Drop Into Cursor, VS Code, Claude Desktop, or Claude Code
 
-Collapse an entire `.mcp.json` of SaaS MCP servers behind one progressive, rail-enforced SXP gateway:
+Expose tools from a configured set of MCP servers through a local stdio gateway:
 
 ```bash
-python3 -m sxp host-config --host cursor --config .mcp.json
+python3 -m sxp host-config --host cursor --config upstream.mcp.json
 ```
 
-Supported `--host` targets: `cursor`, `vscode`, `vscode-legacy`, `claude-desktop`, `claude-code`.
+Supported hosts are Cursor, VS Code, Claude Desktop, and Claude Code. Point `--config` at the upstream server configuration. Save the emitted gateway entry in the host's configuration.
+
+For a locally controlled client that should perform legacy writes, add `--trusted-input --max-effect unverified_write` to the generated proxy command or to `host-config`. Request a preview with `sxp_call`, then submit the same arguments with the returned `confirm_token` in the preview fields. Each exchange has an isolated execution branch. Available authority still depends on the configured capability, target effect, and applicable rails.
+
+For a direct connector, use `sxp serve my_module:app --trusted-input --max-effect unverified_write`. A preconfigured `AgentKernel` uses the capability from its module.
+
+Upstream tools without effect annotations default to `unverified_write`. To run a known read-only legacy tool through a read-only proxy, add its upstream name under the server's `sxp.readOnlyTools` in the upstream JSON config. For example, `"sxp": {"readOnlyTools": ["search", "lookup"]}`. This allowlist supplies a fallback for missing effect hints. Explicit write annotations keep their effect. The wrapper options are `read_only_tools` in Python and `readOnlyTools` in TypeScript.
 
 ---
 
 ## Run Tests, Examples & Conformance
 
 ```bash
-# Python unit, async race, privacy, wire auth, bridge & conformance suite (31 tests)
+# Python unit, async race, privacy, wire auth, bridge & conformance suite
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 
 # Runnable examples
@@ -180,9 +185,8 @@ PYTHONPATH=python python3 examples/02_apps_and_mcp_bridge.py
 PYTHONPATH=python python3 examples/03_privacy_a2a_agui.py
 PYTHONPATH=python python3 examples/04_small_system1_and_benchmarks.py
 
-# Zero-dependency Node.js conformance & TypeScript strict runtime suite
-node typescript/test/conformance.mjs
-cd typescript && npx --yes -p typescript tsc --noEmit && npx --yes -p typescript tsc && npm test
+# Compiled TypeScript conformance & runtime suite
+cd typescript && npm ci && npm test
 ```
 
 ---
@@ -190,21 +194,15 @@ cd typescript && npx --yes -p typescript tsc --noEmit && npx --yes -p typescript
 ## FAQ
 
 <details>
-<summary><strong>Does SXP replace MCP, A2A, or AG-UI?</strong></summary>
-
-No—SXP bridges all three bidirectionally (`sxp.bridges` and `@sxp/core/bridges`). You can import existing `.mcp.json` servers with `connect_mcp_config()`, expose any SXP kernel to Cursor/VS Code/Claude via `serve_mcp_stdio()`, federate over `A2ABridge`, and stream UI state via `AGUIBridge` while enforcing SXP's capability, privacy, and rail guarantees underneath.
-</details>
-
-<details>
 <summary><strong>How does SXP defend against indirect prompt injection and confused-deputy leaks?</strong></summary>
 
-Reading `untrusted_data` monotonically taints the active causal branch, caps `max_effect <= soft_hold`, blocks tainted egress via `HardRail.block_tainted_egress()`, ignores untrusted `sender_l0_hint` summaries, and strips `credential_ref` so secrets in `CredentialVault` can never be resolved on tainted branches. To extract structured data safely, pass untrusted payloads through `Reducer.extract()` or verbatim span-grounded `Reducer.extract_spans()` on a quarantined branch.
+Reading `untrusted_data` monotonically taints the active causal branch, caps `max_effect` at `read`, blocks tainted egress via `HardRail.block_tainted_egress()`, ignores untrusted `sender_l0_hint` summaries, and strips `credential_ref` so secrets in `CredentialVault` can never be resolved on tainted branches. To extract structured data safely, pass untrusted payloads through `Reducer.extract()` or verbatim span-grounded `Reducer.extract_spans()` on a quarantined branch.
 </details>
 
 <details>
 <summary><strong>Can small (1B–8B) / System 1 models use SXP?</strong></summary>
 
-Yes. `mode="flat"` performs top-K direct flat tool routing (`flatten_tool_name`), safely auto-inlines tiny payloads (`<= 512 B`), auto-commits bounded `SOFT_HOLD` actions with `undo_factory`, validates verbatim spans via `Reducer.extract_spans()`, and escalates zero-copy to a frontier planner via `spawn_system2_escalation()`.
+Yes. `mode="flat"` performs top-K direct flat tool routing (`flatten_tool_name`), safely auto-inlines tiny payloads (`<= 512 B`), can auto-commit bounded `SOFT_HOLD` actions with `undo_factory` when explicitly enabled, validates verbatim spans via `Reducer.extract_spans()`, and escalates zero-copy to a frontier planner via `spawn_system2_escalation()`.
 </details>
 
 <details>
@@ -217,7 +215,7 @@ Point your coding agent to [`llms.txt`](llms.txt) and [`AGENTS.md`](AGENTS.md) a
 
 ## Documentation, Conformance & Citation
 
-* [SXP v0.6 Specification (`spec/SPEC.md`)](spec/SPEC.md) · [Core Envelope Schema](spec/schema/envelope.schema.json)
+* [SXP v0.7 Specification (`spec/SPEC.md`)](spec/SPEC.md) · [Core Envelope Schema](spec/schema/envelope.schema.json)
 * [Cross-Language Conformance (`conformance/README.md`)](conformance/README.md) · [`vectors.json`](conformance/vectors.json)
 * [LLM & Crawler Index (`llms.txt`)](llms.txt) · [Coding Agent Guide (`AGENTS.md`)](AGENTS.md)
 * [Security Policy](SECURITY.md) · [Contributing Guide](CONTRIBUTING.md) · [Citation Metadata (`CITATION.cff`)](CITATION.cff)

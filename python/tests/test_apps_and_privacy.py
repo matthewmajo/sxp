@@ -88,6 +88,7 @@ class TestAppsAndDataPrivacy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fb = FileBackend(tmp)
             kernel = AgentKernel(
+                capability=Capability(clearance=Clearance()),
                 backend=fb,
                 substrate="us-cloud-llm",
                 substrate_clearance=Clearance(max_classification=DataClassification.INTERNAL, allowed_residencies=("us",)),

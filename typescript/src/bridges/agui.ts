@@ -1,6 +1,7 @@
 import type { AgentKernel } from "../kernel.js";
-import { canAccessPolicy } from "../privacy.js";
-import type { Clearance } from "../types.js";
+import { canonicalJson } from "../canonical.js";
+import { canAccessPolicy, maskPii } from "../privacy.js";
+import { SXPError, type Clearance, type DataPolicy } from "../types.js";
 
 export function buildAgUiEvent(type: string, runId: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return { type, runId, timestamp: Date.now(), ...extra };
@@ -35,37 +36,51 @@ export class AGUIBridge {
     runId: string,
     target: string,
     args: Record<string, unknown>,
-    opts?: { preview?: boolean; confirmToken?: string }
+    opts?: { threadId?: string; preview?: boolean; confirmToken?: string; argumentPolicy?: DataPolicy }
   ): Promise<Array<Record<string, unknown>>> {
+    const run = { threadId: opts?.threadId ?? runId, runId };
+    const toolCallId = `call_${crypto.randomUUID()}`;
     const events: Array<Record<string, unknown>> = [
-      buildAgUiEvent("RUN_STARTED", runId),
-      buildAgUiEvent("TOOL_CALL_START", runId, { toolName: target, args }),
+      buildAgUiEvent("RUN_STARTED", runId, run),
+      { type: "TOOL_CALL_START", toolCallId, toolCallName: target },
     ];
+    const finished = buildAgUiEvent("RUN_FINISHED", runId, run);
     try {
+      const policy = opts?.argumentPolicy;
+      const projectedArgs = policy && canAccessPolicy(this.uiClearance, policy) ? maskPii(args, new Set(policy.pii_fields)) : {};
+      events.push({ type: "TOOL_CALL_ARGS", toolCallId, delta: canonicalJson(projectedArgs) }, { type: "TOOL_CALL_END", toolCallId });
       const res = await this.kernel.call(target, args, { preview: opts?.preview, confirmToken: opts?.confirmToken });
+      let interrupt: Record<string, unknown> | undefined;
       if (res.pausedForElicitation && res.elicitation) {
-        events.push(buildAgUiEvent("INTERRUPT", runId, {
-          reason: "elicitation_required",
-          a2ui: AGUIBridge.buildElicitForm(res.elicitation),
-        }));
-      } else if (res.preview && res.pausedForHuman && res.confirmToken) {
-        events.push(buildAgUiEvent("INTERRUPT", runId, {
-          reason: "human_approval_required",
-          a2ui: AGUIBridge.buildConfirmCard(target, res.confirmToken, `Confirm ${target}`),
-        }));
-      } else if (res.handle) {
-        const h = res.handle;
-        const summary = canAccessPolicy(this.uiClearance, h.policy)
-          ? h.l0_summary
-          : `[REDACTED: exceeds UI clearance (${h.policy.classification})]`;
-        events.push(buildAgUiEvent("TOOL_CALL_RESULT", runId, { toolName: target, ref: h.short_id, summary }));
-        events.push(buildAgUiEvent("STATE_DELTA", runId, {
-          delta: [{ op: "add", path: `/refs/${h.short_id}`, value: { label: h.label, summary } }],
-        }));
+        const req = res.elicitation;
+        interrupt = {
+          id: req.elicit_id, reason: "elicitation_required", toolCallId,
+          responseSchema: req.input_schema, metadata: { a2ui: AGUIBridge.buildElicitForm(req) },
+        };
+      } else if (res.preview && res.confirmToken && res.handle) {
+        if (!canAccessPolicy(this.uiClearance, res.handle.policy) || (policy && !canAccessPolicy(this.uiClearance, policy))) {
+          throw new SXPError("PRIVACY_VIOLATION", "UI clearance does not allow this preview.");
+        }
+        interrupt = {
+          id: res.confirmToken, reason: res.pausedForHuman ? "human_approval_required" : "confirmation_required", toolCallId,
+          metadata: { a2ui: AGUIBridge.buildConfirmCard(target, res.confirmToken, `Confirm ${target}`) },
+        };
       }
-      events.push(buildAgUiEvent("RUN_FINISHED", runId));
+      if (interrupt) {
+        finished.outcome = { type: "interrupt", interrupts: [interrupt] };
+      } else if (res.handle) {
+        const handle = res.handle;
+        const visible = canAccessPolicy(this.uiClearance, handle.policy);
+        const summary = visible ? handle.l0_summary : "[REDACTED]";
+        events.push({ type: "TOOL_CALL_RESULT", messageId: `msg_${crypto.randomUUID()}`, toolCallId, content: summary, role: "tool" });
+        if (visible) events.push({
+          type: "STATE_DELTA",
+          delta: [{ op: "add", path: `/refs/${handle.short_id}`, value: { label: handle.label, summary } }],
+        });
+      }
+      events.push(finished);
     } catch (err) {
-      events.push(buildAgUiEvent("RUN_ERROR", runId, { message: err instanceof Error ? err.message : String(err) }));
+      events.push(buildAgUiEvent("RUN_ERROR", runId, { ...run, message: "Tool execution failed.", code: err instanceof SXPError ? err.code : "TOOL_EXECUTION_ERROR" }));
     }
     return events;
   }

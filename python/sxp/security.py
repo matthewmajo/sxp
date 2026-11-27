@@ -11,7 +11,7 @@ import unicodedata
 import urllib.parse
 from typing import Any, Dict, Iterable, List, Optional, Set
 from .canonical import canonical_bytes
-from .privacy import DEFAULT_CLEARANCE, Clearance
+from .privacy import DEFAULT_CLEARANCE, Clearance, _intersect_grants
 from .types import (
     CapabilityEscalationError,
     EffectClass,
@@ -157,11 +157,10 @@ class Capability:
         return child
 
     def shed_for_taint(self) -> "Capability":
-        capped_effect = self.max_effect if self.max_effect.rank <= EffectClass.SOFT_HOLD.rank else EffectClass.SOFT_HOLD
         return Capability(
             allowed_actions=set(self.allowed_actions),
             allowed_scopes=set(self.allowed_scopes),
-            max_effect=capped_effect,
+            max_effect=EffectClass.READ,
             taint=TaintLevel.UNTRUSTED_DATA,
             expires_at_ms=self.expires_at_ms,
             issuer=self.issuer,
@@ -171,12 +170,27 @@ class Capability:
             clearance=self.clearance,
         )
 
+    def intersect(self, other: "Capability", *, clearance: Clearance) -> "Capability":
+        deadlines = [t for t in (self.expires_at_ms, other.expires_at_ms) if t is not None]
+        credential_ref = self.credential_ref if self.credential_ref == other.credential_ref else None
+        return self.attenuate(
+            allowed_actions=_intersect_grants(self.allowed_actions, other.allowed_actions),
+            allowed_scopes=_intersect_grants(self.allowed_scopes, other.allowed_scopes),
+            max_effect=min(self.max_effect, other.max_effect, key=lambda effect: effect.rank),
+            taint=max(self.taint, other.taint, key=_TAINT_RANK.__getitem__),
+            expires_at_ms=min(deadlines) if deadlines else None,
+            subject=self.subject,
+            credential_ref=credential_ref,
+            credential_scopes=_intersect_grants(self.credential_scopes, other.credential_scopes),
+            clearance=self.clearance.intersect(other.clearance).intersect(clearance),
+        )
+
     def permits(self, action: str, effect: EffectClass, scope: Optional[str] = None, current_ms: Optional[int] = None) -> None:
         if self.expires_at_ms is not None and (now_ms() if current_ms is None else current_ms) > self.expires_at_ms:
             raise CapabilityEscalationError("Capability token has expired.", "Request a renewed capability.")
         if "*" not in self.allowed_actions and action not in self.allowed_actions:
             raise CapabilityEscalationError(f"Action '{action}' is not in allowed_actions {sorted(self.allowed_actions)}.")
-        if scope is not None and "*" not in self.allowed_scopes and scope not in self.allowed_scopes:
+        if "*" not in self.allowed_scopes and scope not in self.allowed_scopes:
             raise CapabilityEscalationError(f"Scope '{scope}' is not in allowed_scopes {sorted(self.allowed_scopes)}.")
         if effect.rank > self.max_effect.rank:
             raise CapabilityEscalationError(
@@ -189,18 +203,37 @@ class Capability:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Capability":
+        def strings(value: Any) -> Set[str]:
+            if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+                raise ValueError("Capability grant lists must contain strings.")
+            return set(value)
+
+        if not isinstance(data, dict) or any(not isinstance(data.get(key), str) or not data[key] for key in ("token_id", "issuer", "subject")):
+            raise ValueError("Capability requires token_id, issuer and subject.")
+        expiry = data.get("expires_at_ms")
+        if expiry is not None and (type(expiry) is not int or not 0 <= expiry <= 2**53 - 1):
+            raise ValueError("Invalid capability expiry.")
+        clearance = data.get("clearance", DEFAULT_CLEARANCE.to_dict())
+        if not isinstance(clearance, dict):
+            raise ValueError("Invalid capability clearance.")
+        strings(clearance["allowed_residencies"])
+        strings(clearance["allowed_purposes"])
+        if not isinstance(clearance.get("max_classification"), str):
+            raise ValueError("Invalid capability classification.")
+        if data.get("credential_ref") is not None and not isinstance(data["credential_ref"], str):
+            raise ValueError("Invalid capability credential reference.")
         return cls(
             token_id=data["token_id"],
             issuer=data["issuer"],
             subject=data["subject"],
             taint=TaintLevel(data["taint"]),
-            allowed_actions=set(data["allowed_actions"]),
-            allowed_scopes=set(data["allowed_scopes"]),
+            allowed_actions=strings(data["allowed_actions"]),
+            allowed_scopes=strings(data["allowed_scopes"]),
             max_effect=EffectClass(data["max_effect"]),
-            expires_at_ms=data.get("expires_at_ms"),
+            expires_at_ms=expiry,
             credential_ref=data.get("credential_ref"),
-            credential_scopes=set(data.get("credential_scopes", [])),
-            clearance=Clearance.from_dict(data["clearance"]) if data.get("clearance") else Clearance(),
+            credential_scopes=strings(data.get("credential_scopes", [])),
+            clearance=Clearance.from_dict(clearance),
             signature=data.get("signature"),
         )
 
@@ -349,9 +382,21 @@ def _coerce_strict_float(raw: Any, field_name: str, rail_id: str) -> float:
     return val
 
 
-def _canonicalize_for_domain_check(obj: Any, _depth: int = 0) -> str:
-    if _depth > 12:
-        return ""
+_DOMAIN_TOKEN_RE = re.compile(r"[\w\u0300-\u036f-]+(?:\.[\w\u0300-\u036f-]+)*")
+_DOMAIN_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
+def _normalize_domain_name(name: str) -> str:
+    name = unicodedata.normalize("NFKC", name).translate(_DOMAIN_DOTS).lower().strip(".")
+    if not name.isascii():
+        try:
+            return name.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass
+    return name
+
+
+def _canonicalize_for_domain_check(obj: Any) -> str:
     if isinstance(obj, str):
         s = obj
         for _ in range(3):
@@ -359,19 +404,11 @@ def _canonicalize_for_domain_check(obj: Any, _depth: int = 0) -> str:
             if unq == s:
                 break
             s = unq
-        s = _CTRL_AND_ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", s)).lower()
-        # Also decode any xn-- punycode labels present in URLs/hostnames
-        parts = [s]
-        for token in re.findall(r"xn--[a-z0-9\-\.]+", s):
-            try:
-                parts.append(token.encode("ascii").decode("idna").lower())
-            except Exception:
-                pass
-        return " ".join(parts)
+        return _CTRL_AND_ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", s)).translate(_DOMAIN_DOTS).lower()
     if isinstance(obj, dict):
-        return " ".join(_canonicalize_for_domain_check(k, _depth + 1) + " " + _canonicalize_for_domain_check(v, _depth + 1) for k, v in obj.items())
+        return " ".join(_canonicalize_for_domain_check(k) + " " + _canonicalize_for_domain_check(v) for k, v in obj.items())
     if isinstance(obj, (list, tuple)):
-        return " ".join(_canonicalize_for_domain_check(v, _depth + 1) for v in obj)
+        return " ".join(_canonicalize_for_domain_check(v) for v in obj)
     return ""
 
 
@@ -460,7 +497,7 @@ def evaluate_hard_rails(
 ) -> Dict[str, float]:
     """Evaluate immutable Hard Rails. Returns per-rail numeric increments to commit upon success."""
     pending_increments: Dict[str, float] = {}
-    canon_text: Optional[str] = None
+    domain_names: Optional[Set[str]] = None
     for rail in rails:
         k = rail.kind
         if k in ("require_preview", "require_human_approval"):
@@ -509,10 +546,10 @@ def evaluate_hard_rails(
         elif k == "deny_domains":
             denied = rail.params.get("domains", [])
             if denied:
-                if canon_text is None:
-                    canon_text = _canonicalize_for_domain_check(args)
+                if domain_names is None:
+                    domain_names = {_normalize_domain_name(name) for name in _DOMAIN_TOKEN_RE.findall(_canonicalize_for_domain_check(args))}
                 for dom in denied:
-                    norm_dom = unicodedata.normalize("NFKC", dom).lower().strip(".")
-                    if norm_dom and norm_dom in canon_text:
+                    norm_dom = _normalize_domain_name(dom)
+                    if norm_dom and any(name == norm_dom or name.endswith(f".{norm_dom}") for name in domain_names):
                         raise HardRailViolationError(rail.id, f"Blocked reference to denied domain '{dom}'.")
     return pending_increments
