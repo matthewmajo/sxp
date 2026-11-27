@@ -3,6 +3,7 @@ import { attenuateCapability, type AgentKernel } from "../kernel.js";
 import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance } from "../privacy.js";
 import { EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type EffectClass } from "../types.js";
 import { contentHash } from "../canonical.js";
+import type { ResultProjection } from "../policy.js";
 
 export function mapMcpAnnotationsToEffect(
   annotations?: Record<string, unknown> | null,
@@ -39,6 +40,7 @@ export async function wrapMcpServer(
     rpcFn: (req: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
     mutatingTools?: string[];
     readOnlyTools?: string[];
+    resultProjections?: Record<string, ResultProjection>;
     summary?: string;
   }
 ): Promise<AppConnector> {
@@ -51,12 +53,20 @@ export async function wrapMcpServer(
 
   const toolsResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-tools", method: "tools/list", params: {} });
   const toolsList = ((toolsResp.result as Record<string, unknown> | undefined)?.tools as Array<Record<string, unknown>> | undefined) ?? [];
+  const projections = new Map(Object.entries(opts.resultProjections ?? {}));
+  const toolNames = new Set(toolsList.map((tool) => String(tool.name)));
+  if ([...projections.keys()].some((name) => !toolNames.has(name))) {
+    throw new TypeError("Result projections must name tools advertised by the MCP server.");
+  }
   for (const t of toolsList) {
     const tname = String(t.name);
     const mapped = mapMcpAnnotationsToEffect(t.annotations as Record<string, unknown> | undefined, !readOnlySet.has(tname));
     const eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
+    const resultProjection = projections.get(tname);
+    if (resultProjection && eff !== "read") throw new TypeError("MCP result projections require a read tool.");
     connector.action({
       name: tname,
+      resultProjection,
       description: String(t.description ?? ""),
       effect: eff,
       inputSchema: (t.inputSchema as Record<string, unknown> | undefined) ?? { type: "object" },
@@ -71,6 +81,7 @@ export async function wrapMcpServer(
           params: { name: tname, arguments: args },
         });
         if (resp.error) {
+          if (resultProjection) throw new Error("Upstream MCP tool returned an execution error.");
           throw new Error(`MCP error: ${String((resp.error as Record<string, unknown>).message ?? resp.error)}`);
         }
         if ((resp.result as Record<string, unknown> | undefined)?.isError) throw new Error("Upstream MCP tool returned an execution error.");
@@ -183,8 +194,12 @@ export async function handleInboundMcpJsonRpc(
           sxp_ref: res.handle.short_id, sxp_ref_id: res.handle.ref_id,
           ...(res.confirmToken ? { confirm_token: res.confirmToken, status: res.pausedForHuman ? "pause_for_human" : "ready_to_commit" } : {}),
         };
-        const appId = kernel.targets.get(name)?.appId;
-        if (!res.preview && appId && kernel.apps.get(appId) instanceof McpConnector) {
+        const spec = kernel.targets.get(name);
+        if (!res.preview && spec?.resultProjection && res.handle.byte_size <= 4096) {
+          const projected = kernel.store.inspect(res.handle.ref_id, "raw", { clearance }).data;
+          return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: JSON.stringify(projected) }], structuredContent: projected, _meta: meta } };
+        }
+        if (!res.preview && !spec?.resultProjection && spec?.appId && kernel.apps.get(spec.appId) instanceof McpConnector) {
           const raw = kernel.store.inspect(res.handle.ref_id, "raw", { clearance }).data as Record<string, unknown> | null;
           if (Array.isArray(raw?.content)) {
             return { jsonrpc: "2.0", id: request.id, result: { content: raw.content, structuredContent: raw.structuredContent, _meta: meta } };

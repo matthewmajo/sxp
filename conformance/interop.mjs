@@ -2,13 +2,36 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
-import { AgentKernel, CORE_PROFILE, SxpHttpClient, contentHash, createSxpFetchHandler } from "@sxp/core";
+import { AgentKernel, AppConnector, CORE_PROFILE, SxpHttpClient, contentHash, createSxpFetchHandler } from "@sxp/core";
+import { ResultProjection } from "@sxp/core/policy";
+import { ToolHostAdapter } from "@sxp/core/bridges";
 
 const secret = "interop-fixture-key";
 const kernel = new AgentKernel();
 kernel.registerTool({ name: "echo", outputPolicy: { classification: "public" }, fn: (args) => args });
+
+const projection = new ResultProjection(JSON.parse(readFileSync("ticket-projection.json", "utf8")));
+const [readCase] = JSON.parse(readFileSync("result-projection.json", "utf8"));
+kernel.registerTool({
+  name: "lookup", outputPolicy: { classification: "public" }, untrusted: true,
+  fn: () => readCase.result, resultProjection: projection,
+});
+const consumerAdapter = new ToolHostAdapter(kernel);
+await consumerAdapter.attach([new AppConnector("tickets").action({ name: "lookup", fn: () => readCase.result })],
+  { resultProjections: { "tickets.lookup": projection } });
+const lookupOutcome = await consumerAdapter.invoke("tickets.lookup", {});
+assert.equal(lookupOutcome.kind, "result");
+assert.deepEqual(lookupOutcome.data, readCase.expect);
+assert.ok(kernel.store.getHandle(lookupOutcome.refId));
+const exposed = await consumerAdapter.ingestResult(readCase.result);
+const receiver = new AgentKernel();
+const candidate = await kernel.projectHandoff(exposed.ref_id, receiver, projection);
+assert.ok(exposed.policy.ephemeral);
+assert.deepEqual((await receiver.inspect(candidate.ref_id, "raw")).data,
+  { source_ref: exposed.ref_id, fields: readCase.expect });
 
 if (process.argv[2] === "client") {
   const url = process.argv[3];
@@ -28,6 +51,16 @@ if (process.argv[2] === "client") {
     assert.equal(reply.payload.ref_id, expected.ref_id);
     await assert.rejects(() => client.sendAndReceive(envelope), /REPLAY_DETECTED/);
   }
+  const body = {
+    causal_parent: null, capability: kernel.capability, budget: {}, effect: "read",
+    rails: kernel.rails, provenance: null, profile: { active: CORE_PROFILE, supported: [CORE_PROFILE] },
+    payload: { target: "lookup" },
+  };
+  const client = new SxpHttpClient(url, { signingSecret: secret });
+  const { reply } = await client.sendAndReceive({ ...body, id: await contentHash(body) });
+  const expected = await kernel.store.put(readCase.expect, { policy: { classification: "public" }, taint: "untrusted_data" });
+  assert.deepEqual(reply.payload.data.fields, readCase.expect);
+  assert.equal(reply.payload.ref_id, expected.ref_id);
 } else {
   const handler = createSxpFetchHandler(kernel, { signingSecret: secret });
   const server = createServer(async (incoming, outgoing) => {

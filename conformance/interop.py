@@ -7,12 +7,17 @@ from urllib.error import HTTPError
 
 from sxp import AgentKernel, CoreEnvelope, DataClassification, DataPolicy, EffectClass, TaintLevel
 from sxp.bridges.mcp import McpStdioClient, wrap_mcp_server
+from sxp.policy import ResultProjection
 from sxp.transport import HttpTransport, SXPHttpServer
 
 secret = b"interop-fixture-key"
 public = DataPolicy(classification=DataClassification.PUBLIC)
 kernel = AgentKernel()
 kernel.register_tool("echo", lambda args: args, output_policy=public)
+projection = ResultProjection(json.loads(Path("ticket-projection.json").read_text(encoding="utf-8")))
+read_case = json.loads(Path("result-projection.json").read_text(encoding="utf-8"))[0]
+kernel.register_tool("lookup", lambda _: read_case["result"], untrusted=True,
+                     output_policy=public, result_projection=projection)
 for sequence in (1, 2):
     args = {"text": "跨 language", "sequence": sequence}
     envelope = CoreEnvelope(
@@ -32,6 +37,15 @@ for sequence in (1, 2):
     else:
         raise AssertionError("Duplicate envelope was accepted")
 
+lookup = CoreEnvelope(
+    causal_parent=None, capability=kernel.capability.to_dict(), budget={}, effect=EffectClass.READ,
+    rails=[rail.to_dict() for rail in kernel.rails], payload={"target": "lookup"},
+)
+reply, _ = client.send_and_receive(lookup)
+expected = kernel.store.put(read_case["expect"], policy=public, taint=TaintLevel.UNTRUSTED_DATA)
+assert reply.payload["data"]["fields"] == read_case["expect"]
+assert reply.payload["ref_id"] == expected.ref_id
+
 with SXPHttpServer(kernel, signing_secret=secret) as server:
     subprocess.run(["node", "interop.mjs", "client", server.url], timeout=20, check=True)
 
@@ -43,4 +57,4 @@ with McpStdioClient("node", [str(server_bin), "stdio"]) as upstream:
     out = host.call("external.echo", {"message": "installed-package smoke"})
     result = host.store.get_l2(out["handle"].ref_id)
     assert "installed-package smoke" in result["content"][0]["text"]
-print("Installed SDKs passed signed HTTP in both directions and the external MCP echo call.")
+print("Installed SDKs passed signed HTTP and projected REF exchange in both directions, plus the external MCP echo call.")

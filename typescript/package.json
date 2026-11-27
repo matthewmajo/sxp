@@ -38,7 +38,8 @@
   "publishConfig": { "access": "public" },
   "exports": {
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./bridges": { "types": "./dist/bridges/index.d.ts", "import": "./dist/bridges/index.js" }
+    "./bridges": { "types": "./dist/bridges/index.d.ts", "import": "./dist/bridges/index.js" },
+    "./policy": { "types": "./dist/policy.d.ts", "import": "./dist/policy.js" }
   },
   "scripts": { "build": "tsc", "prepack": "npm run build", "test": "npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs" },
   "dependencies": {},

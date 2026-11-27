@@ -12,6 +12,7 @@ from .budget import Budget, BudgetAccount
 from .canonical import content_hash
 from .dag import CausalDAG
 from .effects import EffectCoordinator
+from .policy import ResultProjection
 from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule, Reducer, VerifiedSpan
 from .projection import (
     CognitiveProjector,
@@ -68,6 +69,8 @@ class TargetSpec:
     auto_reducer_extractor: Optional[Callable[[Any], Any]] = None
     auto_reducer_spans: bool = False
     auto_reducer_text_selector: Optional[Callable[[Any], str]] = None
+    result_projection: Optional[ResultProjection] = None
+    preview_requires_effect: bool = False
     _accepts_credential: bool = False
 
     def __post_init__(self) -> None:
@@ -268,6 +271,8 @@ class AgentKernel:
         auto_reducer_extractor: Optional[Callable[[Any], Any]] = None,
         auto_reducer_spans: bool = False,
         auto_reducer_text_selector: Optional[Callable[[Any], str]] = None,
+        result_projection: Optional[ResultProjection] = None,
+        preview_requires_effect: bool = False,
     ) -> None:
         if isinstance(name_or_spec, dict):
             s = name_or_spec
@@ -283,10 +288,15 @@ class AgentKernel:
                 sink_clearance=s.get("sink_clearance"),
                 output_policy=s.get("output_policy"),
                 declared_purpose=s.get("declared_purpose"),
+                result_projection=s.get("result_projection"),
+                preview_requires_effect=s.get("preview_requires_effect", False),
             )
             return
         if fn is None:
             raise ValueError("fn is required when registering a tool by name.")
+
+        if result_projection is not None and (effect != EffectClass.READ or auto_reducer is not None or auto_reducer_extractor is not None):
+            raise ValueError("Result projections require a read tool without an auto reducer.")
 
         spec = TargetSpec(
             name=name_or_spec,
@@ -312,6 +322,8 @@ class AgentKernel:
             auto_reducer_extractor=auto_reducer_extractor,
             auto_reducer_spans=auto_reducer_spans,
             auto_reducer_text_selector=auto_reducer_text_selector,
+            result_projection=result_projection,
+            preview_requires_effect=preview_requires_effect,
         )
         self.targets[name_or_spec] = spec
         self._flat_to_target[flatten_tool_name(name_or_spec)] = name_or_spec
@@ -351,6 +363,8 @@ class AgentKernel:
                 hidden_from_flat_prefix=True,
                 sink_clearance=action.sink_clearance,
                 output_policy=action.output_policy,
+                result_projection=action.result_projection,
+                preview_requires_effect=action.preview_requires_effect,
             )
 
         for uri in connector.resources:
@@ -444,6 +458,37 @@ class AgentKernel:
         h = self.store.put(sanitized, label=label, taint=TaintLevel.TRUSTED_DATA, policy=src.policy if src else DEFAULT_POLICY, provenance=src.provenance if src else None)
         self._pending_turn_handles.append(h)
         return h
+
+    def project_handoff(
+        self,
+        ref_or_short: str,
+        receiver: AgentKernel,
+        *,
+        projection: ResultProjection,
+        extract: Callable[[Any], Any] | None = None,
+    ) -> RefHandle:
+        """Project one reference for another host context under the original data policy."""
+        source = self.store.get_handle(ref_or_short)
+        if source is None:
+            raise SXPError("UNKNOWN_REF", "Handoff source has no policy-bearing reference.")
+
+        reader = self._branch_capabilities[self.active_branch].clearance
+        raw = self.store.get_l2(source.ref_id, clearance=reader)
+        recipient = receiver._branch_capabilities[receiver.active_branch].clearance
+        recipient.intersect(receiver.substrate_clearance).permits(source.policy, context_label="handoff receiver")
+        try:
+            candidate = extract(raw) if extract is not None else raw
+        except Exception:
+            raise SXPError("RESULT_PROJECTION_REJECTED", "Handoff extraction failed.") from None
+        fields = projection.project(candidate)
+        return receiver.store.put(
+            {"source_ref": source.ref_id, "fields": fields},
+            label="projected_handoff",
+            taint=TaintLevel.TRUSTED_DATA,
+            policy=source.policy,
+            provenance=source.provenance,
+            expires_at_ms=source.expires_at_ms,
+        )
 
     def redact(self, ref_or_short: str, *, reducer: Reducer, label: str = "redacted_data") -> RefHandle:
         cap = self._branch_capabilities[self.active_branch]
@@ -601,7 +646,8 @@ class AgentKernel:
             self.dag.branch_taint[branch] = True
 
         branch_tainted = self.dag.branch_taint.get(branch, False) or (cap.taint == TaintLevel.UNTRUSTED_DATA)
-        cap.permits(target, EffectClass.READ if preview else spec.effect, scope=scope, current_ms=current_ms)
+        required_effect = EffectClass.READ if preview and not spec.preview_requires_effect else spec.effect
+        cap.permits(target, required_effect, scope=scope, current_ms=current_ms)
 
         if spec.cross_boundary and self.signing_secret is not None:
             if cap.signature is None:
@@ -725,7 +771,15 @@ class AgentKernel:
 
         # Auto-quarantined untrusted reduction (raw attacker prose never enters main context!)
         verified_spans: Optional[List[VerifiedSpan]] = None
-        if spec.untrusted and spec.auto_reducer is not None and spec.auto_reducer_extractor is not None:
+        if spec.result_projection is not None:
+            try:
+                data = spec.result_projection.project(data)
+            except SXPError as error:
+                self._record_audit("call.blocked", branch=branch, target=spec.name, effect=spec.effect.value, status=error.code)
+                raise
+            sender_l0_hint = None
+            result_taint = TaintLevel.UNTRUSTED_DATA if self.dag.branch_taint.get(branch, False) else TaintLevel.TRUSTED_DATA
+        elif spec.untrusted and spec.auto_reducer is not None and spec.auto_reducer_extractor is not None:
             self._quarantine_seq += 1
             q_branch = f"_q_{self._quarantine_seq}"
             raw_h = self.store.put(data, label=f"quarantined:{spec.name}", taint=TaintLevel.UNTRUSTED_DATA, policy=spec.output_policy, provenance=explicit_prov)

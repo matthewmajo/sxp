@@ -65,11 +65,13 @@ jobs:
       - name: Install and exercise the archives outside the checkout
         run: |
           mkdir "$RUNNER_TEMP/consumer"
-          cp conformance/interop.{py,mjs} "$RUNNER_TEMP/consumer/"
+          cp conformance/interop.{py,mjs} conformance/tool_host_adapter.py conformance/result-projection.json examples/ticket-projection.json "$RUNNER_TEMP/consumer/"
           cd "$RUNNER_TEMP/consumer"
           python -m pip install --no-deps "$RUNNER_TEMP"/packages/*.whl
           sxp host-config --host cursor --config .mcp.json
           npm install --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/packages/*.tgz @modelcontextprotocol/server-everything@2025.12.18
+          sxp test ticket-projection.json result-projection.json
+          python tool_host_adapter.py
           node interop.mjs
       - uses: actions/upload-artifact@v4
         with:

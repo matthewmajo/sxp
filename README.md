@@ -152,6 +152,112 @@ const res = await kernel.call("notes.search", { query: "sxp" }, { idempotencyKey
 
 ---
 
+## Project a read result
+
+Use a result projection to select and validate the fields a read tool can publish. A projection is an opt-in host configuration. It runs after the handler returns and before its result is stored or added to model context.
+
+For these examples, install the current checkout with `python -m pip install -e python`. For TypeScript, run `npm --prefix typescript ci` and `npm pack ./typescript`, then install the resulting archive in your project.
+
+```python
+import json
+from pathlib import Path
+
+from sxp import AgentKernel
+from sxp.policy import ResultProjection
+
+policy = ResultProjection(json.loads(Path("examples/ticket-projection.json").read_text(encoding="utf-8")))
+kernel = AgentKernel()
+kernel.register_tool(
+    "ticket.lookup",
+    lambda args: {"structuredContent": {
+        "id": args["id"], "status": "open", "priority": 2, "escalated": False,
+        "private_notes": "Customer history",
+    }},
+    untrusted=True,
+    result_projection=policy,
+)
+result = kernel.call("ticket.lookup", {"id": "T-42"})
+print(kernel.inspect(result["handle"].ref_id, view="raw")["data"])
+```
+
+```ts
+import { readFileSync } from "node:fs";
+import { AgentKernel } from "@sxp/core";
+import { ResultProjection } from "@sxp/core/policy";
+
+const resultProjection = new ResultProjection(JSON.parse(readFileSync("examples/ticket-projection.json", "utf8")));
+const kernel = new AgentKernel();
+kernel.registerTool({
+  name: "ticket.lookup", untrusted: true, resultProjection,
+  fn: async ({ id }) => ({ structuredContent: {
+    id, status: "open", priority: 2, escalated: false, private_notes: "Customer history",
+  } }),
+});
+const result = await kernel.call("ticket.lookup", { id: "T-42" });
+console.log(await kernel.inspect(result.handle!.ref_id, "raw"));
+```
+
+Use [the policy schema](spec/schema/result-projection.schema.json) to edit a policy. `version` is `1`. `fields` allowlists required values with `bool`, `int` (safe integers with optional bounds), `enum` (explicit string values), and `identifier` (a bounded ASCII token). `source` optionally selects one object-valued key. Omitted or invalid required fields reject the result. Projection preserves the tool's `DataPolicy` and any existing branch taint. An identifier rule validates its format. The host authorizes the request and resource.
+
+For an existing MCP proxy, place policies under `sxp.resultProjections` on a server entry, keyed by the upstream tool name. For instance, set `sxp.resultProjections.lookup` to the contents of [the example policy](examples/ticket-projection.json). The proxy returns the selected values in `structuredContent` for small results. A configured tool must be registered as read-only, and a configured name must appear in tool discovery. TypeScript hosts can pass compiled policies through `wrapMcpServer(appId, { ..., resultProjections })`.
+
+```bash
+sxp test examples/ticket-projection.json conformance/result-projection.json
+sxp explain examples/ticket-projection.json saved-tool-result.json
+```
+
+`sxp test` accepts cases with `result` and `expect` keys. Use `null` for an expected rejection. `sxp explain` reports the selected field names or a rejection reason, and exits with status `1` for rejection. Both commands keep result values out of their reports. To observe runtime decisions, subscribe to the existing `on_event` or `onEvent` audit callback.
+
+For a write that needs full effect permission even during preview, set `preview_requires_effect=True` in Python or `previewRequiresEffect: true` in TypeScript. Combine it with the existing human approval option when the host requires a decision. Hosts serving other languages can use the existing signed HTTP transport. It returns a protocol REF and a bounded view of the projected data under receiver-enforced clearance. [Native HTTP example](conformance/README.md)
+
+---
+
+## Route tool calls from an existing app
+
+Use the optional host adapter to attach local and MCP connectors to the same kernel. Pass compiled projections only for read tools that need an allowlist. The adapter uses each connector's declared effects and existing data policy.
+
+```python
+from sxp.bridges import ToolHostAdapter
+
+host = ToolHostAdapter(kernel)
+host.attach(tickets, documents, result_projections={"tickets.lookup": ticket_projection})
+outcome = host.invoke("tickets.lookup", {"id": "T-42"})
+```
+
+Use `await host.ainvoke(...)` in Python async runtimes.
+
+```ts
+import { ToolHostAdapter } from "@sxp/core/bridges";
+
+const host = new ToolHostAdapter(kernel);
+await host.attach([tickets, documents], { resultProjections: { "tickets.lookup": ticketProjection } });
+const outcome = await host.invoke("tickets.lookup", { id: "T-42" });
+```
+
+Attach during host setup. This configures the supplied connectors in place and applies the same checks to each tool registered through the adapter. Use `coverage([...])` to compare the host's advertised tool names with the current adapter registrations.
+
+A `result` outcome provides model-facing `data` checked against the model's clearance and a host-usable reference ID (`ref_id` in Python, `refId` in TypeScript). Keep `approval_required` outcomes and confirmation tokens in host code. Present the proposed action using the app's approval UI, then use the existing kernel approval and commit methods. An `input_required` outcome carries the kernel's elicitation request. Keep the active branch fixed while tool calls are in flight. When a model context reads untrusted full text, SXP applies its existing read-only restriction to that branch.
+
+See the [runnable host adapter fixture](conformance/tool_host_adapter.py) for MCP over stdio, a local async function, full-text reading, and an approved write.
+
+### Pass selected fields between host contexts
+
+Use a reference from a tool result, or call `host.ingest_result(data)` (`host.ingestResult(data)` in TypeScript) when a provider returns a result outside your tool registry. The provider result is untrusted and stays in memory by default. Supply a data policy when the host needs specific retention or access rules. Route provider tool requests the host executes through the existing `invoke` method.
+
+```python
+source = reader_host.ingest_result(provider_result)
+reader_host.kernel.inspect(source.ref_id, view="raw")  # If the reader model needs the full result
+handoff = reader_host.kernel.project_handoff(
+    source.ref_id, writer_host.kernel, projection=ticket_projection, extract=extract_ticket,
+)
+candidate = writer_host.kernel.inspect(handoff.ref_id, view="raw")["data"]
+outcome = writer_host.invoke("tickets.update", candidate["fields"])
+```
+
+In TypeScript, use `sourceKernel.projectHandoff(ref, receiverKernel, projection, extract)` and await both the handoff and `receiverKernel.inspect`. Use a trusted host extractor for text, or omit it for structured results. The handoff carries `source_ref` beside the selected `fields`, inherits the source policy and expiry, and checks the receiver's clearance. Inspect the handoff in the receiving context to apply that policy there. Each context retains its existing authority. The host still verifies the target resource and handles the write approval.
+
+---
+
 ## Drop Into Cursor, VS Code, Claude Desktop, or Claude Code
 
 Expose tools from a configured set of MCP servers through a local stdio gateway:

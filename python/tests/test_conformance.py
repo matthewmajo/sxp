@@ -1,5 +1,7 @@
 import json, pathlib, unittest
 from sxp import (
+    AgentKernel,
+    AppConnector,
     Budget,
     BudgetExhaustedError,
     Capability,
@@ -16,12 +18,15 @@ from sxp import (
     SXPError,
     TaintLevel,
 )
-from sxp.bridges.mcp import map_mcp_annotations_to_effect
+from sxp.bridges import ToolHostAdapter
+from sxp.bridges.mcp import connect_mcp_config, handle_inbound_mcp_jsonrpc, map_mcp_annotations_to_effect
 from sxp.budget import BudgetAccount
 from sxp.canonical import canonical_bytes, canonical_json, content_hash
+from sxp.policy import ResultProjection
 from sxp.realtime import negotiate_0rtt_profile
 from sxp.security import HardRail, evaluate_hard_rails
 from sxp.transport import decode_ndjson_frame, encode_ndjson_frame, sign_envelope
+from sxp.types import now_ms
 
 VECTORS_PATH = pathlib.Path(__file__).resolve().parents[2] / "conformance" / "vectors.json"
 
@@ -191,6 +196,154 @@ class TestConformanceVectors(unittest.TestCase):
             with self.subTest(case["name"]):
                 eff = map_mcp_annotations_to_effect(case["annotations"], default_mutating=case["default_mutating"])
                 self.assertEqual(eff.value, case["expected_effect"])
+
+
+class TestResultProjection(unittest.TestCase):
+    def setUp(self):
+        root = VECTORS_PATH.parents[1]
+        self.config = json.loads((root / "examples/ticket-projection.json").read_text(encoding="utf-8"))
+        self.cases = json.loads(VECTORS_PATH.with_name("result-projection.json").read_text(encoding="utf-8"))
+        self.projection = ResultProjection(self.config)
+
+    def test_portable_projection(self):
+        for index, case in enumerate(self.cases, start=1):
+            with self.subTest(case=index):
+                if case["expect"] is None:
+                    self.assertFalse(self.projection.explain(case["result"])["allowed"])
+                    with self.assertRaisesRegex(SXPError, "Read result"):
+                        self.projection.project(case["result"])
+                else:
+                    projected = self.projection.project(case["result"])
+                    self.assertEqual(canonical_bytes(projected), canonical_bytes(case["expect"]))
+                    self.assertEqual(self.projection.explain(case["result"]), {"allowed": True, "fields": sorted(projected)})
+
+        with self.assertRaises(ValueError):
+            ResultProjection({**self.config, "version": True})
+        with self.assertRaises(ValueError):
+            ResultProjection({**self.config, "fields": {"x": {"kind": "string"}}})
+
+    def test_projection_keeps_data_policy_and_existing_branch_taint(self):
+        kernel = AgentKernel(capability=Capability(max_effect=EffectClass.UNVERIFIED_WRITE))
+        output_policy = DataPolicy(classification=DataClassification.INTERNAL)
+        kernel.register_tool("read", lambda _: self.cases[0]["result"], untrusted=True,
+                             result_projection=self.projection, output_policy=output_policy)
+        kernel.register_tool("raw", lambda _: self.cases[0]["result"], untrusted=True)
+        kernel.register_tool("invalid", lambda _: self.cases[3]["result"], untrusted=True,
+                             result_projection=self.projection)
+        snapshots = []
+        writes = []
+        kernel.register_tool("update", lambda args: writes.append(args) or {"ok": True}, effect=EffectClass.UNVERIFIED_WRITE,
+                             requires_human_approval=True, preview_requires_effect=True,
+                             state_snapshot_fn=lambda args: snapshots.append(args) or args)
+        allowed = kernel.call("read", {}, sender_l0_hint="untrusted summary")["handle"]
+        self.assertEqual(kernel.store.get_l2(allowed.ref_id), self.cases[0]["expect"])
+        self.assertEqual(allowed.policy, output_policy)
+        self.assertNotIn("untrusted summary", allowed.l0_summary)
+        self.assertFalse(kernel.dag.branch_taint["main"])
+        args = {"id": "T-42"}
+        preview = kernel.call("update", args, preview=True)
+        self.assertTrue(preview["paused_for_human"])
+        self.assertEqual(writes, [])
+        token = preview["lease"].confirm_token
+        kernel.approve_preview(token)
+        kernel.call("update", args, confirm_token=token)
+        self.assertEqual(writes, [args])
+
+        with self.assertRaises(SXPError):
+            kernel.call("invalid", {})
+        self.assertEqual(kernel.export_audit_log()[-1]["status"], "RESULT_PROJECTION_REJECTED")
+
+        kernel.call("raw", {})
+        after_raw = kernel.call("read", {})["handle"]
+        self.assertEqual(after_raw.taint, TaintLevel.UNTRUSTED_DATA)
+        with self.assertRaises(CapabilityEscalationError):
+            kernel.call("update", {"id": "T-42"}, preview=True)
+        self.assertEqual(len(snapshots), 2)
+        with self.assertRaises(ValueError):
+            kernel.register_tool("write", lambda _: None, effect=EffectClass.UNVERIFIED_WRITE,
+                                 result_projection=self.projection)
+
+    def test_host_handoff_preserves_policy_source_and_authority(self):
+        cap = Capability(max_effect=EffectClass.UNVERIFIED_WRITE)
+        source, receiver = AgentKernel(capability=cap), AgentKernel(capability=cap)
+        source_host, receiver_host = ToolHostAdapter(source), ToolHostAdapter(receiver)
+        policy = DataPolicy(classification=DataClassification.CONFIDENTIAL, ephemeral=True, ttl_ms=60_000)
+        raw = source_host.ingest_result("Ticket T-42. Private text.", policy=policy)
+        self.assertEqual(raw.taint, TaintLevel.UNTRUSTED_DATA)
+        self.assertEqual(source.inspect(raw.ref_id, view="raw")["data"], "Ticket T-42. Private text.")
+
+        projection = ResultProjection({"version": 1, "fields": {"id": {"kind": "identifier"}}})
+
+        def extract(text):
+            return {"id": text.split()[1].rstrip(".")}
+
+        with self.assertRaises(PrivacyViolationError):
+            source.project_handoff(raw.ref_id, AgentKernel(), projection=projection, extract=extract)
+
+        def bad_extract(text):
+            raise ValueError(text)
+
+        with self.assertRaises(SXPError) as rejected:
+            source.project_handoff(raw.ref_id, receiver, projection=projection, extract=bad_extract)
+        self.assertEqual(rejected.exception.code, "RESULT_PROJECTION_REJECTED")
+        self.assertNotIn("Private text", rejected.exception.to_diagnostic())
+
+        derived = source.project_handoff(raw.short_id, receiver, projection=projection, extract=extract)
+        self.assertEqual(derived.expires_at_ms, raw.expires_at_ms)
+        self.assertEqual(derived.policy, raw.policy)
+        self.assertIsNone(receiver.store.get_handle(raw.ref_id))
+        selected = receiver.inspect(derived.ref_id, view="raw")["data"]
+        self.assertEqual(selected, {"source_ref": raw.ref_id, "fields": {"id": "T-42"}})
+        self.assertTrue(source.dag.branch_taint["main"])
+        self.assertFalse(receiver.dag.branch_taint["main"])
+
+        writes = []
+        app = AppConnector("local")
+        app.action("update", lambda args: writes.append(args) or {"ok": True}, effect=EffectClass.UNVERIFIED_WRITE)
+        receiver_host.attach(app)
+        preview = receiver_host.invoke("local.update", selected["fields"])
+        self.assertEqual(preview["kind"], "approval_required")
+        self.assertEqual(writes, [])
+        token = preview["preview"]["lease"].confirm_token
+        receiver.approve_preview(token)
+        receiver.call("local.update", selected["fields"], confirm_token=token)
+        self.assertEqual(writes, [{"id": "T-42"}])
+
+        other = source_host.ingest_result("Ticket T-42. Different source.", policy=policy)
+        self.assertNotEqual(source.project_handoff(other.ref_id, receiver, projection=projection, extract=extract).ref_id,
+                            derived.ref_id)
+        expired = source.store.put("Ticket T-42.", policy=policy, expires_at_ms=now_ms() - 1)
+        with self.assertRaisesRegex(KeyError, "expired"):
+            source.project_handoff(expired.ref_id, receiver, projection=projection, extract=extract)
+
+    def test_projected_mcp_results_and_references(self):
+        def rpc(request):
+            method = request["method"]
+            if method == "tools/list":
+                return {"result": {"tools": [{"name": "lookup", "annotations": {"readOnlyHint": True}}]}}
+            if method == "tools/call":
+                return {"result": self.cases[0]["result"]}
+            return {"result": {"resources": []}}
+
+        kernel = AgentKernel()
+        config = {"mcpServers": {"tickets": {"sxp": {"resultProjections": {"lookup": self.config}}}}}
+        connect_mcp_config(kernel, config, rpc_factory=lambda server, entry: rpc)
+        result = handle_inbound_mcp_jsonrpc(kernel, {
+            "id": 1, "method": "tools/call", "params": {"name": "tickets.lookup"},
+        })["result"]
+        self.assertEqual(result["structuredContent"], self.cases[0]["expect"])
+        self.assertNotIn("private", json.dumps(result))
+        ref = result["_meta"]["sxp_ref_id"]
+        resource = handle_inbound_mcp_jsonrpc(kernel, {
+            "id": 2, "method": "resources/read", "params": {"uri": f"sxp://ref/{ref}"},
+        })["result"]
+        self.assertNotIn("private", json.dumps(resource))
+        self.assertIn("T-42", json.dumps(resource))
+
+        with self.assertRaisesRegex(ValueError, "advertised"):
+            connect_mcp_config(AgentKernel(), {"mcpServers": {
+                "tickets": {"sxp": {"resultProjections": {"typo": self.config}}},
+            }}, rpc_factory=lambda server, entry: rpc)
 
 
 if __name__ == "__main__":

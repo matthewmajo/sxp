@@ -1,0 +1,37 @@
+[
+  {
+    "result": {
+      "content": [{"type": "text", "text": "A private note"}],
+      "structuredContent": {"id": "T-42", "status": "open", "priority": 2.0, "escalated": false, "email": "private@example.test"}
+    },
+    "expect": {"id": "T-42", "status": "open", "priority": 2, "escalated": false}
+  },
+  {
+    "result": {"structuredContent": {"id": "T-42", "status": "closed", "priority": 5, "escalated": true}},
+    "expect": {"id": "T-42", "status": "closed", "priority": 5, "escalated": true}
+  },
+  {
+    "result": {"id": "T-42", "status": "open", "priority": 2, "escalated": false},
+    "expect": null
+  },
+  {
+    "result": {"structuredContent": {"id": "T-42\n", "status": "open", "priority": 2, "escalated": false}},
+    "expect": null
+  },
+  {
+    "result": {"structuredContent": {"id": "T-42", "status": "pending", "priority": 2, "escalated": false}},
+    "expect": null
+  },
+  {
+    "result": {"structuredContent": {"id": "T-42", "status": "open", "priority": true, "escalated": false}},
+    "expect": null
+  },
+  {
+    "result": {"structuredContent": {"id": "T-42", "status": "open", "priority": 6, "escalated": false}},
+    "expect": null
+  },
+  {
+    "result": {"structuredContent": {"id": "T-42", "status": "open", "priority": 2}},
+    "expect": null
+  }
+]

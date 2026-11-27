@@ -7,12 +7,14 @@ import pathlib
 import re
 import subprocess
 import sys
+from contextlib import ExitStack
 from typing import Any, Callable, Dict, IO, Iterable, List, Optional
 import urllib.parse
 import urllib.request
 from .. import __version__
 from ..apps import AppConnector
 from ..canonical import content_hash
+from ..policy import ResultProjection
 from ..privacy import Clearance, DataPolicy
 from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, WrappedResult
 
@@ -141,6 +143,7 @@ def wrap_mcp_server(
     rpc_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     mutating_tools: Optional[Iterable[str]] = None,
     read_only_tools: Optional[Iterable[str]] = None,
+    result_projections: Optional[Dict[str, ResultProjection]] = None,
     summary: str = "",
     sink_clearance: Optional[Clearance] = None,
 ) -> AppConnector:
@@ -155,14 +158,19 @@ def wrap_mcp_server(
         sink_clearance=sink_clearance or Clearance(max_classification=DataClassification.INTERNAL),
     )
 
+    projections = result_projections or {}
+    unseen_projections = set(projections)
     for t in _list_mcp(rpc_fn, "tools", optional=False):
         tname = t["name"]
+        unseen_projections.discard(tname)
         is_mut = tname in mut_set
 
-        def _make_action(tool_name: str):
+        def _make_action(tool_name: str, projected: bool):
             def _run(args: Dict[str, Any]) -> Dict[str, Any]:
                 resp = rpc_fn({"jsonrpc": "2.0", "id": f"sxp-call-{tool_name}", "method": "tools/call", "params": {"name": tool_name, "arguments": args}})
                 if "error" in resp:
+                    if projected:
+                        raise RuntimeError("Upstream MCP tool returned an execution error.")
                     raise RuntimeError(f"MCP error: {resp['error'].get('message')}")
                 raw = resp.get("result")
                 if isinstance(raw, dict) and raw.get("isError"):
@@ -177,15 +185,21 @@ def wrap_mcp_server(
         eff = map_mcp_annotations_to_effect(t.get("annotations"), default_mutating=tname not in read_only_set)
         if is_mut and eff.rank < EffectClass.UNVERIFIED_WRITE.rank:
             eff = EffectClass.UNVERIFIED_WRITE
+        if tname in projections and eff != EffectClass.READ:
+            raise ValueError("MCP result projections require a read tool.")
         connector.action(
             tname,
-            _make_action(tname),
+            _make_action(tname, tname in projections),
             description=t.get("description", ""),
             effect=eff,
             input_schema=t.get("inputSchema") or {"type": "object"},
             untrusted=True,
             external_egress=(eff != EffectClass.READ),
+            result_projection=projections.get(tname),
         )
+
+    if unseen_projections:
+        raise ValueError("Result projections must name tools advertised by the MCP server.")
 
     for r in _list_mcp(rpc_fn, "resources", optional=True):
         uri = r["uri"]
@@ -357,35 +371,43 @@ def connect_mcp_config(
     connected: Dict[str, Any] = {}
     clients: List[Any] = []
 
-    for server_id, entry in sorted(servers.items()):
-        if entry.get("disabled"):
-            continue
-        sxp_options = entry.get("sxp", {})
-        if not isinstance(sxp_options, dict):
-            raise ValueError(f"MCP config entry '{server_id}' requires an object for 'sxp'.")
-        read_only_tools = sxp_options.get("readOnlyTools", [])
-        if not isinstance(read_only_tools, list) or any(not isinstance(name, str) for name in read_only_tools):
-            raise ValueError(f"MCP config entry '{server_id}' requires a list of tool names for 'sxp.readOnlyTools'.")
-        if rpc_factory is not None:
-            rpc_fn = rpc_factory(server_id, entry)
-            origin = entry.get("url") or entry.get("command") or server_id
-        elif entry.get("url"):
-            client = McpHttpClient(entry["url"], headers=entry.get("headers"))
-            clients.append(client)
-            rpc_fn, origin = client.rpc, entry["url"]
-        elif entry.get("command"):
-            client = McpStdioClient(entry["command"], entry.get("args"), env=entry.get("env"), cwd=entry.get("cwd"))
-            clients.append(client)
-            rpc_fn, origin = client.rpc, f"stdio:{entry['command']}"
-        else:
-            raise ValueError(f"MCP config entry '{server_id}' requires 'command' or 'url'.")
+    with ExitStack() as stack:
+        for server_id, entry in sorted(servers.items()):
+            if entry.get("disabled"):
+                continue
+            sxp_options = entry.get("sxp", {})
+            if not isinstance(sxp_options, dict):
+                raise ValueError(f"MCP config entry '{server_id}' requires an object for 'sxp'.")
+            read_only_tools = sxp_options.get("readOnlyTools", [])
+            if not isinstance(read_only_tools, list) or any(not isinstance(name, str) for name in read_only_tools):
+                raise ValueError(f"MCP config entry '{server_id}' requires a list of tool names for 'sxp.readOnlyTools'.")
+            result_projections = sxp_options.get("resultProjections", {})
+            if not isinstance(result_projections, dict):
+                raise ValueError("MCP resultProjections must be an object keyed by tool name.")
+            projections = {name: ResultProjection(config) for name, config in result_projections.items()}
+            if rpc_factory is not None:
+                rpc_fn = rpc_factory(server_id, entry)
+                origin = entry.get("url") or entry.get("command") or server_id
+            elif entry.get("url"):
+                client = McpHttpClient(entry["url"], headers=entry.get("headers"))
+                clients.append(client)
+                rpc_fn, origin = client.rpc, entry["url"]
+            elif entry.get("command"):
+                client = McpStdioClient(entry["command"], entry.get("args"), env=entry.get("env"), cwd=entry.get("cwd"))
+                clients.append(client)
+                stack.callback(client.close)
+                rpc_fn, origin = client.rpc, f"stdio:{entry['command']}"
+            else:
+                raise ValueError(f"MCP config entry '{server_id}' requires 'command' or 'url'.")
 
-        app = wrap_mcp_server(
-            server_id, server_origin=str(origin), rpc_fn=rpc_fn,
-            mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
-            summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
-        )
-        connected[server_id] = kernel.connect_app(app)
+            app = wrap_mcp_server(
+                server_id, server_origin=str(origin), rpc_fn=rpc_fn,
+                mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
+                summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
+                result_projections=projections,
+            )
+            connected[server_id] = kernel.connect_app(app)
+        stack.pop_all()
     return {"connected": connected, "clients": clients}
 
 
@@ -486,7 +508,11 @@ def handle_inbound_mcp_jsonrpc(
             meta = {"sxp_ref": handle.short_id, "sxp_ref_id": handle.ref_id}
             if res.get("preview"):
                 meta.update(confirm_token=res["lease"].confirm_token, status=res["lease"].status)
-            elif isinstance(kernel.apps.get(spec.app_id), _McpConnector):
+            elif spec.result_projection is not None and handle.byte_size <= 4096:
+                structured = kernel.store.get_l2(handle.ref_id, clearance=clearance)
+                text_out = json.dumps(structured, separators=(",", ":"))
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text_out}], "structuredContent": structured, "_meta": meta}}
+            elif spec.result_projection is None and isinstance(kernel.apps.get(spec.app_id), _McpConnector):
                 raw_result = kernel.store.get_l2(handle.ref_id, clearance=clearance)
                 if isinstance(raw_result, dict) and isinstance(raw_result.get("content"), list):
                     result = {key: raw_result[key] for key in ("content", "structuredContent") if key in raw_result}

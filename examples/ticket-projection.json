@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "source": "structuredContent",
+  "fields": {
+    "id": {"kind": "identifier"},
+    "status": {"kind": "enum", "allowed": ["open", "closed"]},
+    "priority": {"kind": "int", "minimum": 1, "maximum": 5},
+    "escalated": {"kind": "bool"}
+  }
+}

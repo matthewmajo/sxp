@@ -25,11 +25,14 @@ import {
   generateA2AAgentCard,
   handleInboundMcpJsonRpc,
   mapMcpAnnotationsToEffect,
+  ToolHostAdapter,
   wrapA2APeer,
   wrapHttpEndpoint,
   wrapMcpServer,
   wrapOpenApiSpec,
 } from "../dist/bridges/index.js";
+
+import { ResultProjection } from "../dist/policy.js";
 
 function capability(maxEffect, clearance = "internal") {
   return {
@@ -37,6 +40,136 @@ function capability(maxEffect, clearance = "internal") {
     allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: maxEffect, expires_at_ms: null, signature: null,
     clearance: { max_classification: clearance, allowed_residencies: ["*"], allowed_purposes: ["*"] },
   };
+}
+
+{
+  const projectionKernel = new AgentKernel({ capability: capability("unverified_write") });
+  const resultProjection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } });
+  projectionKernel.registerTool({
+    name: "read", untrusted: true, resultProjection, outputPolicy: { classification: "internal" },
+    fn: async () => ({ id: "T-42", notes: "Private notes" }),
+  });
+  projectionKernel.registerTool({ name: "raw", untrusted: true, fn: () => ({ notes: "Private notes" }) });
+  let snapshots = 0;
+  const writes = [];
+  projectionKernel.registerTool({
+    name: "update", effect: "unverified_write", requiresHumanApproval: true, previewRequiresEffect: true,
+    stateSnapshot: (args) => { snapshots += 1; return args; },
+    fn: (args) => { writes.push(args); return { ok: true }; },
+  });
+  const projected = await projectionKernel.call("read", {});
+  assert.deepEqual(projectionKernel.store.inspect(projected.handle.ref_id, "raw").data, { id: "T-42" });
+  assert.equal(projected.handle.policy.classification, "internal");
+  assert.equal(projected.handle.taint, "trusted_data");
+  const args = { id: "T-42" };
+  const preview = await projectionKernel.call("update", args, { preview: true });
+  assert.equal(preview.pausedForHuman, true);
+  assert.deepEqual(writes, []);
+  projectionKernel.approvePreview(preview.confirmToken);
+  await projectionKernel.call("update", args, { confirmToken: preview.confirmToken });
+  assert.deepEqual(writes, [args]);
+  await projectionKernel.call("raw", {});
+  const afterRaw = await projectionKernel.call("read", {});
+  assert.equal(afterRaw.handle.taint, "untrusted_data");
+  await assert.rejects(() => projectionKernel.call("update", { id: "T-42" }, { preview: true }),
+    (err) => err instanceof SXPError && err.code === "CAPABILITY_ESCALATION");
+  assert.equal(snapshots, 2);
+  assert.throws(() => projectionKernel.registerTool({ name: "write", effect: "unverified_write", resultProjection, fn: () => {} }));
+}
+
+{
+  const kernel = new AgentKernel({ capability: capability("unverified_write") });
+  const host = new ToolHostAdapter(kernel);
+  const writes = [];
+  let snapshots = 0;
+  const app = new AppConnector("local")
+    .action({ name: "read", fn: async () => ({ id: "T-42", notes: "Private notes" }) })
+    .action({ name: "document", fn: () => "Delivery hours are weekdays." })
+    .action({
+      name: "write", effect: "unverified_write", untrusted: false,
+      stateSnapshot: (args) => { snapshots += 1; return args; },
+      fn: (args) => { writes.push(args); return { ok: true }; },
+    });
+  const projection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } });
+  await assert.rejects(() => host.attach([app], { resultProjections: { "local.typo": projection } }), /being attached/);
+  assert.deepEqual(host.coverage(["local.read"]), { "local.read": false });
+  await host.attach([app], { resultProjections: { "local.read": projection } });
+
+  const outcome = await host.invoke("local.read", {});
+  assert.equal(outcome.kind, "result");
+  assert.deepEqual(outcome.data, { id: "T-42" });
+  assert.ok(kernel.store.getHandle(outcome.refId));
+  const args = { id: outcome.data.id };
+  const approval = await host.invoke("local.write", args);
+  assert.equal(approval.kind, "approval_required");
+  const { confirmToken } = approval.preview;
+  await assert.rejects(() => kernel.call("local.write", args, { confirmToken }), /awaits human approval/);
+  assert.deepEqual(writes, []);
+  kernel.approvePreview(confirmToken);
+  await kernel.call("local.write", args, { confirmToken });
+  assert.deepEqual(writes, [args]);
+
+  const document = await host.invoke("local.document", {});
+  assert.equal(document.kind, "result");
+  assert.equal(document.data, "Delivery hours are weekdays.");
+  const previousSnapshots = snapshots;
+  await assert.rejects(() => host.invoke("local.write", args), (error) => error.code === "CAPABILITY_ESCALATION");
+  assert.equal(snapshots, previousSnapshots);
+  kernel.registerTool({ name: "local.read", fn: () => null });
+  assert.deepEqual(host.coverage(["local.read", "local.document", "provider.managed"]), {
+    "local.read": false, "local.document": true, "provider.managed": false,
+  });
+  await assert.rejects(() => host.invoke("local.read", {}), (error) => error.code === "UNKNOWN_TOOL");
+
+  const late = new AppConnector("late").action({
+    name: "read",
+    fn: () => { kernel.branch("fork", "next"); return { result: "from the old branch" }; },
+  });
+  await host.attach([late]);
+  await assert.rejects(() => host.invoke("late.read", {}), (error) => error.code === "STATE_DRIFT");
+}
+
+{
+  const source = new AgentKernel({ capability: capability("unverified_write", "confidential") });
+  const receiver = new AgentKernel({ capability: capability("unverified_write", "confidential") });
+  const sourceHost = new ToolHostAdapter(source);
+  const receiverHost = new ToolHostAdapter(receiver);
+  const policy = { classification: "confidential", ephemeral: true, ttl_ms: 60_000 };
+  const raw = await sourceHost.ingestResult("Ticket T-42. Private text.", { policy });
+  assert.equal(raw.taint, "untrusted_data");
+  assert.equal((await source.inspect(raw.ref_id, "raw")).data, "Ticket T-42. Private text.");
+
+  const projection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } });
+  const extract = (text) => ({ id: text.split(" ")[1].replace(/\.$/, "") });
+  await assert.rejects(() => source.projectHandoff(raw.ref_id, new AgentKernel(), projection, extract),
+    (error) => error.code === "PRIVACY_VIOLATION");
+  await assert.rejects(() => source.projectHandoff(raw.ref_id, receiver, projection, (text) => { throw new Error(text); }),
+    (error) => error.code === "RESULT_PROJECTION_REJECTED" && !error.message.includes("Private text"));
+  const derived = await source.projectHandoff(raw.short_id, receiver, projection, extract);
+  assert.equal(derived.expires_at_ms, raw.expires_at_ms);
+  assert.deepEqual(derived.policy, raw.policy);
+  assert.equal(receiver.store.getHandle(raw.ref_id), undefined);
+  const selected = (await receiver.inspect(derived.ref_id, "raw")).data;
+  assert.deepEqual(selected, { source_ref: raw.ref_id, fields: { id: "T-42" } });
+  assert.equal(source.capability.max_effect, "read");
+  assert.equal(receiver.capability.max_effect, "unverified_write");
+
+  const writes = [];
+  const app = new AppConnector("local").action({
+    name: "update", effect: "unverified_write", fn: (args) => { writes.push(args); return { ok: true }; },
+  });
+  await receiverHost.attach([app]);
+  const approval = await receiverHost.invoke("local.update", selected.fields);
+  assert.equal(approval.kind, "approval_required");
+  assert.deepEqual(writes, []);
+  receiver.approvePreview(approval.preview.confirmToken);
+  await receiver.call("local.update", selected.fields, { confirmToken: approval.preview.confirmToken });
+  assert.deepEqual(writes, [{ id: "T-42" }]);
+
+  const other = await sourceHost.ingestResult("Ticket T-42. Different source.", { policy });
+  assert.notEqual((await source.projectHandoff(other.ref_id, receiver, projection, extract)).ref_id, derived.ref_id);
+  const expired = await source.store.put("Ticket T-42.", { policy, expiresAtMs: Date.now() - 1 });
+  await assert.rejects(() => source.projectHandoff(expired.ref_id, receiver, projection, extract), /expired/);
 }
 
 // 1. AgentKernel modes: standard, compact, flat + spawnSystem2Escalation

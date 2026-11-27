@@ -3,13 +3,16 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+from pathlib import Path
 from typing import Any, Dict, Optional
 from .apps import AppConnector
 from .bridges.mcp import connect_mcp_config, serve_mcp_stdio
+from .canonical import canonical_bytes
 from .kernel import AgentKernel
+from .policy import ResultProjection
 from .privacy import Clearance
 from .security import Capability
-from .types import DataClassification, EffectClass
+from .types import DataClassification, EffectClass, SXPError
 
 
 def build_host_config(
@@ -50,6 +53,33 @@ def _load_object(spec: str) -> Any:
     return getattr(importlib.import_module(mod_name), attr_name)
 
 
+def _projection_command(command: str, policy_path: Path, input_path: Path) -> int:
+    projection = ResultProjection(json.loads(policy_path.read_text(encoding="utf-8")))
+    data = json.loads(input_path.read_text(encoding="utf-8"))
+    if command == "explain":
+        decision = projection.explain(data)
+        print(json.dumps(decision))
+        return 0 if decision["allowed"] else 1
+
+    if not isinstance(data, list) or not data:
+        raise ValueError("Expected a nonempty array of projection fixtures.")
+    failed = []
+    for index, case in enumerate(data, start=1):
+        if not isinstance(case, dict) or set(case) != {"result", "expect"}:
+            raise ValueError(f"Fixture {index} requires 'result' and 'expect' fields.")
+        expected = case["expect"]
+        if expected is not None and not isinstance(expected, dict):
+            raise ValueError(f"Fixture {index} expects an object or null.")
+        try:
+            actual = projection.project(case["result"])
+        except SXPError:
+            actual = None
+        if canonical_bytes(actual) != canonical_bytes(expected):
+            failed.append(index)
+    print(json.dumps({"total": len(data), "failed": failed}))
+    return 1 if failed else 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="sxp", description="SXP (Scoped Execution Protocol) CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -75,7 +105,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         command.add_argument("--max-effect", type=EffectClass, choices=list(EffectClass), metavar="EFFECT",
                              help="Maximum effect for an AppConnector or proxy kernel (default: read)")
 
+    for name, help_text in (("explain", "Explain a projection decision"), ("test", "Check projection fixtures")):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("policy", type=Path)
+        command.add_argument("input", type=Path)
+
     args = parser.parse_args(argv)
+    if args.cmd in {"explain", "test"}:
+        try:
+            return _projection_command(args.cmd, args.policy, args.input)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if args.cmd == "host-config":
         print(json.dumps(build_host_config(args.host, server_name=args.name, target=args.target, proxy_config=args.config, progressive=not args.flat, trusted_input=args.trusted_input, max_effect=args.max_effect or EffectClass.READ), indent=2))
         return 0

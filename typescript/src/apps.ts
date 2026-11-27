@@ -6,6 +6,7 @@
  * - Edge-resolved scoped CredentialVault (secrets never enter prompts or envelopes)
  */
 import { EFFECT_RANK, SXPError, type CapabilityToken, type Clearance, type DataPolicy, type EffectClass } from "./types.js";
+import type { ResultProjection } from "./policy.js";
 
 export class ElicitationNeeded extends Error {
   readonly kind: "disambiguate" | "consent" | "2fa" | "input";
@@ -33,6 +34,8 @@ export interface AppActionConfig {
   outputPolicy?: DataPolicy;
   sinkClearance?: Clearance;
   externalEgress?: boolean;
+  resultProjection?: ResultProjection;
+  previewRequiresEffect?: boolean;
 }
 
 export interface AppResourceConfig {

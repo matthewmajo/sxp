@@ -4,10 +4,52 @@ import {
   AgentKernel, BudgetAccount, HandleStore, Reducer, SXPError, attenuateCapability, attenuateClearance,
   canonicalJson, contentHash, decodeNdjsonFrame, encodeNdjsonFrame, negotiate0rttProfile, sha256Hex, signEnvelope,
 } from "../dist/index.js";
-import { mapMcpAnnotationsToEffect } from "../dist/bridges/index.js";
+import { handleInboundMcpJsonRpc, mapMcpAnnotationsToEffect, ToolHostAdapter, wrapMcpServer } from "../dist/bridges/index.js";
+import { ResultProjection } from "../dist/policy.js";
 
 const vectors = JSON.parse(fs.readFileSync(new URL("../../conformance/vectors.json", import.meta.url), "utf8"));
 const hasCode = (code) => (error) => error instanceof SXPError && error.code === code;
+
+const config = JSON.parse(fs.readFileSync(new URL("../../examples/ticket-projection.json", import.meta.url), "utf8"));
+const projectionCases = JSON.parse(fs.readFileSync(new URL("../../conformance/result-projection.json", import.meta.url), "utf8"));
+const projection = new ResultProjection(config);
+for (const { result, expect } of projectionCases) {
+  const decision = projection.explain(result);
+  assert.equal(decision.allowed, expect !== null);
+  if (expect === null) assert.throws(() => projection.project(result), hasCode("RESULT_PROJECTION_REJECTED"));
+  else assert.deepEqual(projection.project(result), expect);
+}
+assert.throws(() => new ResultProjection({ ...config, version: true }), TypeError);
+assert.throws(() => new ResultProjection({ ...config, fields: { x: { kind: "string" } } }), TypeError);
+
+const projectedKernel = new AgentKernel();
+const rpcFn = ({ method }) => {
+  if (method === "tools/list") {
+    return { result: { tools: [{ name: "lookup", annotations: { readOnlyHint: true } }] } };
+  }
+  if (method === "tools/call") return { result: projectionCases[0].result };
+  return { result: { resources: [] } };
+};
+const projectedAdapter = new ToolHostAdapter(projectedKernel);
+const tickets = await wrapMcpServer("tickets", { serverOrigin: "fixture", rpcFn });
+await projectedAdapter.attach([tickets], { resultProjections: { "tickets.lookup": projection } });
+const lookupOutcome = await projectedAdapter.invoke("tickets.lookup", {});
+assert.equal(lookupOutcome.kind, "result");
+assert.deepEqual(lookupOutcome.data, projectionCases[0].expect);
+assert.ok(projectedKernel.store.getHandle(lookupOutcome.refId));
+const { result: mcpResult } = await handleInboundMcpJsonRpc(projectedKernel, {
+  id: 1, method: "tools/call", params: { name: "tickets.lookup" },
+});
+assert.deepEqual(mcpResult.structuredContent, projectionCases[0].expect);
+assert.doesNotMatch(JSON.stringify(mcpResult), /private/);
+const resource = await handleInboundMcpJsonRpc(projectedKernel, {
+  id: 2, method: "resources/read", params: { uri: "sxp://ref/" + mcpResult._meta.sxp_ref_id },
+});
+assert.doesNotMatch(JSON.stringify(resource), /private/);
+assert.match(JSON.stringify(resource), /T-42/);
+await assert.rejects(() => wrapMcpServer("tickets", {
+  serverOrigin: "fixture", rpcFn, resultProjections: { typo: projection },
+}), /advertised/);
 
 for (const c of vectors.canonical_hashing) {
   assert.equal(canonicalJson(c.input), c.expected_canonical, c.name);

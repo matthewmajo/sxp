@@ -1,6 +1,7 @@
 """Optional bidirectional protocol bridges (MCP, A2A, AG-UI/A2UI, OpenAPI/HTTP, LLM providers)."""
 from .a2a import A2ABridge, wrap_a2a_peer
 from .agui import AGUIBridge
+from .host import ToolHostAdapter
 from .http import wrap_http_endpoint, wrap_openapi_spec
 from .mcp import (
     McpHttpClient,
@@ -20,6 +21,7 @@ __all__ = [
     "AGUIBridge",
     "McpHttpClient",
     "McpStdioClient",
+    "ToolHostAdapter",
     "connect_mcp_config",
     "effect_to_mcp_annotations",
     "export_tools_anthropic",

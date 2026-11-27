@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import inspect as _py_inspect
 from typing import Any, Callable, Dict, List, Optional
 from .canonical import content_hash
+from .policy import ResultProjection
 from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule
 from .types import DataClassification, EffectClass, Provenance, ProvenanceRoot
 
@@ -79,6 +80,8 @@ class AppActionSpec:
     state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None
     preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None
     undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None
+    result_projection: Optional[ResultProjection] = None
+    preview_requires_effect: bool = False
 
     @property
     def supports_preview(self) -> bool:
@@ -137,6 +140,8 @@ class AppConnector:
         state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
         preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None,
         undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
+        result_projection: Optional[ResultProjection] = None,
+        preview_requires_effect: bool = False,
     ) -> AppActionSpec:
         spec = AppActionSpec(
             name=name,
@@ -153,6 +158,8 @@ class AppConnector:
             state_snapshot_fn=state_snapshot_fn,
             preview_summary_fn=preview_summary_fn,
             undo_factory=undo_factory,
+            result_projection=result_projection,
+            preview_requires_effect=preview_requires_effect,
         )
         self.actions[name] = spec
         return spec

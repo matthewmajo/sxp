@@ -1,6 +1,7 @@
 import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
+import type { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
 import { CORE_PROFILE, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
@@ -243,6 +244,8 @@ export interface TargetConfig {
   outputPolicy?: DataPolicy;
   undoFactory?: (args: Record<string, unknown>, result: unknown) => () => void;
   stateSnapshot?: (args: Record<string, unknown>) => unknown;
+  resultProjection?: ResultProjection;
+  previewRequiresEffect?: boolean;
 }
 
 export interface CallResult {
@@ -423,6 +426,9 @@ export class AgentKernel {
   }
 
   registerTool(cfg: TargetConfig): void {
+    if (cfg.resultProjection && (cfg.effect ?? "read") !== "read") {
+      throw new TypeError("Result projections require a read tool.");
+    }
     this.targets.set(cfg.name, { effect: "read", untrusted: false, ...cfg });
     this.flatToTarget.set(flattenToolName(cfg.name), cfg.name);
     this.cachedPrefix = null;
@@ -459,6 +465,7 @@ export class AgentKernel {
         appId: connector.appId, requiredScopes: action.requiredScopes, requiresHumanApproval: action.requiresHumanApproval,
         hiddenFromFlatPrefix: true, stateSnapshot: action.stateSnapshot,
         outputPolicy: action.outputPolicy, sinkClearance: action.sinkClearance, externalEgress: action.externalEgress,
+        resultProjection: action.resultProjection, previewRequiresEffect: action.previewRequiresEffect,
       });
     }
     for (const uri of connector.resources.keys()) this.resourceIndex.set(uri, connector);
@@ -544,6 +551,36 @@ export class AgentKernel {
     return req;
   }
 
+  /** Project one reference for another host context under the original data policy. */
+  async projectHandoff(
+    ref: string,
+    receiver: AgentKernel,
+    projection: ResultProjection,
+    extract?: (raw: unknown) => unknown,
+  ): Promise<RefHandle> {
+    const source = this.store.getHandle(ref);
+    if (!source) throw new SXPError("UNKNOWN_REF", "Handoff source has no policy-bearing reference.");
+
+    const raw = this.store.inspect(source.ref_id, "raw", { clearance: this.capability.clearance ?? DEFAULT_CLEARANCE }).data;
+    const recipient = intersectClearance(receiver.capability.clearance ?? DEFAULT_CLEARANCE, receiver.substrateClearance);
+    checkClearance(recipient, source.policy, "handoff receiver");
+
+    let candidate = raw;
+    try {
+      if (extract) candidate = extract(raw);
+    } catch {
+      throw new SXPError("RESULT_PROJECTION_REJECTED", "Handoff extraction failed.");
+    }
+    const fields = projection.project(candidate);
+    return receiver.store.put({ source_ref: source.ref_id, fields }, {
+      label: "projected_handoff",
+      taint: "trusted_data",
+      policy: source.policy,
+      provenance: source.provenance,
+      expiresAtMs: source.expires_at_ms,
+    });
+  }
+
   async redact(refOrShort: string, reducer: Reducer, label = "redacted_data"): Promise<RefHandle> {
     const raw = this.store.inspect(refOrShort, "raw", { clearance: this.capability.clearance }).data;
     const { data, policy } = reducer.redact(raw, this.store.getHandle(refOrShort)?.policy);
@@ -618,7 +655,8 @@ export class AgentKernel {
     const branchTainted = cap.taint === "untrusted_data";
 
     try {
-      permitsCall(cap, target, opts?.preview ? "read" : effect, opts?.scope);
+      const requiredEffect = opts?.preview && !spec.previewRequiresEffect ? "read" : effect;
+      permitsCall(cap, target, requiredEffect, opts?.scope);
       if (spec.sinkClearance || spec.externalEgress) {
         const sink = spec.sinkClearance ?? DEFAULT_CLEARANCE;
         checkClearance(sink, branchPolicy, `target '${target}'`);
@@ -833,7 +871,9 @@ export class AgentKernel {
           this.compensations.push({ handleId: compensateHandle, undo: spec.undoFactory(args, result), done: false });
         }
 
-        const taint = spec.untrusted || branchTainted ? "untrusted_data" : "trusted_data";
+        if (spec.resultProjection) result = spec.resultProjection.project(result);
+        const branchReadUntrusted = branchTainted || (spec.resultProjection && this.dag.branchTaint.get(branch));
+        const taint = branchReadUntrusted || (spec.untrusted && !spec.resultProjection) ? "untrusted_data" : "trusted_data";
         if (taint === "untrusted_data") this.taintBranch(branch);
         this.branchPolicies.set(branch, mergePolicyWatermark(this.branchPolicies.get(branch) ?? branchPolicy, outPolicy));
         const handle = await this.store.put(result, { label: target, taint, policy: outPolicy });
