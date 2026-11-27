@@ -1,7 +1,105 @@
 import { canonicalJson, contentHash } from "./canonical.js";
-import type { CoreEnvelope, HardRail, ProfileDescriptor } from "./types.js";
+import type { Clearance, CoreEnvelope, HardRail, ProfileDescriptor } from "./types.js";
 
 export const CORE_PROFILE = "sxp:core/0.1";
+export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+export const MAX_RAILS_CACHE_ENTRIES = 256;
+
+export class ReplayGuard {
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private seen = new Map<string, number>();
+
+  constructor(opts?: { maxEntries?: number; ttlMs?: number }) {
+    this.maxEntries = opts?.maxEntries ?? 4096;
+    this.ttlMs = opts?.ttlMs ?? 300_000;
+  }
+
+  checkAndRecord(envelopeId: string, nowMs = Date.now()): void {
+    const cutoff = nowMs - this.ttlMs;
+    for (const [id, ts] of this.seen) {
+      if (ts >= cutoff) break;
+      this.seen.delete(id);
+    }
+    if (this.seen.has(envelopeId)) {
+      throw new Error(`REPLAY_DETECTED: Duplicate envelope id ${envelopeId}`);
+    }
+    this.seen.set(envelopeId, nowMs);
+    while (this.seen.size > this.maxEntries) {
+      const oldest = this.seen.keys().next().value;
+      if (oldest === undefined) break;
+      this.seen.delete(oldest);
+    }
+  }
+}
+
+function envelopeBody(env: Omit<CoreEnvelope, "id"> & { id?: string }): Record<string, unknown> {
+  return {
+    causal_parent: env.causal_parent,
+    capability: env.capability,
+    budget: env.budget,
+    effect: env.effect,
+    rails: env.rails,
+    provenance: env.provenance,
+    profile: env.profile,
+    payload: env.payload,
+  };
+}
+
+function toSecretBytes(secret: string | Uint8Array): Uint8Array<ArrayBuffer> {
+  const src = typeof secret === "string" ? new TextEncoder().encode(secret) : secret;
+  const buf = new ArrayBuffer(src.byteLength);
+  const out = new Uint8Array(buf);
+  out.set(src);
+  return out;
+}
+
+export async function signEnvelope(
+  envelope: Omit<CoreEnvelope, "id"> & { id?: string },
+  secret: string | Uint8Array
+): Promise<string> {
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    toSecretBytes(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await globalThis.crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(canonicalJson(envelopeBody(envelope)))
+  );
+  const hex = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `hmac-sha256:${hex}`;
+}
+
+export async function verifyEnvelope(
+  envelope: Omit<CoreEnvelope, "id"> & { id?: string },
+  secret: string | Uint8Array,
+  signature: string
+): Promise<boolean> {
+  if (!signature || !signature.startsWith("hmac-sha256:")) return false;
+  const hex = signature.slice("hmac-sha256:".length);
+  if (!/^[0-9a-f]{64}$/i.test(hex)) return false;
+  const sigBytes = new Uint8Array(new ArrayBuffer(32));
+  for (let i = 0; i < 32; i++) sigBytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    toSecretBytes(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  return globalThis.crypto.subtle.verify(
+    "HMAC",
+    key,
+    sigBytes,
+    new TextEncoder().encode(canonicalJson(envelopeBody(envelope)))
+  );
+}
 
 export function negotiate0rttProfile(localSupported: string[], remoteSupported: string[]): ProfileDescriptor {
   const remoteSet = new Set(remoteSupported);
@@ -11,28 +109,180 @@ export function negotiate0rttProfile(localSupported: string[], remoteSupported: 
   return { active: CORE_PROFILE, supported: [...localSupported] };
 }
 
-export async function encodeNdjsonFrame(envelope: CoreEnvelope, railsCache?: Map<string, HardRail[]>): Promise<string> {
+export async function encodeNdjsonFrame(
+  envelope: CoreEnvelope,
+  railsCache?: Map<string, HardRail[]>,
+  signingSecret?: string | Uint8Array
+): Promise<string> {
   let obj: Record<string, unknown> = { ...envelope };
+  if (signingSecret !== undefined) {
+    obj = { ...obj, $sig: await signEnvelope(envelope, signingSecret) };
+  }
   if (railsCache && envelope.rails.length > 0) {
     const rh = await contentHash(envelope.rails);
     if (railsCache.has(rh)) obj = { ...obj, rails: [{ $rails_ref: rh }] };
-    else railsCache.set(rh, envelope.rails);
+    else if (railsCache.size < MAX_RAILS_CACHE_ENTRIES) railsCache.set(rh, envelope.rails);
   }
   return canonicalJson(obj) + "\n";
 }
 
-export async function decodeNdjsonFrame(line: string, railsCache?: Map<string, HardRail[]>): Promise<CoreEnvelope> {
-  const env = JSON.parse(line.trim()) as CoreEnvelope & { rails: Array<HardRail | { $rails_ref: string }> };
+export async function decodeNdjsonFrame(
+  line: string,
+  railsCache?: Map<string, HardRail[]>,
+  opts?: {
+    maxFrameBytes?: number;
+    signingSecret?: string | Uint8Array;
+    verifyFn?: (env: CoreEnvelope, sig: string) => boolean | Promise<boolean>;
+  }
+): Promise<CoreEnvelope> {
+  const maxBytes = opts?.maxFrameBytes ?? MAX_FRAME_BYTES;
+  if (new TextEncoder().encode(line).byteLength > maxBytes) {
+    throw new Error(`NDJSON frame exceeds max size (${maxBytes} bytes).`);
+  }
+  const rawObj = JSON.parse(line.trim()) as Record<string, unknown>;
+  const wireSig = typeof rawObj.$sig === "string" ? rawObj.$sig : undefined;
+  delete rawObj.$sig;
+
+  const env = rawObj as unknown as CoreEnvelope & { rails: Array<HardRail | { $rails_ref: string }> };
+  let usedRef = false;
   if (railsCache && Array.isArray(env.rails) && env.rails.length === 1 && "$rails_ref" in env.rails[0]) {
     const rh = env.rails[0].$rails_ref;
     const cached = railsCache.get(rh);
     if (!cached) throw new Error(`Missing cached rails for ref ${rh}`);
     env.rails = cached;
-  } else if (railsCache && Array.isArray(env.rails) && env.rails.length > 0) {
-    railsCache.set(await contentHash(env.rails), env.rails as HardRail[]);
+    usedRef = true;
   }
   const { id, ...body } = env as CoreEnvelope;
   const expected = await contentHash(body);
   if (id && id !== expected) throw new Error(`Envelope integrity error: declared ${id} != computed ${expected}`);
-  return { ...(env as CoreEnvelope), id: expected };
+  const fullEnv: CoreEnvelope = { ...(env as CoreEnvelope), id: expected };
+
+  if (opts?.signingSecret !== undefined) {
+    if (!wireSig || !(await verifyEnvelope(fullEnv, opts.signingSecret, wireSig))) {
+      throw new Error("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed HMAC verification.");
+    }
+  }
+  if (opts?.verifyFn) {
+    if (!wireSig || !(await opts.verifyFn(fullEnv, wireSig))) {
+      throw new Error("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed verifier check.");
+    }
+  }
+  if (railsCache && !usedRef && Array.isArray(fullEnv.rails) && fullEnv.rails.length > 0 && railsCache.size < MAX_RAILS_CACHE_ENTRIES) {
+    railsCache.set(await contentHash(fullEnv.rails), fullEnv.rails);
+  }
+  return fullEnv;
+}
+
+export interface FetchLikeRequest {
+  text(): Promise<string>;
+  headers: { get(name: string): string | null };
+}
+
+export interface FetchLikeResponse {
+  status: number;
+  headers: { get(name: string): string | null };
+  text(): Promise<string>;
+}
+
+export interface EnvelopeKernelLike {
+  readonly supportedProfiles: string[];
+  handleEnvelope(
+    envelopeOrLine: CoreEnvelope | string,
+    opts?: {
+      signingSecret?: string | Uint8Array;
+      replayGuard?: ReplayGuard;
+      callerClearance?: Clearance;
+      railsCache?: Map<string, HardRail[]>;
+    }
+  ): Promise<CoreEnvelope>;
+}
+
+export function createSxpFetchHandler(
+  kernel: EnvelopeKernelLike,
+  opts?: {
+    signingSecret?: string | Uint8Array;
+    replayGuard?: ReplayGuard;
+    callerClearance?: Clearance;
+    railsCache?: Map<string, HardRail[]>;
+  }
+): (req: FetchLikeRequest) => Promise<FetchLikeResponse> {
+  const guard = opts?.replayGuard ?? new ReplayGuard();
+  const railsCache = opts?.railsCache ?? new Map<string, HardRail[]>();
+  return async (req: FetchLikeRequest): Promise<FetchLikeResponse> => {
+    try {
+      const line = await req.text();
+      const reply = await kernel.handleEnvelope(line, {
+        signingSecret: opts?.signingSecret,
+        replayGuard: guard,
+        callerClearance: opts?.callerClearance,
+        railsCache,
+      });
+      const body = await encodeNdjsonFrame(reply, railsCache, opts?.signingSecret);
+      const headers = new Map<string, string>([
+        ["content-type", "application/x-sxp-ndjson+json"],
+        ["x-sxp-profiles", kernel.supportedProfiles.join(",")],
+      ]);
+      return {
+        status: 200,
+        headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
+        text: async () => body,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const headers = new Map<string, string>([["content-type", "text/plain; charset=utf-8"]]);
+      return {
+        status: 400,
+        headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
+        text: async () => msg,
+      };
+    }
+  };
+}
+
+export class SxpHttpClient {
+  readonly endpointUrl: string;
+  readonly supportedProfiles: string[];
+  private readonly signingSecret?: string | Uint8Array;
+  private readonly fetchFn: (url: string, init: Record<string, unknown>) => Promise<FetchLikeResponse>;
+  private readonly railsCache = new Map<string, HardRail[]>();
+
+  constructor(
+    endpointUrl: string,
+    opts?: {
+      supportedProfiles?: string[];
+      signingSecret?: string | Uint8Array;
+      fetchFn?: (url: string, init: Record<string, unknown>) => Promise<FetchLikeResponse>;
+    }
+  ) {
+    const parsed = new URL(endpointUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Only http:// and https:// URLs are permitted (got ${endpointUrl}).`);
+    }
+    this.endpointUrl = endpointUrl;
+    this.supportedProfiles = opts?.supportedProfiles ?? [CORE_PROFILE];
+    this.signingSecret = opts?.signingSecret;
+    const defaultFetch = (globalThis as unknown as { fetch?: (u: string, i: Record<string, unknown>) => Promise<FetchLikeResponse> }).fetch;
+    if (!opts?.fetchFn && !defaultFetch) throw new Error("No fetch implementation available.");
+    this.fetchFn = opts?.fetchFn ?? defaultFetch!;
+  }
+
+  async sendAndReceive(envelope: CoreEnvelope): Promise<{ reply: CoreEnvelope; profile: ProfileDescriptor }> {
+    const body = await encodeNdjsonFrame(envelope, this.railsCache, this.signingSecret);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/x-sxp-ndjson+json",
+      "X-SXP-Profiles": this.supportedProfiles.join(","),
+    };
+    if (this.signingSecret !== undefined) {
+      headers["X-SXP-Signature"] = await signEnvelope(envelope, this.signingSecret);
+    }
+    const resp = await this.fetchFn(this.endpointUrl, { method: "POST", headers, body });
+    const text = await resp.text();
+    if (resp.status >= 400) {
+      throw new Error(`SXP HTTP error ${resp.status}: ${text}`);
+    }
+    const remoteHdr = resp.headers.get("x-sxp-profiles") ?? CORE_PROFILE;
+    const remoteProfiles = remoteHdr.split(",").map((s) => s.trim()).filter(Boolean);
+    const reply = await decodeNdjsonFrame(text, this.railsCache, { signingSecret: this.signingSecret });
+    return { reply, profile: negotiate0rttProfile(this.supportedProfiles, remoteProfiles) };
+  }
 }

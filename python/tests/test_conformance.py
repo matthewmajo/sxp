@@ -14,9 +14,11 @@ from sxp import (
     SXPError,
     TaintLevel,
 )
+from sxp.bridges.mcp import map_mcp_annotations_to_effect
 from sxp.budget import BudgetAccount
 from sxp.canonical import canonical_json, content_hash
 from sxp.realtime import negotiate_0rtt_profile
+from sxp.security import HardRail, evaluate_hard_rails
 
 VECTORS_PATH = pathlib.Path(__file__).resolve().parents[2] / "conformance" / "vectors.json"
 
@@ -150,3 +152,26 @@ class TestConformanceVectors(unittest.TestCase):
                 else:
                     with self.assertRaises(SXPError):
                         reducer.extract_spans(case["source_text"], lambda _: case["spans"])
+
+    def test_hardrail_anti_evasion_vectors(self):
+        for case in self.vectors["hardrail_anti_evasion"]:
+            with self.subTest(case["name"]):
+                if case["kind"] == "deny_domains":
+                    rail = HardRail.deny_domains(case["domains"])
+                else:
+                    rail = HardRail.max_spend(case["max"], case["field"])
+                if case["should_block"]:
+                    with self.assertRaises(SXPError):
+                        evaluate_hard_rails([rail], action="op", args=case["args"], effect=EffectClass.READ, branch_tainted=False, is_preview=False, has_confirm_token=False)
+                else:
+                    evaluate_hard_rails([rail], action="op", args=case["args"], effect=EffectClass.READ, branch_tainted=False, is_preview=False, has_confirm_token=False)
+
+    def test_mcp_annotation_mapping_vectors(self):
+        for case in self.vectors["mcp_annotation_mapping"]:
+            with self.subTest(case["name"]):
+                eff = map_mcp_annotations_to_effect(case["annotations"], default_mutating=case["default_mutating"])
+                self.assertEqual(eff.value, case["expected_effect"])
+
+
+if __name__ == "__main__":
+    unittest.main()

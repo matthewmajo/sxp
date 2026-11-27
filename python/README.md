@@ -1,6 +1,6 @@
 # SXP Python SDK
 
-Zero-dependency Python reference implementation and CLI for **SXP (Scoped Execution Protocol)** v0.5.1.
+Zero-dependency Python reference implementation and CLI for **SXP (Scoped Execution Protocol)** v0.6.0.
 
 ## Install
 

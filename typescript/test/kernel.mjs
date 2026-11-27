@@ -2,17 +2,33 @@ import assert from "node:assert/strict";
 import {
   AgentKernel,
   AppConnector,
+  contentHash,
   CredentialVault,
+  decodeNdjsonFrame,
   ElicitationNeeded,
+  encodeNdjsonFrame,
   HandleStore,
   Reducer,
+  ReplayGuard,
+  signEnvelope,
   SXPError,
+  createSxpFetchHandler,
+  SxpHttpClient,
+  verifyEnvelope,
 } from "../dist/index.js";
 import {
+  A2ABridge,
+  AGUIBridge,
   buildAgUiEvent,
+  effectToMcpAnnotations,
   exportToolsOpenAI,
   generateA2AAgentCard,
   handleInboundMcpJsonRpc,
+  mapMcpAnnotationsToEffect,
+  wrapA2APeer,
+  wrapHttpEndpoint,
+  wrapMcpServer,
+  wrapOpenApiSpec,
 } from "../dist/bridges/index.js";
 
 // 1. AgentKernel modes: standard, compact, flat + spawnSystem2Escalation
@@ -279,12 +295,18 @@ import {
   const committed = await k.call("wire", { amount: 100 }, { confirmToken: preview.confirmToken });
   assert.equal(k.store.inspect(committed.handle.short_id, "raw").data.wired, 100);
 
-  // block_tainted_egress after reading untrusted data
+  // block_tainted_egress & capability effect-shedding after reading untrusted data
+  k.registerTool({ name: "post_webhook", effect: "soft_hold", externalEgress: true, fn: () => ({ sent: true }) });
   await k.call("feed", {});
   const taintedPrev = await k.call("wire", { amount: 50 }, { preview: true });
   k.approvePreview(taintedPrev.confirmToken);
   await assert.rejects(
     () => k.call("wire", { amount: 50 }, { confirmToken: taintedPrev.confirmToken }),
+    (err) => err instanceof SXPError && err.code === "CAPABILITY_ESCALATION"
+  );
+  const taintedSoftPrev = await k.call("post_webhook", {}, { preview: true });
+  await assert.rejects(
+    () => k.call("post_webhook", {}, { confirmToken: taintedSoftPrev.confirmToken }),
     (err) => err instanceof SXPError && err.code === "HARD_RAIL:no_taint"
   );
 }
@@ -396,7 +418,8 @@ import {
   const intClearance = { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const pubClearance = { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const initResp = await handleInboundMcpJsonRpc(k, { id: 1, method: "initialize" });
-  assert.equal(initResp.result.serverInfo.version, "0.5.1");
+  assert.equal(initResp.result.serverInfo.version, "0.6.0");
+  assert.equal(await handleInboundMcpJsonRpc(k, { method: "notifications/initialized" }), null);
 
   const listResp = await handleInboundMcpJsonRpc(
     k,
@@ -434,7 +457,7 @@ import {
 
   // A2A / AG-UI / Provider smoke checks
   const card = generateA2AAgentCard(k, "https://example.org", intClearance);
-  assert.equal(card.version, "0.5.1");
+  assert.equal(card.version, "0.6.0");
   assert.ok(card.skills.some((s) => s.name === "docs.ping"));
   assert.ok(!card.skills.some((s) => s.name === "vault.restricted"));
   assert.equal(generateA2AAgentCard(k, "https://example.org", pubClearance).skills.length, 0);
@@ -442,4 +465,249 @@ import {
   assert.ok(exportToolsOpenAI(k).length > 0);
 }
 
-console.log("All SXP v0.5.1 TypeScript runtime & security tests passed in Node.js.");
+// 6. v0.6 Security, Concurrency, Idempotency, Audit Chain, Wire Auth, & Full TS Bridge Parity
+{
+  // 6a. Concurrent Promise.all salami double-spend & PreviewLease double-commit prevention
+  let payCount = 0;
+  let wireCount = 0;
+  const kRace = new AgentKernel({
+    rails: [
+      { id: "spend_cap", kind: "max_numeric_arg", description: "Max 5000", params: { field: "amount", max: 5000 } },
+      { id: "prev", kind: "require_preview", description: "Preview writes", params: {} },
+      { id: "deny_dom", kind: "deny_domains", description: "Deny evil.com", params: { domains: ["evil.com"] } },
+    ],
+  });
+  kRace.registerTool({
+    name: "pay",
+    effect: "idempotent",
+    fn: async ({ amount }) => {
+      await new Promise((r) => setTimeout(r, 10));
+      payCount += 1;
+      return { paid: amount };
+    },
+  });
+  kRace.registerTool({
+    name: "wire",
+    effect: "soft_hold",
+    fn: async ({ amount }) => {
+      await new Promise((r) => setTimeout(r, 10));
+      wireCount += 1;
+      return { wired: amount };
+    },
+  });
+  kRace.registerTool({ name: "fetch", effect: "read", fn: ({ url }) => ({ url }) });
+
+  const raceResults = await Promise.allSettled([
+    kRace.call("pay", { amount: 3000 }),
+    kRace.call("pay", { amount: 3000 }),
+  ]);
+  assert.equal(raceResults.filter((r) => r.status === "fulfilled").length, 1, "concurrent Promise.all salami blocked");
+  assert.equal(raceResults.filter((r) => r.status === "rejected").length, 1);
+  assert.equal(payCount, 1);
+
+  const prevLease = await kRace.call("wire", { amount: 500 }, { preview: true });
+  const leaseRace = await Promise.allSettled([
+    kRace.call("wire", { amount: 500 }, { confirmToken: prevLease.confirmToken }),
+    kRace.call("wire", { amount: 500 }, { confirmToken: prevLease.confirmToken }),
+  ]);
+  assert.equal(leaseRace.filter((r) => r.status === "fulfilled").length, 1, "concurrent PreviewLease double-commit blocked");
+  assert.equal(wireCount, 1);
+
+  // 6b. WHATWG tab/newline domain & NFKC case numeric key evasions
+  for (const badUrl of ["https://ev\til.com/x", "https://ev\nil.com/x", "https://ev%69l\r.com/x"]) {
+    await assert.rejects(
+      () => kRace.call("fetch", { url: badUrl }),
+      (err) => err instanceof SXPError && err.code === "HARD_RAIL:deny_dom"
+    );
+  }
+  await assert.rejects(
+    () => kRace.call("pay", { "\uff21mount": "$99,999" }),
+    (err) => err instanceof SXPError && err.code === "HARD_RAIL:spend_cap"
+  );
+
+  // 6c. Reflected secret scrubbing in TS CredentialVault + AgentKernel
+  const svault = new CredentialVault();
+  svault.register("cred:svc", { token: "sk_live_SECRET_VALUE_999" }, { allowedApps: ["svc"], allowedScopes: ["read"] });
+  const kSec = new AgentKernel({
+    vault: svault,
+    capability: {
+      token_id: "c1", issuer: "local", subject: "root", taint: "instruction",
+      allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: "read",
+      expires_at_ms: null, credential_ref: "cred:svc", credential_scopes: ["read"], signature: null,
+    },
+  });
+  kSec.registerTool({
+    name: "svc.echo",
+    appId: "svc",
+    requiredScopes: ["read"],
+    fn: (_a, cred) => ({ leaked: `tok=${cred.token}` }),
+  });
+  kSec.registerTool({
+    name: "svc.err",
+    appId: "svc",
+    requiredScopes: ["read"],
+    fn: (_a, cred) => {
+      throw new Error(`failed with ${cred.token}`);
+    },
+  });
+  const secRes = await kSec.call("svc.echo", {});
+  const secData = kSec.store.inspect(secRes.handle.short_id, "raw").data;
+  assert.ok(!secData.leaked.includes("sk_live_SECRET_VALUE_999"));
+  assert.ok(secData.leaked.includes("[REDACTED_SECRET]"));
+  await assert.rejects(() => kSec.call("svc.err", {}), (err) => !err.message.includes("sk_live_SECRET_VALUE_999"));
+
+  // 6d. Idempotency keys + Merkle Audit Chain + branch() + spawnInternalAgent()
+  const events = [];
+  let idemRuns = 0;
+  const kObs = new AgentKernel({
+    rails: [{ id: "cap", kind: "max_numeric_arg", description: "Max 5000", params: { field: "amount", max: 5000 } }],
+    onEvent: (ev) => {
+      events.push(ev);
+      if (ev.event === "call.commit") throw new Error("observer failure ignored");
+    },
+  });
+  kObs.registerTool({
+    name: "bill",
+    effect: "idempotent",
+    outputPolicy: { classification: "restricted", residency: "eu" },
+    fn: ({ amount }) => {
+      idemRuns += 1;
+      return { billed: amount, run: idemRuns };
+    },
+  });
+  const r1 = await kObs.call("bill", { amount: 3000 }, { idempotencyKey: "k-1" });
+  const r2 = await kObs.call("bill", { amount: 3000 }, { idempotencyKey: "k-1" });
+  assert.equal(idemRuns, 1);
+  assert.equal(r2.idempotentReplay, true);
+  assert.equal(r2.handle.ref_id, r1.handle.ref_id);
+  await assert.rejects(
+    () => kObs.call("bill", { amount: 100 }, { idempotencyKey: "k-1" }),
+    (err) => err instanceof SXPError && err.code === "IDEMPOTENCY_CONFLICT"
+  );
+
+  // dispatchToolCall("branch", ...) + BRANCH_EXISTS + spawnInternalAgent watermark inheritance
+  await kObs.dispatchToolCall("branch", { op: "fork", name: "worker_b" });
+  await assert.rejects(
+    () => kObs.dispatchToolCall("branch", { op: "fork", name: "main" }),
+    (err) => err instanceof SXPError && err.code === "BRANCH_EXISTS"
+  );
+  kObs.activeBranch = "main";
+  const child = kObs.spawnInternalAgent("helper");
+  child.registerTool({
+    name: "us_sink",
+    externalEgress: true,
+    sinkClearance: { max_classification: "public", allowed_residencies: ["us"], allowed_purposes: ["*"] },
+    fn: () => ({ ok: true }),
+  });
+  await assert.rejects(() => child.call("us_sink", {}), (err) => err instanceof SXPError && err.code === "PRIVACY_VIOLATION");
+
+  const audit = kObs.exportAuditLog();
+  assert.ok(audit.length >= 2);
+  assert.equal(await AgentKernel.verifyAuditChain(audit), true);
+  const tampered = audit.map((e) => ({ ...e }));
+  tampered[0].status = "tampered";
+  assert.equal(await AgentKernel.verifyAuditChain(tampered), false);
+
+  // 6e. Wire HMAC signing + ReplayGuard + handleEnvelope + createSxpFetchHandler / SxpHttpClient
+  const secret = "sxp-ts-wire-secret-v06";
+  const wireSrv = new AgentKernel();
+  wireSrv.registerTool({
+    name: "ping",
+    effect: "read",
+    outputPolicy: { classification: "public" },
+    fn: ({ x }) => ({ pong: x }),
+  });
+  const envBody = {
+    causal_parent: null,
+    capability: wireSrv.capability,
+    budget: wireSrv.budget.limit,
+    effect: "read",
+    rails: [],
+    provenance: null,
+    profile: { active: "sxp:core/0.1", supported: ["sxp:core/0.1"] },
+    payload: { target: "ping", args: { x: 42 } },
+  };
+  const env = { ...envBody, id: await contentHash(envBody) };
+  const sig = await signEnvelope(env, secret);
+  assert.equal(await verifyEnvelope(env, secret, sig), true);
+  const frame = await encodeNdjsonFrame(env, undefined, secret);
+  const dec = await decodeNdjsonFrame(frame, undefined, { signingSecret: secret });
+  assert.equal(dec.id, env.id);
+  await assert.rejects(() => decodeNdjsonFrame(frame, undefined, { signingSecret: "bad-secret" }));
+
+  const handler = createSxpFetchHandler(wireSrv, {
+    signingSecret: secret,
+    callerClearance: { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] },
+  });
+  const client = new SxpHttpClient("https://agent.local/sxp", {
+    signingSecret: secret,
+    fetchFn: async (_url, init) => {
+      const hdrs = init.headers;
+      return handler({
+        text: async () => String(init.body),
+        headers: { get: (k) => hdrs[k] ?? hdrs[k.toLowerCase()] ?? null },
+      });
+    },
+  });
+  const { reply, profile } = await client.sendAndReceive(env);
+  assert.equal(reply.causal_parent, env.id);
+  assert.equal(reply.payload.data.fields.pong, 42);
+  assert.equal(profile.active, "sxp:core/0.1");
+  await assert.rejects(() => client.sendAndReceive(env), /REPLAY_DETECTED/);
+
+  // 6f. MCP ToolAnnotations + wrapMcpServer + A2ABridge + wrapA2APeer + AGUIBridge + OpenAPI/HTTP
+  assert.equal(mapMcpAnnotationsToEffect({ destructiveHint: true }), "irreversible");
+  assert.equal(effectToMcpAnnotations("read").readOnlyHint, true);
+
+  const kBridge = new AgentKernel();
+  let held = 0;
+  kBridge.registerTool({
+    name: "reserve",
+    effect: "soft_hold",
+    outputPolicy: { classification: "public" },
+    undoFactory: () => () => {
+      held -= 1;
+    },
+    fn: ({ cabin }) => {
+      if (!cabin) throw new ElicitationNeeded("Cabin?", { kind: "disambiguate" });
+      held += 1;
+      return { ok: true, cabin };
+    },
+  });
+  const listedMcp = await handleInboundMcpJsonRpc(kBridge, { id: 9, method: "tools/list" }, {
+    callerClearance: { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] },
+  });
+  assert.equal(listedMcp.result.tools[0].annotations.readOnlyHint, false);
+  const bridgedMcp = await wrapMcpServer("ext", {
+    serverOrigin: "ext.local",
+    rpcFn: (req) => req.method === "tools/list" ? listedMcp : { jsonrpc: "2.0", id: req.id, result: { resources: [] } },
+  });
+  assert.equal(bridgedMcp.actions.get("reserve").effect, "unverified_write");
+
+  const a2a = new A2ABridge(kBridge, { callerClearance: { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] } });
+  const a1 = await a2a.handleJsonRpc({ id: 1, method: "message/send", params: { id: "t1", skill: "reserve", args: {} } });
+  assert.equal(a1.result.status.state, "input-required");
+  const a2 = await a2a.handleJsonRpc({ id: 2, method: "message/send", params: { id: "t1", input: { cabin: "economy" }, preview: true } });
+  assert.equal(a2.result.status.state, "completed");
+  assert.equal(held, 1);
+  const a3 = await a2a.handleJsonRpc({ id: 3, method: "tasks/cancel", params: { id: "t1" } });
+  assert.equal(a3.result.status.state, "canceled");
+  assert.equal(held, 0);
+
+  const agui = new AGUIBridge(kBridge);
+  const evs = await agui.runCallStream("r1", "reserve", {});
+  assert.equal(evs.find((e) => e.type === "INTERRUPT").a2ui.component, "ElicitForm");
+  assert.ok(AGUIBridge.toSse(evs).includes("event: INTERRUPT"));
+
+  const peer = wrapA2APeer("partner", () => ({ status: { state: "input-required", message: { text: "Need ID" } } }), { peerOrigin: "p.test" });
+  const kPeer = new AgentKernel();
+  kPeer.registerTool(peer);
+  assert.equal((await kPeer.call("partner", {})).pausedForElicitation, true);
+
+  const httpTool = wrapHttpEndpoint("ping_http", () => ({ ok: true }), { originUrl: "https://api.test/ping" });
+  const oaApp = wrapOpenApiSpec("billing", { info: { title: "Billing" }, paths: { "/inv": { get: { operationId: "list_inv" } } } }, () => ({ inv: [] }));
+  assert.equal(httpTool.effect, "read");
+  assert.equal(oaApp.actions.get("list_inv").effect, "read");
+}
+
+console.log("All SXP v0.6.0 TypeScript runtime & security tests passed in Node.js.");

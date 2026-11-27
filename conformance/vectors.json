@@ -1,5 +1,5 @@
 {
-  "spec_version": "0.5",
+  "spec_version": "0.6",
   "canonical_hashing": [
     {
       "name": "nested_unicode_key_sorting",
@@ -543,6 +543,71 @@
         ]
       },
       "should_succeed": false
+    }
+  ],
+  "hardrail_anti_evasion": [
+    {
+      "name": "block_tab_obfuscated_domain",
+      "kind": "deny_domains",
+      "domains": ["evil.com"],
+      "args": {"url": "https://ev\til.com/exfil"},
+      "should_block": true
+    },
+    {
+      "name": "block_newline_and_percent_domain",
+      "kind": "deny_domains",
+      "domains": ["evil.com"],
+      "args": {"url": "https://ev%69l\n.com/exfil"},
+      "should_block": true
+    },
+    {
+      "name": "block_fullwidth_nfkc_domain",
+      "kind": "deny_domains",
+      "domains": ["evil.com"],
+      "args": {"url": "https://\uff45\uff56\uff49\uff4c.\uff43\uff4f\uff4d/x"},
+      "should_block": true
+    },
+    {
+      "name": "block_nfkc_case_numeric_key_evasion",
+      "kind": "max_numeric_arg",
+      "field": "amount",
+      "max": 5000,
+      "args": {"\uff21mount": "$99,999"},
+      "should_block": true
+    },
+    {
+      "name": "allow_safe_domain_and_amount",
+      "kind": "max_numeric_arg",
+      "field": "amount",
+      "max": 5000,
+      "args": {"amount": 2500},
+      "should_block": false
+    }
+  ],
+  "mcp_annotation_mapping": [
+    {
+      "name": "readonly_maps_to_read",
+      "annotations": {"readOnlyHint": true, "destructiveHint": false},
+      "default_mutating": true,
+      "expected_effect": "read"
+    },
+    {
+      "name": "destructive_maps_to_irreversible",
+      "annotations": {"readOnlyHint": false, "destructiveHint": true},
+      "default_mutating": false,
+      "expected_effect": "irreversible"
+    },
+    {
+      "name": "idempotent_maps_to_idempotent",
+      "annotations": {"readOnlyHint": false, "idempotentHint": true},
+      "default_mutating": false,
+      "expected_effect": "idempotent"
+    },
+    {
+      "name": "non_readonly_maps_to_unverified_write",
+      "annotations": {"readOnlyHint": false},
+      "default_mutating": false,
+      "expected_effect": "unverified_write"
     }
   ]
 }

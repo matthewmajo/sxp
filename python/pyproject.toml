@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sxp"
-version = "0.5.1"
+version = "0.6.0"
 description = "SXP (Scoped Execution Protocol) — Thin-waist, zero-dependency protocol unifying Agent-to-App (MCP superset), Agent-to-Agent (A2A), and AG-UI with orthogonal privacy and high efficiency."
 readme = "README.md"
 requires-python = ">=3.10"

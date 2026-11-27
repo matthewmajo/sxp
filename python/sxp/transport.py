@@ -1,17 +1,60 @@
-"""Transport-agnostic NDJSON & bounded zlib-compressed wire framing, stdio pipes, and HTTP."""
+"""Transport-agnostic NDJSON & bounded zlib-compressed wire framing, stdio pipes, ReplayGuard, HMAC auth, and HTTP."""
 from __future__ import annotations
+from collections import OrderedDict
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sys
-from typing import Any, Dict, IO, Iterator, List, Optional
+import threading
+from typing import Any, Callable, Dict, IO, Iterator, List, Optional
 import urllib.parse
 import urllib.request
 import zlib
-from .canonical import canonical_json, content_hash
+from .canonical import canonical_bytes, canonical_json, content_hash
+from .privacy import Clearance
 from .realtime import CORE_PROFILE, negotiate_0rtt_profile
-from .types import CoreEnvelope, ProfileDescriptor
+from .types import CoreEnvelope, ProfileDescriptor, now_ms
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap prevents decompression / line OOM bombs
 MAX_RAILS_CACHE_ENTRIES = 256
+
+
+class ReplayGuard:
+    """Bounded replay protection cache tracking seen CoreEnvelope IDs with TTL eviction."""
+
+    def __init__(self, *, max_entries: int = 4096, ttl_ms: int = 300_000) -> None:
+        self.max_entries = max_entries
+        self.ttl_ms = ttl_ms
+        self._seen: OrderedDict[str, int] = OrderedDict()
+
+    def check_and_record(self, envelope_id: str, *, current_ms: Optional[int] = None) -> None:
+        t = now_ms() if current_ms is None else current_ms
+        cutoff = t - self.ttl_ms
+        while self._seen:
+            oldest_id, oldest_ts = next(iter(self._seen.items()))
+            if oldest_ts >= cutoff:
+                break
+            self._seen.popitem(last=False)
+        if envelope_id in self._seen:
+            raise ValueError(f"REPLAY_DETECTED: Duplicate envelope id {envelope_id}")
+        self._seen[envelope_id] = t
+        while len(self._seen) > self.max_entries:
+            self._seen.popitem(last=False)
+
+
+def sign_envelope(envelope: CoreEnvelope, secret: bytes) -> str:
+    """Compute HMAC-SHA256 authentication tag over the full canonical CoreEnvelope body."""
+    sig = hmac.new(secret, canonical_bytes(envelope.body_dict()), hashlib.sha256).hexdigest()
+    return f"hmac-sha256:{sig}"
+
+
+def verify_envelope(envelope: CoreEnvelope, secret: bytes, signature: str) -> bool:
+    """Constant-time verification of an envelope HMAC-SHA256 authentication tag."""
+    if not signature or not signature.startswith("hmac-sha256:"):
+        return False
+    expected = hmac.new(secret, canonical_bytes(envelope.body_dict()), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature.split(":", 1)[1])
 
 
 def _decompress_bounded(data: bytes, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
@@ -35,8 +78,12 @@ def encode_ndjson_frame(
     envelope: CoreEnvelope,
     *,
     rails_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    signing_secret: Optional[bytes] = None,
 ) -> bytes:
     data = envelope.to_dict()
+    if signing_secret is not None:
+        data = dict(data)
+        data["$sig"] = sign_envelope(envelope, signing_secret)
     if rails_cache is not None and data.get("rails"):
         rh = content_hash(data["rails"])
         if rh in rails_cache:
@@ -52,12 +99,15 @@ def decode_ndjson_frame(
     *,
     rails_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     max_frame_bytes: int = MAX_FRAME_BYTES,
+    signing_secret: Optional[bytes] = None,
+    verify_fn: Optional[Callable[[CoreEnvelope, str], bool]] = None,
 ) -> CoreEnvelope:
     raw_len = len(line) if isinstance(line, bytes) else len(line.encode("utf-8"))
     if raw_len > max_frame_bytes:
         raise ValueError(f"NDJSON frame exceeds max size ({max_frame_bytes} bytes).")
     text = line.decode("utf-8") if isinstance(line, bytes) else line
     data = json.loads(text.strip())
+    wire_sig = data.pop("$sig", None)
     rails = data.get("rails")
     used_ref = False
     if rails_cache is not None and isinstance(rails, list) and len(rails) == 1 and isinstance(rails[0], dict) and "$rails_ref" in rails[0]:
@@ -73,7 +123,14 @@ def decode_ndjson_frame(
         raise ValueError(f"Envelope integrity error: declared id {env.id} != computed {expected_id}")
     env.id = expected_id
 
-    # Populate rails_cache ONLY after envelope integrity passes, and keep cache strictly bounded
+    if signing_secret is not None:
+        if not isinstance(wire_sig, str) or not verify_envelope(env, signing_secret, wire_sig):
+            raise ValueError("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed HMAC verification.")
+    if verify_fn is not None:
+        if not isinstance(wire_sig, str) or not verify_fn(env, wire_sig):
+            raise ValueError("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed verifier check.")
+
+    # Populate rails_cache ONLY after envelope integrity & signature pass, keeping cache bounded
     if rails_cache is not None and not used_ref and isinstance(env.rails, list) and env.rails and len(rails_cache) < MAX_RAILS_CACHE_ENTRIES:
         rails_cache[content_hash(env.rails)] = env.rails
     return env
@@ -84,8 +141,9 @@ def encode_batch(
     *,
     compress: bool = True,
     rails_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    signing_secret: Optional[bytes] = None,
 ) -> bytes:
-    raw = b"".join(encode_ndjson_frame(e, rails_cache=rails_cache) for e in envelopes)
+    raw = b"".join(encode_ndjson_frame(e, rails_cache=rails_cache, signing_secret=signing_secret) for e in envelopes)
     return zlib.compress(raw, level=6) if compress else raw
 
 
@@ -95,11 +153,17 @@ def decode_batch(
     compressed: bool = True,
     rails_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     max_bytes: int = MAX_FRAME_BYTES,
+    signing_secret: Optional[bytes] = None,
+    verify_fn: Optional[Callable[[CoreEnvelope, str], bool]] = None,
 ) -> List[CoreEnvelope]:
     if not compressed and len(payload) > max_bytes:
         raise ValueError(f"Batch payload exceeds max limit ({max_bytes} bytes).")
     raw = _decompress_bounded(payload, max_bytes=max_bytes) if compressed else payload
-    return [decode_ndjson_frame(line, rails_cache=rails_cache, max_frame_bytes=max_bytes) for line in raw.splitlines() if line.strip()]
+    return [
+        decode_ndjson_frame(line, rails_cache=rails_cache, max_frame_bytes=max_bytes, signing_secret=signing_secret, verify_fn=verify_fn)
+        for line in raw.splitlines()
+        if line.strip()
+    ]
 
 
 class StdioTransport:
@@ -107,15 +171,15 @@ class StdioTransport:
         self.reader = reader if reader is not None else sys.stdin.buffer
         self.writer = writer if writer is not None else sys.stdout.buffer
 
-    def send(self, envelope: CoreEnvelope) -> None:
-        self.writer.write(encode_ndjson_frame(envelope))
+    def send(self, envelope: CoreEnvelope, *, signing_secret: Optional[bytes] = None) -> None:
+        self.writer.write(encode_ndjson_frame(envelope, signing_secret=signing_secret))
         self.writer.flush()
 
-    def receive_all(self) -> Iterator[CoreEnvelope]:
+    def receive_all(self, *, signing_secret: Optional[bytes] = None) -> Iterator[CoreEnvelope]:
         for raw_line in self.reader:
             if not raw_line.strip():
                 continue
-            yield decode_ndjson_frame(raw_line)
+            yield decode_ndjson_frame(raw_line, signing_secret=signing_secret)
 
 
 class HttpTransport:
@@ -127,6 +191,7 @@ class HttpTransport:
         compress: bool = True,
         timeout_s: float = 15.0,
         max_response_bytes: int = MAX_FRAME_BYTES,
+        signing_secret: Optional[bytes] = None,
     ) -> None:
         _validate_http_url(endpoint_url)
         self.endpoint_url = endpoint_url
@@ -134,15 +199,18 @@ class HttpTransport:
         self.compress = compress
         self.timeout_s = timeout_s
         self.max_response_bytes = max_response_bytes
+        self.signing_secret = signing_secret
         self._rails_cache: Dict[str, List[Dict[str, Any]]] = {}
 
     def send_and_receive(self, envelope: CoreEnvelope) -> tuple[CoreEnvelope, ProfileDescriptor]:
-        raw = encode_ndjson_frame(envelope, rails_cache=self._rails_cache)
+        raw = encode_ndjson_frame(envelope, rails_cache=self._rails_cache, signing_secret=self.signing_secret)
         headers = {
             "Content-Type": "application/x-sxp-ndjson+json",
             "X-SXP-Profiles": ",".join(self.supported_profiles),
             "Accept-Encoding": "deflate",
         }
+        if self.signing_secret is not None:
+            headers["X-SXP-Signature"] = sign_envelope(envelope, self.signing_secret)
         body = raw
         if self.compress and len(raw) >= 192:
             z = zlib.compress(raw, level=6)
@@ -159,5 +227,106 @@ class HttpTransport:
                 resp_raw = _decompress_bounded(resp_raw, max_bytes=self.max_response_bytes)
             remote_hdr = resp.headers.get("X-SXP-Profiles", CORE_PROFILE)
             remote_profiles = [p.strip() for p in remote_hdr.split(",") if p.strip()]
-            reply = decode_ndjson_frame(resp_raw, rails_cache=self._rails_cache, max_frame_bytes=self.max_response_bytes)
+            reply = decode_ndjson_frame(
+                resp_raw,
+                rails_cache=self._rails_cache,
+                max_frame_bytes=self.max_response_bytes,
+                signing_secret=self.signing_secret,
+            )
             return reply, negotiate_0rtt_profile(self.supported_profiles, remote_profiles)
+
+
+class SXPHttpServer:
+    """Zero-dependency HTTP server speaking native SXP NDJSON + deflate + X-SXP-Profiles + HMAC + ReplayGuard."""
+
+    def __init__(
+        self,
+        kernel: Any,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        signing_secret: Optional[bytes] = None,
+        replay_guard: Optional[ReplayGuard] = None,
+        caller_clearance: Optional[Clearance] = None,
+        max_frame_bytes: int = MAX_FRAME_BYTES,
+    ) -> None:
+        self.kernel = kernel
+        self.signing_secret = signing_secret
+        self.replay_guard = replay_guard or ReplayGuard()
+        self.caller_clearance = caller_clearance
+        self.max_frame_bytes = max_frame_bytes
+        self._rails_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > parent.max_frame_bytes:
+                        self.send_error(413, "Payload too large or empty")
+                        return
+                    raw = self.rfile.read(length)
+                    if self.headers.get("Content-Encoding") == "deflate":
+                        raw = _decompress_bounded(raw, max_bytes=parent.max_frame_bytes)
+                    with parent._lock:
+                        reply = parent.kernel.handle_envelope(
+                            raw,
+                            signing_secret=parent.signing_secret,
+                            replay_guard=parent.replay_guard,
+                            caller_clearance=parent.caller_clearance,
+                            rails_cache=parent._rails_cache,
+                        )
+                        out_raw = encode_ndjson_frame(reply, rails_cache=parent._rails_cache, signing_secret=parent.signing_secret)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-sxp-ndjson+json")
+                    self.send_header("X-SXP-Profiles", ",".join(parent.kernel.supported_profiles))
+                    accept_enc = self.headers.get("Accept-Encoding", "")
+                    if "deflate" in accept_enc and len(out_raw) >= 192:
+                        z = zlib.compress(out_raw, level=6)
+                        if len(z) < len(out_raw):
+                            out_raw = z
+                            self.send_header("Content-Encoding", "deflate")
+                    self.send_header("Content-Length", str(len(out_raw)))
+                    self.end_headers()
+                    self.wfile.write(out_raw)
+                except ValueError as exc:
+                    msg = str(exc).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+                except Exception as exc:
+                    msg = str(exc).encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+
+        self._httpd = ThreadingHTTPServer((host, port), _Handler)
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def url(self) -> str:
+        host, port = self._httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def start_background(self) -> str:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+            self._thread.start()
+        return self.url
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+    def __enter__(self) -> "SXPHttpServer":
+        self.start_background()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()

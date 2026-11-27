@@ -114,4 +114,52 @@ for (const c of vectors.extractive_span_grounding) {
   }
 }
 
-console.log("All SXP v0.5 conformance vectors passed in Node.js.");
+function canonDomainText(obj) {
+  if (typeof obj === "string") {
+    let s = obj;
+    for (let i = 0; i < 3; i++) { try { const u = decodeURIComponent(s); if (u === s) break; s = u; } catch { break; } }
+    return s.normalize("NFKC").replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]/g, "").toLowerCase();
+  }
+  if (Array.isArray(obj)) return obj.map(canonDomainText).join(" ");
+  if (obj !== null && typeof obj === "object") return Object.entries(obj).map(([k, v]) => `${canonDomainText(k)} ${canonDomainText(v)}`).join(" ");
+  return "";
+}
+function findNumericKeys(obj, key) {
+  if (obj === null || typeof obj !== "object") return [];
+  if (Array.isArray(obj)) return obj.flatMap((x) => findNumericKeys(x, key));
+  const tk = key.normalize("NFKC").toLowerCase();
+  const out = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.normalize("NFKC").toLowerCase() === tk) out.push(v);
+    if (v !== null && typeof v === "object") out.push(...findNumericKeys(v, key));
+  }
+  return out;
+}
+for (const c of vectors.hardrail_anti_evasion) {
+  let blocked = false;
+  if (c.kind === "deny_domains") {
+    const txt = canonDomainText(c.args);
+    blocked = c.domains.some((d) => txt.includes(d.normalize("NFKC").toLowerCase()));
+  } else if (c.kind === "max_numeric_arg") {
+    for (const rv of findNumericKeys(c.args, c.field)) {
+      const n = typeof rv === "number" ? rv : Number(String(rv).normalize("NFKC").replace(/[,$\s£€_]/g, ""));
+      if (!Number.isFinite(n) || n > c.max || n < 0) blocked = true;
+    }
+  }
+  assert.equal(blocked, c.should_block, c.name);
+}
+
+function mapMcpAnnotations(ann, defMut) {
+  if (ann && typeof ann === "object") {
+    if (ann.readOnlyHint === true) return "read";
+    if (ann.destructiveHint === true) return "irreversible";
+    if (ann.idempotentHint === true) return "idempotent";
+    if (ann.readOnlyHint === false) return "unverified_write";
+  }
+  return defMut ? "unverified_write" : "read";
+}
+for (const c of vectors.mcp_annotation_mapping) {
+  assert.equal(mapMcpAnnotations(c.annotations, c.default_mutating), c.expected_effect, c.name);
+}
+
+console.log("All SXP v0.6 conformance vectors passed in Node.js.");

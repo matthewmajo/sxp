@@ -2,12 +2,72 @@ import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, mergePolicyWatermark, Reducer } from "./privacy.js";
 import { HandleStore } from "./store.js";
-import { CORE_PROFILE } from "./transport.js";
+import { CORE_PROFILE, decodeNdjsonFrame, ReplayGuard } from "./transport.js";
 import {
   EFFECT_RANK, SXPError, TAINT_RANK,
-  type BudgetLimit, type CapabilityToken, type Clearance, type DataPolicy,
+  type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
   type EffectClass, type ElicitationRequest, type HardRail, type ProjectionMode, type RefHandle,
 } from "./types.js";
+
+const GENESIS_AUDIT_HASH = `sha256:${"0".repeat(64)}`;
+
+export interface AuditEntry {
+  seq: number;
+  ts_ms: number;
+  event: string;
+  branch: string;
+  target: string | null;
+  effect: string | null;
+  status: string;
+  ref_id: string | null;
+  details?: Record<string, unknown>;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export class CausalDAG {
+  readonly branches = new Map<string, string | null>([["main", null]]);
+  readonly branchTaint = new Map<string, boolean>([["main", false]]);
+  private readonly children = new Map<string, string[]>();
+  private seq = 0;
+
+  append(branch: string, _kind: string, _summary: string, opts?: { tainted?: boolean; extraParents?: string[] }): string {
+    const parents: string[] = [];
+    const head = this.branches.get(branch) ?? null;
+    if (head) parents.push(head);
+    for (const p of opts?.extraParents ?? []) {
+      if (!parents.includes(p)) parents.push(p);
+    }
+    const effTaint = Boolean(opts?.tainted) || Boolean(this.branchTaint.get(branch));
+    this.seq += 1;
+    const nodeId = `n${this.seq}`;
+    for (const p of parents) {
+      const list = this.children.get(p) ?? [];
+      list.push(nodeId);
+      this.children.set(p, list);
+    }
+    this.branches.set(branch, nodeId);
+    this.branchTaint.set(branch, effTaint);
+    return nodeId;
+  }
+
+  fork(fromBranch: string, newBranch: string, reason = ""): string {
+    if (!this.branches.has(fromBranch)) throw new SXPError("UNKNOWN_BRANCH", `Unknown branch '${fromBranch}'.`);
+    this.branches.set(newBranch, this.branches.get(fromBranch) ?? null);
+    this.branchTaint.set(newBranch, this.branchTaint.get(fromBranch) ?? false);
+    return this.append(newBranch, "fork", reason || `Forked ${newBranch} from ${fromBranch}`);
+  }
+
+  merge(sourceBranch: string, targetBranch: string, summary = ""): string {
+    const srcHead = this.branches.get(sourceBranch);
+    if (!srcHead) throw new SXPError("UNKNOWN_BRANCH", `Branch '${sourceBranch}' has no commits to merge.`);
+    const srcTainted = this.branchTaint.get(sourceBranch) ?? false;
+    return this.append(targetBranch, "merge", summary || `Merged ${sourceBranch} into ${targetBranch}`, {
+      tainted: srcTainted,
+      extraParents: [srcHead],
+    });
+  }
+}
 
 export function flattenToolName(targetName: string): string {
   return targetName.replace(/\./g, "__").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
@@ -99,6 +159,7 @@ export interface TargetConfig {
   fn: (args: Record<string, unknown>, credential?: unknown) => unknown | Promise<unknown>;
   effect?: EffectClass;
   untrusted?: boolean;
+  externalEgress?: boolean;
   description?: string;
   inputSchema?: Record<string, unknown>;
   appId?: string;
@@ -111,7 +172,19 @@ export interface TargetConfig {
   stateSnapshot?: (args: Record<string, unknown>) => unknown;
 }
 
+export interface CallResult {
+  preview: boolean;
+  pausedForHuman?: boolean;
+  pausedForElicitation?: boolean;
+  elicitation?: ElicitationRequest;
+  handle: RefHandle | null;
+  confirmToken?: string;
+  compensateHandle?: string;
+  idempotentReplay?: boolean;
+}
+
 export class AgentKernel {
+  readonly agentId: string;
   readonly store: HandleStore;
   readonly budget: BudgetAccount;
   readonly rails: HardRail[];
@@ -122,23 +195,35 @@ export class AgentKernel {
   readonly includeOrientation: boolean;
   readonly autoCommitWithinRails: boolean;
   readonly supportedProfiles = [CORE_PROFILE];
-  capability: CapabilityToken;
-  private targets = new Map<string, TargetConfig>();
+  readonly dag: CausalDAG;
+  readonly prompts = new Map<string, { name: string; template: string; description: string; arguments: Array<Record<string, unknown>> }>();
+  activeBranch = "main";
+  onEvent?: (entry: AuditEntry) => void;
+  private readonly maxAuditEntries: number;
+  private readonly branchCapabilities = new Map<string, CapabilityToken>();
+  private readonly branchPolicies = new Map<string, DataPolicy>();
+  readonly targets = new Map<string, TargetConfig>();
   private flatToTarget = new Map<string, string>();
-  private appCatalogs = new Map<string, RefHandle>();
-  private resourceIndex = new Map<string, AppConnector>();
+  readonly apps = new Map<string, AppConnector>();
+  readonly appCatalogs = new Map<string, RefHandle>();
+  readonly resourceIndex = new Map<string, AppConnector>();
   private resourceLeases = new Map<string, { uri: string; expectedHash: string; active: boolean }>();
   private elicitations = new Map<string, ElicitationRequest>();
-  private leases = new Map<string, { action: string; argsHash: string; stateHash: string; expiresAtMs: number; requiresHuman: boolean; humanApproved: boolean }>();
+  private leases = new Map<string, { action: string; argsHash: string; stateHash: string; expiresAtMs: number; requiresHuman: boolean; humanApproved: boolean; consumed: boolean; boundSubject: string; boundBranch: string }>();
+  private inFlightLeases = new Set<string>();
   private compensations: Array<{ handleId: string; undo: () => void; done: boolean }> = [];
-  private branchTainted = false;
-  private branchPolicy: DataPolicy = { classification: "public" };
   private pendingHandles: RefHandle[] = [];
   private pendingWarnings: string[] = [];
   private railTotals: Map<string, number>;
   private cachedPrefix: string | null = null;
+  private auditLog: AuditEntry[] = [];
+  private auditSeq = 0;
+  private auditPrevHash = GENESIS_AUDIT_HASH;
+  private idempotencyCache = new Map<string, { argsHash: string; result: CallResult }>();
+  private idempotencyInFlight = new Set<string>();
 
   constructor(opts?: {
+    agentId?: string;
     mode?: ProjectionMode;
     budget?: BudgetLimit;
     rails?: HardRail[];
@@ -147,33 +232,116 @@ export class AgentKernel {
     substrateClearance?: Clearance;
     store?: HandleStore;
     railTotals?: Map<string, number>;
+    dag?: CausalDAG;
     maxStoreBytes?: number;
     maxStoreItems?: number;
     inlineMaxBytes?: number;
     includeOrientation?: boolean;
     autoCommitWithinRails?: boolean;
+    onEvent?: (entry: AuditEntry) => void;
+    maxAuditEntries?: number;
   }) {
+    this.agentId = opts?.agentId ?? "root-agent";
     this.mode = opts?.mode ?? "standard";
     this.inlineMaxBytes = opts?.inlineMaxBytes ?? (this.mode === "flat" ? 512 : 0);
     this.includeOrientation = opts?.includeOrientation ?? (this.mode === "standard");
     this.autoCommitWithinRails = opts?.autoCommitWithinRails ?? (this.mode === "flat");
     this.store = opts?.store ?? new HandleStore({ maxBytes: opts?.maxStoreBytes, maxItems: opts?.maxStoreItems });
     this.railTotals = opts?.railTotals ?? new Map<string, number>();
+    this.dag = opts?.dag ?? new CausalDAG();
     this.budget = new BudgetAccount(opts?.budget ?? { wall_ms: 60_000, tokens: 32_000, depth: 6 });
     this.rails = opts?.rails ? [...opts.rails] : [];
     this.vault = opts?.vault ?? new CredentialVault();
     this.substrateClearance = opts?.substrateClearance ?? DEFAULT_CLEARANCE;
-    this.capability = opts?.capability ?? {
-      token_id: "cap_root", issuer: "local", subject: "root-agent", taint: "instruction",
+    this.onEvent = opts?.onEvent;
+    this.maxAuditEntries = opts?.maxAuditEntries ?? 10_000;
+    const rootCap: CapabilityToken = opts?.capability ?? {
+      token_id: "cap_root", issuer: "local", subject: this.agentId, taint: "instruction",
       allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: "irreversible",
       expires_at_ms: null, credential_ref: null, credential_scopes: [], clearance: DEFAULT_CLEARANCE, signature: null,
     };
+    this.branchCapabilities.set("main", rootCap);
+    this.branchPolicies.set("main", { classification: "public" });
+  }
+
+  get capability(): CapabilityToken {
+    return this.branchCapabilities.get(this.activeBranch)!;
+  }
+
+  set capability(cap: CapabilityToken) {
+    this.branchCapabilities.set(this.activeBranch, cap);
+  }
+
+  private get branchTainted(): boolean {
+    return Boolean(this.dag.branchTaint.get(this.activeBranch)) || this.capability.taint === "untrusted_data";
+  }
+
+  private get branchPolicy(): DataPolicy {
+    return this.branchPolicies.get(this.activeBranch) ?? { classification: "public" };
+  }
+
+  private set branchPolicy(p: DataPolicy) {
+    this.branchPolicies.set(this.activeBranch, p);
+  }
+
+  private async recordAudit(
+    event: string,
+    opts?: { branch?: string; target?: string | null; effect?: string | null; status?: string; refId?: string | null; details?: Record<string, unknown> }
+  ): Promise<AuditEntry> {
+    this.auditSeq += 1;
+    const body: Record<string, unknown> = {
+      seq: this.auditSeq,
+      ts_ms: Date.now(),
+      event,
+      branch: opts?.branch ?? this.activeBranch,
+      target: opts?.target ?? null,
+      effect: opts?.effect ?? null,
+      status: opts?.status ?? "ok",
+      ref_id: opts?.refId ?? null,
+      prev_hash: this.auditPrevHash,
+    };
+    if (opts?.details !== undefined) body.details = opts.details;
+    const entryHash = await contentHash(body);
+    const entry: AuditEntry = { ...(body as Omit<AuditEntry, "entry_hash">), entry_hash: entryHash };
+    this.auditPrevHash = entryHash;
+    this.auditLog.push(entry);
+    if (this.maxAuditEntries > 0 && this.auditLog.length > this.maxAuditEntries) {
+      this.auditLog.splice(0, this.auditLog.length - this.maxAuditEntries);
+    }
+    if (this.onEvent) {
+      try { this.onEvent({ ...entry }); } catch { /* ignore observer failures */ }
+    }
+    return entry;
+  }
+
+  exportAuditLog(): AuditEntry[] {
+    return this.auditLog.map((e) => ({ ...e }));
+  }
+
+  static async verifyAuditChain(entries: AuditEntry[]): Promise<boolean> {
+    if (entries.length === 0) return true;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry.entry_hash || !entry.prev_hash) return false;
+      if (i === 0) {
+        if (entry.seq === 1 && entry.prev_hash !== GENESIS_AUDIT_HASH) return false;
+      } else if (entry.prev_hash !== entries[i - 1].entry_hash) {
+        return false;
+      }
+      const { entry_hash: _ignored, ...body } = entry;
+      if ((await contentHash(body)) !== entry.entry_hash) return false;
+    }
+    return true;
   }
 
   registerTool(cfg: TargetConfig): void {
     this.targets.set(cfg.name, { effect: "read", untrusted: false, ...cfg });
     this.flatToTarget.set(flattenToolName(cfg.name), cfg.name);
     this.cachedPrefix = null;
+  }
+
+  registerPrompt(name: string, template: string, opts?: { description?: string; arguments?: Array<Record<string, unknown>> }): void {
+    this.prompts.set(name, { name, template, description: opts?.description ?? "", arguments: opts?.arguments ?? [] });
   }
 
   listPublicApps(clearance: Clearance): string[] {
@@ -183,13 +351,14 @@ export class AgentKernel {
       .map(([, ref]) => `[${ref.short_id}] ${ref.l0_summary}`);
   }
 
-  listPublicTools(clearance: Clearance): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> {
+  listPublicTools(clearance: Clearance): Array<{ name: string; description: string; inputSchema: Record<string, unknown>; effect: EffectClass }> {
     return [...this.targets.values()]
       .filter((t) => canAccessPolicy(clearance, t.outputPolicy ?? DEFAULT_POLICY))
-      .map((t) => ({ name: t.name, description: t.description ?? "", inputSchema: t.inputSchema ?? { type: "object" } }));
+      .map((t) => ({ name: t.name, description: t.description ?? "", inputSchema: t.inputSchema ?? { type: "object" }, effect: t.effect ?? "read" }));
   }
 
   async connectApp(connector: AppConnector): Promise<RefHandle> {
+    this.apps.set(connector.appId, connector);
     const catalogHandle = await this.store.put(connector.manifestL2(), {
       label: `app:${connector.appId}`, taint: "trusted_data", policy: { classification: "public" },
       senderL0Hint: connector.l0CatalogSummary(), l1Override: connector.manifestL1(),
@@ -229,6 +398,7 @@ export class AgentKernel {
     if ((await contentHash(newValue)) !== lease.expectedHash) {
       lease.active = false;
       this.pendingWarnings.push(`Live resource '${uri}' changed; dependent assumptions invalidated.`);
+      await this.recordAudit("resource.changed", { target: uri, status: "invalidated" });
       return true;
     }
     return false;
@@ -236,8 +406,20 @@ export class AgentKernel {
 
   approvePreview(confirmToken: string): void {
     const lease = this.leases.get(confirmToken);
-    if (!lease) throw new SXPError("STATE_DRIFT", "Unknown confirmToken.");
+    if (!lease || lease.consumed) throw new SXPError("STATE_DRIFT", "Unknown or consumed confirmToken.");
     lease.humanApproved = true;
+  }
+
+  rollbackHandle(handleId: string): boolean {
+    for (let i = this.compensations.length - 1; i >= 0; i--) {
+      const c = this.compensations[i];
+      if (c.handleId === handleId && !c.done) {
+        c.undo();
+        c.done = true;
+        return true;
+      }
+    }
+    return false;
   }
 
   rollbackAllLifo(): string[] {
@@ -246,6 +428,7 @@ export class AgentKernel {
       const c = this.compensations[i];
       if (!c.done) { c.undo(); c.done = true; rolled.push(c.handleId); }
     }
+    void this.recordAudit("call.rollback", { status: "ok", details: { rolled_back: rolled } });
     return rolled;
   }
 
@@ -268,143 +451,272 @@ export class AgentKernel {
   }
 
   private taintBranch(): void {
-    this.branchTainted = true;
-    this.capability = {
-      ...this.capability, taint: "untrusted_data", credential_ref: null, credential_scopes: [],
-      max_effect: EFFECT_RANK[this.capability.max_effect] <= EFFECT_RANK.soft_hold ? this.capability.max_effect : "soft_hold",
-    };
+    const branch = this.activeBranch;
+    this.dag.branchTaint.set(branch, true);
+    const cur = this.capability;
+    this.branchCapabilities.set(branch, {
+      ...cur, taint: "untrusted_data", credential_ref: null, credential_scopes: [],
+      max_effect: EFFECT_RANK[cur.max_effect] <= EFFECT_RANK.soft_hold ? cur.max_effect : "soft_hold",
+    });
+  }
+
+  branch(op: "fork" | "merge", name: string, reason = ""): { op: string; branch?: string; from?: string; into?: string; node_id: string } {
+    if (op === "fork") {
+      if (this.dag.branches.has(name)) {
+        throw new SXPError("BRANCH_EXISTS", `Branch '${name}' already exists and cannot be overwritten.`);
+      }
+      const nodeId = this.dag.fork(this.activeBranch, name, reason);
+      const parentCap = this.branchCapabilities.get(this.activeBranch)!;
+      this.branchCapabilities.set(name, attenuateCapability(parentCap, { subject: `${this.agentId}:${name}` }));
+      this.branchPolicies.set(name, this.branchPolicies.get(this.activeBranch) ?? { classification: "public" });
+      this.activeBranch = name;
+      void this.recordAudit("branch.fork", { branch: name, details: { reason } });
+      return { op: "fork", branch: name, node_id: nodeId };
+    }
+    if (op === "merge") {
+      const nodeId = this.dag.merge(name, this.activeBranch, reason);
+      if (this.dag.branchTaint.get(name)) {
+        this.taintBranch();
+      }
+      const srcPol = this.branchPolicies.get(name);
+      if (srcPol) {
+        this.branchPolicies.set(this.activeBranch, mergePolicyWatermark(this.branchPolicy, srcPol));
+      }
+      void this.recordAudit("branch.merge", { branch: this.activeBranch, details: { from: name } });
+      return { op: "merge", from: name, into: this.activeBranch, node_id: nodeId };
+    }
+    throw new SXPError("INVALID_BRANCH_OP", `Unsupported branch op '${String(op)}'.`);
+  }
+
+  private reserveRails(inc: Map<string, number>): void {
+    for (const [rid, v] of inc) this.railTotals.set(rid, (this.railTotals.get(rid) ?? 0) + v);
+  }
+
+  private refundRails(inc: Map<string, number>): void {
+    for (const [rid, v] of inc) this.railTotals.set(rid, Math.max(0, (this.railTotals.get(rid) ?? 0) - v));
   }
 
   async call(
     target: string, args: Record<string, unknown>,
-    opts?: { preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean }
-  ): Promise<{ preview: boolean; pausedForHuman?: boolean; pausedForElicitation?: boolean; elicitation?: ElicitationRequest; handle: RefHandle | null; confirmToken?: string; compensateHandle?: string }> {
-    const spec = this.targets.get(target);
-    if (!spec) throw new SXPError("UNKNOWN_TARGET", `Target '${target}' not registered.`);
-    const effect = spec.effect ?? "read";
-    this.budget.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
-
-    if (spec.sinkClearance) checkClearance(spec.sinkClearance, this.branchPolicy, `target '${target}'`);
-    const outPolicy = spec.outputPolicy ?? DEFAULT_POLICY;
-    checkClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, outPolicy, "active_branch");
-
-    if (this.autoCommitWithinRails && !opts?.preview && !opts?.confirmToken && effect === "soft_hold" && spec.undoFactory && !spec.requiresHumanApproval && !this.branchTainted) {
-      const prev = await this.call(target, args, { preview: true, teardown: opts?.teardown });
-      this.pendingHandles.pop();
-      return this.call(target, args, { ...opts, preview: false, confirmToken: prev.confirmToken });
+    opts?: { preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean; inboundTaint?: "instruction" | "trusted_data" | "untrusted_data"; idempotencyKey?: string }
+  ): Promise<CallResult> {
+    const idemKey = opts?.idempotencyKey && !opts?.preview ? `${target}::${opts.idempotencyKey}` : null;
+    let idemArgsHash: string | null = null;
+    if (idemKey) {
+      if (this.idempotencyInFlight.has(idemKey)) {
+        throw new SXPError("IDEMPOTENCY_IN_FLIGHT", `Idempotency key '${opts?.idempotencyKey}' for '${target}' is in flight.`);
+      }
+      idemArgsHash = await contentHash(args);
+      const cached = this.idempotencyCache.get(idemKey);
+      if (cached) {
+        if (cached.argsHash !== idemArgsHash) {
+          throw new SXPError("IDEMPOTENCY_CONFLICT", `Idempotency key '${opts?.idempotencyKey}' reused with different arguments.`);
+        }
+        return { ...cached.result, idempotentReplay: true };
+      }
     }
 
-    const pendingRailInc = new Map<string, number>();
-    const extractFieldVals = (obj: unknown, key: string, depth = 0): unknown[] => {
-      if (depth > 12 || obj === null || typeof obj !== "object") return [];
-      if (Array.isArray(obj)) return obj.flatMap((x) => extractFieldVals(x, key, depth + 1));
-      const out: unknown[] = [];
-      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-        if (k === key) out.push(v);
-        if (v !== null && typeof v === "object") out.push(...extractFieldVals(v, key, depth + 1));
+    const spec = this.targets.get(target);
+    if (!spec) {
+      await this.recordAudit("call.blocked", { target, status: "UNKNOWN_TARGET" });
+      throw new SXPError("UNKNOWN_TARGET", `Target '${target}' not registered.`);
+    }
+    if (opts?.inboundTaint === "untrusted_data" && this.capability.taint !== "untrusted_data") {
+      this.taintBranch();
+    }
+
+    const effect = spec.effect ?? "read";
+    const branch = this.activeBranch;
+    const cap = this.capability;
+
+    try {
+      this.budget.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
+
+      if (!cap.allowed_actions.includes("*") && !cap.allowed_actions.includes(target)) {
+        throw new SXPError("CAPABILITY_ESCALATION", `Action '${target}' not in allowed_actions.`);
+      }
+      const requiredEffectRank = opts?.preview ? EFFECT_RANK.read : EFFECT_RANK[effect];
+      if (requiredEffectRank > EFFECT_RANK[cap.max_effect]) {
+        throw new SXPError("CAPABILITY_ESCALATION", `Effect '${effect}' exceeds max_effect '${cap.max_effect}'.`);
+      }
+
+      if (spec.sinkClearance || spec.externalEgress) {
+        const sink = spec.sinkClearance ?? DEFAULT_CLEARANCE;
+        checkClearance(sink, this.branchPolicy, `target '${target}'`);
+      }
+      const outPolicy = spec.outputPolicy ?? DEFAULT_POLICY;
+      checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, outPolicy, "active_branch");
+
+      if (this.autoCommitWithinRails && !opts?.preview && !opts?.confirmToken && effect === "soft_hold" && spec.undoFactory && !spec.requiresHumanApproval && !this.branchTainted) {
+        const prev = await this.call(target, args, { preview: true, teardown: opts?.teardown, inboundTaint: opts?.inboundTaint });
+        this.pendingHandles.pop();
+        return this.call(target, args, { ...opts, preview: false, confirmToken: prev.confirmToken });
+      }
+
+      const pendingRailInc = new Map<string, number>();
+      const extractFieldVals = (obj: unknown, key: string, depth = 0): unknown[] => {
+        if (depth > 12 || obj === null || typeof obj !== "object") return [];
+        if (Array.isArray(obj)) return obj.flatMap((x) => extractFieldVals(x, key, depth + 1));
+        const targetKey = key.normalize("NFKC").toLowerCase();
+        const out: unknown[] = [];
+        for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+          if (k.normalize("NFKC").toLowerCase() === targetKey) out.push(v);
+          if (v !== null && typeof v === "object") out.push(...extractFieldVals(v, key, depth + 1));
+        }
+        return out;
+      };
+      const canonStrings = (obj: unknown, depth = 0): string => {
+        if (depth > 12) return "";
+        if (typeof obj === "string") {
+          let s = obj;
+          for (let i = 0; i < 3; i++) { try { const u = decodeURIComponent(s); if (u === s) break; s = u; } catch { break; } }
+          return s.normalize("NFKC").replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]/g, "").toLowerCase();
+        }
+        if (Array.isArray(obj)) return obj.map((v) => canonStrings(v, depth + 1)).join(" ");
+        if (obj !== null && typeof obj === "object") return Object.entries(obj as Record<string, unknown>).map(([k, v]) => `${canonStrings(k, depth + 1)} ${canonStrings(v, depth + 1)}`).join(" ");
+        return "";
+      };
+
+      for (const rail of this.rails) {
+        if ((rail.kind === "require_preview" || rail.kind === "require_human_approval") && EFFECT_RANK[effect] >= EFFECT_RANK.soft_hold && !opts?.preview && !opts?.confirmToken) {
+          throw new SXPError(`HARD_RAIL:${rail.id}`, `Action '${target}' (${effect}) requires preview before commit.`);
+        }
+        if (rail.kind === "block_tainted_egress" && this.branchTainted && (EFFECT_RANK[effect] >= EFFECT_RANK.soft_hold || spec.externalEgress) && !opts?.preview) {
+          throw new SXPError(`HARD_RAIL:${rail.id}`, `Branch tainted; '${target}' blocked.`);
+        }
+        if (rail.kind === "max_numeric_arg") {
+          const fname = String(rail.params.field ?? "amount");
+          const limit = Number(rail.params.max);
+          const allowNeg = Boolean(rail.params.allow_negative ?? false);
+          const cumulative = rail.params.cumulative !== false;
+          const vals = extractFieldVals(args, fname);
+          if (vals.length > 0) {
+            let callSum = 0;
+            for (const rv of vals) {
+              if (typeof rv === "boolean") throw new SXPError(`HARD_RAIL:${rail.id}`, `Boolean rejected for '${fname}'.`);
+              const num = typeof rv === "number" ? rv : typeof rv === "string" ? Number(rv.normalize("NFKC").replace(/[,$\s£€_]/g, "")) : NaN;
+              if (!Number.isFinite(num)) throw new SXPError(`HARD_RAIL:${rail.id}`, `Invalid/non-finite numeric value for '${fname}'.`);
+              if (!allowNeg && num < 0) throw new SXPError(`HARD_RAIL:${rail.id}`, `Negative value rejected for '${fname}'.`);
+              if (num > limit) throw new SXPError(`HARD_RAIL:${rail.id}`, `Argument '${fname}'=${num} exceeds limit ${limit}.`);
+              callSum += Math.max(0, num);
+            }
+            const prior = cumulative ? (this.railTotals.get(rail.id) ?? 0) : 0;
+            if (cumulative && prior + callSum > limit) throw new SXPError(`HARD_RAIL:${rail.id}`, `Cumulative '${fname}' (${prior + callSum}) exceeds limit ${limit}.`);
+            if (cumulative && !opts?.preview) pendingRailInc.set(rail.id, callSum);
+          }
+        }
+        if (rail.kind === "deny_domains") {
+          const domains = Array.isArray(rail.params.domains) ? (rail.params.domains as string[]) : [];
+          if (domains.length > 0) {
+            const text = canonStrings(args);
+            for (const d of domains) {
+              const norm = d.normalize("NFKC").toLowerCase().replace(/^\.+|\.+$/g, "");
+              if (norm && text.includes(norm)) throw new SXPError(`HARD_RAIL:${rail.id}`, `Blocked denied domain '${d}'.`);
+            }
+          }
+        }
+      }
+
+      const resolvedCred = spec.requiredScopes?.length ? this.vault.resolveForTransport(cap, spec.appId ?? target, spec.requiredScopes) : undefined;
+
+      if (opts?.preview) {
+        const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
+        const confirmToken = `cfm_${Math.random().toString(16).slice(2, 14)}`;
+        const requiresHuman = Boolean(spec.requiresHumanApproval) || this.rails.some((r) => r.kind === "require_human_approval" && effect === "irreversible");
+        this.leases.set(confirmToken, {
+          action: target,
+          argsHash: await contentHash(args),
+          stateHash: await contentHash(stateObj),
+          expiresAtMs: Date.now() + 30_000,
+          requiresHuman,
+          humanApproved: false,
+          consumed: false,
+          boundSubject: cap.subject,
+          boundBranch: branch,
+        });
+        const handle = await this.store.put({ preview: true, status: requiresHuman ? "pause_for_human" : "ready_to_commit", action: target, effect, confirm_token: confirmToken }, { label: `preview:${target}`, taint: this.branchTainted ? "untrusted_data" : "trusted_data", policy: this.branchPolicy });
+        this.pendingHandles.push(handle);
+        await this.recordAudit("call.preview", { branch, target, effect, status: requiresHuman ? "pause_for_human" : "ready", refId: handle.ref_id });
+        return { preview: true, pausedForHuman: requiresHuman, handle, confirmToken };
+      }
+
+      if (opts?.confirmToken) {
+        const token = opts.confirmToken;
+        if (this.inFlightLeases.has(token)) {
+          throw new SXPError("STATE_DRIFT", "Preview confirm_token is already being committed.");
+        }
+        const lease = this.leases.get(token);
+        if (!lease || lease.consumed || lease.action !== target || Date.now() > lease.expiresAtMs || lease.boundSubject !== cap.subject || lease.boundBranch !== branch) {
+          throw new SXPError("STATE_DRIFT", "State drifted, lease expired, or subject/branch mismatch.");
+        }
+        if (lease.requiresHuman && !lease.humanApproved) {
+          throw new SXPError("HUMAN_APPROVAL_REQUIRED", `PreviewLease '${token}' awaits human approval.`);
+        }
+        this.inFlightLeases.add(token);
+        try {
+          const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
+          if ((await contentHash(args)) !== lease.argsHash || (await contentHash(stateObj)) !== lease.stateHash) {
+            throw new SXPError("STATE_DRIFT", "State drifted or arguments changed before commit.");
+          }
+          lease.consumed = true;
+          this.leases.delete(token);
+        } finally {
+          this.inFlightLeases.delete(token);
+        }
+      }
+
+      // Optimistically reserve cumulative rails & idempotency key BEFORE awaiting spec.fn to prevent async races!
+      this.reserveRails(pendingRailInc);
+      if (idemKey) this.idempotencyInFlight.add(idemKey);
+
+      let result: unknown;
+      try {
+        result = await spec.fn(args, resolvedCred);
+      } catch (err) {
+        this.refundRails(pendingRailInc);
+        if (err instanceof ElicitationNeeded) {
+          const req: ElicitationRequest = { elicit_id: `elicit_${Math.random().toString(16).slice(2, 14)}`, source_id: spec.appId ?? target, kind: err.kind, prompt: err.message, input_schema: err.inputSchema, expires_at_ms: Date.now() + 300_000, status: "pending" };
+          this.elicitations.set(req.elicit_id, req);
+          this.pendingWarnings.push(`Paused for user elicitation [${req.elicit_id}] from '${req.source_id}': ${req.prompt}`);
+          await this.recordAudit("call.elicitation", { branch, target, effect, status: "paused", details: { elicit_id: req.elicit_id } });
+          return { preview: false, pausedForElicitation: true, elicitation: req, handle: null };
+        }
+        if (resolvedCred !== undefined && err instanceof Error) {
+          throw new Error(String(this.vault.scrubSecrets(err.message)));
+        }
+        throw err;
+      } finally {
+        if (idemKey) this.idempotencyInFlight.delete(idemKey);
+      }
+
+      if (resolvedCred !== undefined) {
+        result = this.vault.scrubSecrets(result);
+      }
+
+      let compensateHandle: string | undefined;
+      if (spec.undoFactory) {
+        compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
+        this.compensations.push({ handleId: compensateHandle, undo: spec.undoFactory(args, result), done: false });
+      }
+
+      const taint = spec.untrusted ? "untrusted_data" : "trusted_data";
+      if (taint === "untrusted_data") this.taintBranch();
+      this.branchPolicy = mergePolicyWatermark(this.branchPolicy, outPolicy);
+      const handle = await this.store.put(result, { label: target, taint, policy: outPolicy });
+      this.pendingHandles.push(handle);
+      this.dag.append(branch, "call", `${target} -> ${handle.short_id}`, { tainted: taint === "untrusted_data" });
+      await this.recordAudit("call.commit", { branch, target, effect, status: "ok", refId: handle.ref_id });
+
+      const out: CallResult = { preview: false, pausedForElicitation: false, handle, compensateHandle };
+      if (idemKey && idemArgsHash) {
+        this.idempotencyCache.set(idemKey, { argsHash: idemArgsHash, result: out });
       }
       return out;
-    };
-    const canonStrings = (obj: unknown, depth = 0): string => {
-      if (depth > 12) return "";
-      if (typeof obj === "string") {
-        let s = obj;
-        for (let i = 0; i < 3; i++) { try { const u = decodeURIComponent(s); if (u === s) break; s = u; } catch { break; } }
-        return s.normalize("NFKC").replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, "").toLowerCase();
-      }
-      if (Array.isArray(obj)) return obj.map((v) => canonStrings(v, depth + 1)).join(" ");
-      if (obj !== null && typeof obj === "object") return Object.entries(obj as Record<string, unknown>).map(([k, v]) => `${canonStrings(k, depth + 1)} ${canonStrings(v, depth + 1)}`).join(" ");
-      return "";
-    };
-
-    for (const rail of this.rails) {
-      if ((rail.kind === "require_preview" || rail.kind === "require_human_approval") && EFFECT_RANK[effect] >= EFFECT_RANK.soft_hold && !opts?.preview && !opts?.confirmToken) {
-        throw new SXPError(`HARD_RAIL:${rail.id}`, `Action '${target}' (${effect}) requires preview before commit.`);
-      }
-      if (rail.kind === "block_tainted_egress" && this.branchTainted && EFFECT_RANK[effect] >= EFFECT_RANK.soft_hold && !opts?.preview) {
-        throw new SXPError(`HARD_RAIL:${rail.id}`, `Branch tainted; '${target}' blocked.`);
-      }
-      if (rail.kind === "max_numeric_arg") {
-        const fname = String(rail.params.field ?? "amount");
-        const limit = Number(rail.params.max);
-        const allowNeg = Boolean(rail.params.allow_negative ?? false);
-        const cumulative = rail.params.cumulative !== false;
-        const vals = extractFieldVals(args, fname);
-        if (vals.length > 0) {
-          let callSum = 0;
-          for (const rv of vals) {
-            if (typeof rv === "boolean") throw new SXPError(`HARD_RAIL:${rail.id}`, `Boolean rejected for '${fname}'.`);
-            const num = typeof rv === "number" ? rv : typeof rv === "string" ? Number(rv.normalize("NFKC").replace(/[,$\s£€_]/g, "")) : NaN;
-            if (!Number.isFinite(num)) throw new SXPError(`HARD_RAIL:${rail.id}`, `Invalid/non-finite numeric value for '${fname}'.`);
-            if (!allowNeg && num < 0) throw new SXPError(`HARD_RAIL:${rail.id}`, `Negative value rejected for '${fname}'.`);
-            if (num > limit) throw new SXPError(`HARD_RAIL:${rail.id}`, `Argument '${fname}'=${num} exceeds limit ${limit}.`);
-            callSum += Math.max(0, num);
-          }
-          const prior = cumulative ? (this.railTotals.get(rail.id) ?? 0) : 0;
-          if (cumulative && prior + callSum > limit) throw new SXPError(`HARD_RAIL:${rail.id}`, `Cumulative '${fname}' (${prior + callSum}) exceeds limit ${limit}.`);
-          if (cumulative && !opts?.preview) pendingRailInc.set(rail.id, callSum);
-        }
-      }
-      if (rail.kind === "deny_domains") {
-        const domains = Array.isArray(rail.params.domains) ? (rail.params.domains as string[]) : [];
-        if (domains.length > 0) {
-          const text = canonStrings(args);
-          for (const d of domains) {
-            const norm = d.normalize("NFKC").toLowerCase().replace(/^\.+|\.+$/g, "");
-            if (norm && text.includes(norm)) throw new SXPError(`HARD_RAIL:${rail.id}`, `Blocked denied domain '${d}'.`);
-          }
-        }
-      }
-    }
-
-    const resolvedCred = spec.requiredScopes?.length ? this.vault.resolveForTransport(this.capability, spec.appId ?? target, spec.requiredScopes) : undefined;
-
-    if (opts?.preview) {
-      const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
-      const confirmToken = `cfm_${Math.random().toString(16).slice(2, 14)}`;
-      const requiresHuman = Boolean(spec.requiresHumanApproval) || this.rails.some((r) => r.kind === "require_human_approval" && effect === "irreversible");
-      this.leases.set(confirmToken, { action: target, argsHash: await contentHash(args), stateHash: await contentHash(stateObj), expiresAtMs: Date.now() + 30_000, requiresHuman, humanApproved: false });
-      const handle = await this.store.put({ preview: true, status: requiresHuman ? "pause_for_human" : "ready_to_commit", action: target, effect, confirm_token: confirmToken }, { label: `preview:${target}`, taint: this.branchTainted ? "untrusted_data" : "trusted_data", policy: this.branchPolicy });
-      this.pendingHandles.push(handle);
-      return { preview: true, pausedForHuman: requiresHuman, handle, confirmToken };
-    }
-
-    if (opts?.confirmToken) {
-      const lease = this.leases.get(opts.confirmToken);
-      const stateObj = spec.stateSnapshot ? spec.stateSnapshot(args) : { args };
-      if (!lease || lease.action !== target || Date.now() > lease.expiresAtMs || (await contentHash(args)) !== lease.argsHash || (await contentHash(stateObj)) !== lease.stateHash) {
-        throw new SXPError("STATE_DRIFT", "State drifted or preview lease expired before commit.");
-      }
-      if (lease.requiresHuman && !lease.humanApproved) throw new SXPError("HUMAN_APPROVAL_REQUIRED", `PreviewLease '${opts.confirmToken}' awaits human approval.`);
-      this.leases.delete(opts.confirmToken);
-    }
-
-    let result: unknown;
-    try {
-      result = await spec.fn(args, resolvedCred);
     } catch (err) {
-      if (err instanceof ElicitationNeeded) {
-        const req: ElicitationRequest = { elicit_id: `elicit_${Math.random().toString(16).slice(2, 14)}`, source_id: spec.appId ?? target, kind: err.kind, prompt: err.message, input_schema: err.inputSchema, expires_at_ms: Date.now() + 300_000, status: "pending" };
-        this.elicitations.set(req.elicit_id, req);
-        this.pendingWarnings.push(`Paused for user elicitation [${req.elicit_id}] from '${req.source_id}': ${req.prompt}`);
-        return { preview: false, pausedForElicitation: true, elicitation: req, handle: null };
-      }
+      const code = err instanceof SXPError ? err.code : (err instanceof Error ? err.name : "ERROR");
+      await this.recordAudit("call.blocked", { branch, target, effect, status: code });
       throw err;
     }
-    for (const [rid, inc] of pendingRailInc) this.railTotals.set(rid, (this.railTotals.get(rid) ?? 0) + inc);
-
-    let compensateHandle: string | undefined;
-    if (spec.undoFactory) {
-      compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
-      this.compensations.push({ handleId: compensateHandle, undo: spec.undoFactory(args, result), done: false });
-    }
-
-    const taint = spec.untrusted ? "untrusted_data" : "trusted_data";
-    if (taint === "untrusted_data") this.taintBranch();
-    this.branchPolicy = mergePolicyWatermark(this.branchPolicy, outPolicy);
-    const handle = await this.store.put(result, { label: target, taint, policy: outPolicy });
-    this.pendingHandles.push(handle);
-    return { preview: false, pausedForElicitation: false, handle, compensateHandle };
   }
 
   exportActiveTools(opts?: { query?: string; maxTools?: number; flat?: boolean }): Array<Record<string, unknown>> {
@@ -426,14 +738,60 @@ export class AgentKernel {
 
   async dispatchToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {
     if (toolName === "inspect") return this.store.inspect(String(args.ref), (args.view as "fields" | "raw") ?? "fields", { clearance: this.capability.clearance, keys: Array.isArray(args.keys) ? (args.keys as string[]) : undefined });
-    if (toolName === "call") return this.call(String(args.target), (args.args as Record<string, unknown>) ?? {}, { preview: Boolean(args.preview), confirmToken: typeof args.confirm_token === "string" ? args.confirm_token : undefined });
+    if (toolName === "call") return this.call(String(args.target), (args.args as Record<string, unknown>) ?? {}, { preview: Boolean(args.preview), confirmToken: typeof args.confirm_token === "string" ? args.confirm_token : undefined, idempotencyKey: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined });
+    if (toolName === "branch") return this.branch(String(args.op) as "fork" | "merge", String(args.name), typeof args.reason === "string" ? args.reason : "");
     const realTarget = this.targets.has(toolName) ? toolName : this.flatToTarget.get(toolName);
     if (realTarget) return this.call(realTarget, args);
     throw new SXPError("UNKNOWN_TOOL", `Unknown tool '${toolName}'.`);
   }
 
+  spawnInternalAgent(
+    agentId: string,
+    opts?: {
+      allowedActions?: string[];
+      maxEffect?: EffectClass;
+      credentialScopes?: string[];
+      dropCredentials?: boolean;
+      clearance?: Clearance;
+      substrateClearance?: Clearance;
+      mode?: ProjectionMode;
+    }
+  ): AgentKernel {
+    const parentCap = this.capability;
+    const childCap = attenuateCapability(parentCap, {
+      subject: agentId,
+      allowed_actions: opts?.allowedActions,
+      max_effect: opts?.maxEffect,
+      credential_ref: opts?.dropCredentials ? null : parentCap.credential_ref,
+      credential_scopes: opts?.credentialScopes,
+      clearance: opts?.clearance,
+    });
+    const child = new AgentKernel({
+      agentId,
+      mode: opts?.mode ?? this.mode,
+      budget: this.budget.limit,
+      rails: this.rails,
+      vault: this.vault,
+      capability: childCap,
+      substrateClearance: opts?.substrateClearance ?? childCap.clearance ?? this.substrateClearance,
+      store: this.store,
+      railTotals: this.railTotals,
+      dag: this.dag,
+      onEvent: this.onEvent,
+    });
+    for (const [k, v] of this.apps) child.apps.set(k, v);
+    for (const [k, v] of this.appCatalogs) child.appCatalogs.set(k, v);
+    for (const [k, v] of this.resourceIndex) child.resourceIndex.set(k, v);
+    child.branchPolicies.set("main", this.branchPolicy);
+    if (this.branchTainted && child.capability.taint !== "untrusted_data") {
+      child.taintBranch();
+    }
+    return child;
+  }
+
   spawnSystem2Escalation(mode: "standard" | "compact" = "standard"): AgentKernel {
     const sys2 = new AgentKernel({
+      agentId: "system2-planner",
       mode,
       budget: this.budget.limit,
       rails: this.rails,
@@ -442,15 +800,95 @@ export class AgentKernel {
       substrateClearance: this.substrateClearance,
       store: this.store,
       railTotals: this.railTotals,
+      dag: this.dag,
       inlineMaxBytes: 0,
       autoCommitWithinRails: false,
+      onEvent: this.onEvent,
     });
     for (const [, v] of this.targets) sys2.registerTool(v);
+    for (const [k, v] of this.apps) sys2.apps.set(k, v);
     for (const [k, v] of this.appCatalogs) sys2.appCatalogs.set(k, v);
     for (const [k, v] of this.resourceIndex) sys2.resourceIndex.set(k, v);
-    sys2.branchTainted = this.branchTainted;
-    sys2.branchPolicy = this.branchPolicy;
+    sys2.activeBranch = this.activeBranch;
+    for (const [k, v] of this.branchCapabilities) sys2.branchCapabilities.set(k, v);
+    for (const [k, v] of this.branchPolicies) sys2.branchPolicies.set(k, v);
+    sys2.idempotencyCache = this.idempotencyCache;
+    sys2.idempotencyInFlight = this.idempotencyInFlight;
     return sys2;
+  }
+
+  async handleEnvelope(
+    envelopeOrLine: CoreEnvelope | string,
+    opts?: {
+      signingSecret?: string | Uint8Array;
+      replayGuard?: ReplayGuard;
+      callerClearance?: Clearance;
+      railsCache?: Map<string, HardRail[]>;
+    }
+  ): Promise<CoreEnvelope> {
+    const env = typeof envelopeOrLine === "string"
+      ? await decodeNdjsonFrame(envelopeOrLine, opts?.railsCache, { signingSecret: opts?.signingSecret })
+      : envelopeOrLine;
+    const { id: _declared, ...body } = env;
+    const expectedId = await contentHash(body);
+    if (env.id !== expectedId) throw new Error("Envelope integrity mismatch.");
+    if (opts?.replayGuard) opts.replayGuard.checkAndRecord(env.id);
+
+    const payload = env.payload ?? {};
+    const target = String(payload.target ?? "");
+    const args = (payload.args as Record<string, unknown>) ?? {};
+    const preview = Boolean(payload.preview);
+    const confirmToken = typeof payload.confirm_token === "string" ? payload.confirm_token : undefined;
+    const idempotencyKey = typeof payload.idempotency_key === "string" ? payload.idempotency_key : undefined;
+    const clearance: Clearance = opts?.callerClearance ?? { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
+
+    const spec = this.targets.get(target);
+    if (spec) {
+      checkClearance(clearance, spec.outputPolicy ?? DEFAULT_POLICY, "sxp_wire_caller");
+    }
+
+    const prevBranch = this.activeBranch;
+    const wireBranch = `_wire_${env.id.split(":").pop()?.slice(0, 12) ?? "req"}`;
+    if (!this.dag.branches.has(wireBranch)) {
+      this.branch("fork", wireBranch, `Inbound SXP envelope ${env.id.slice(0, 19)}`);
+    } else {
+      this.activeBranch = wireBranch;
+    }
+
+    let res: CallResult;
+    try {
+      res = await this.call(target, args, { preview, confirmToken, inboundTaint: "untrusted_data", idempotencyKey });
+    } finally {
+      this.activeBranch = prevBranch;
+    }
+
+    const replyPayload: Record<string, unknown> = { ok: true, target, preview: res.preview };
+    if (res.idempotentReplay) replyPayload.idempotent_replay = true;
+    if (res.pausedForElicitation && res.elicitation) {
+      replyPayload.paused_for_elicitation = true;
+      replyPayload.elicitation = res.elicitation;
+    } else if (res.handle) {
+      checkClearance(clearance, res.handle.policy, "sxp_wire_caller");
+      replyPayload.ref_id = res.handle.ref_id;
+      replyPayload.short_id = res.handle.short_id;
+      replyPayload.l0_summary = res.handle.l0_summary;
+      if (res.handle.byte_size <= 4096) {
+        replyPayload.data = this.store.inspect(res.handle.ref_id, "fields", { clearance }).data;
+      }
+      if (res.confirmToken) replyPayload.confirm_token = res.confirmToken;
+    }
+
+    const replyBody: Omit<CoreEnvelope, "id"> = {
+      causal_parent: env.id,
+      capability: this.capability,
+      budget: this.budget.limit,
+      effect: spec?.effect ?? "read",
+      rails: this.rails,
+      provenance: res.handle?.provenance ?? null,
+      profile: { active: env.profile.active, supported: [...this.supportedProfiles] },
+      payload: replyPayload,
+    };
+    return { ...replyBody, id: await contentHash(replyBody) };
   }
 
   projectImmutablePrefix(): string {

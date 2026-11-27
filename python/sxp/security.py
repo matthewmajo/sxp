@@ -309,17 +309,18 @@ class CredentialVault:
 
 
 _NUM_STR_CLEAN_RE = re.compile(r"[,$\s£€_]")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_CTRL_AND_ZERO_WIDTH_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\ufeff]")
 
 
 def _extract_numeric_field_values(obj: Any, field_name: str, _depth: int = 0) -> List[Any]:
     """Recursively find all values for `field_name` across nested dicts/lists (bounded depth)."""
     if _depth > 12:
         return []
+    target_norm = unicodedata.normalize("NFKC", field_name).lower()
     found: List[Any] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k == field_name:
+            if unicodedata.normalize("NFKC", str(k)).lower() == target_norm:
                 found.append(v)
             if isinstance(v, (dict, list)):
                 found.extend(_extract_numeric_field_values(v, field_name, _depth + 1))
@@ -358,7 +359,7 @@ def _canonicalize_for_domain_check(obj: Any, _depth: int = 0) -> str:
             if unq == s:
                 break
             s = unq
-        s = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", s)).lower()
+        s = _CTRL_AND_ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", s)).lower()
         # Also decode any xn-- punycode labels present in URLs/hostnames
         parts = [s]
         for token in re.findall(r"xn--[a-z0-9\-\.]+", s):
@@ -384,6 +385,19 @@ class HardRail:
 
     def to_dict(self) -> Dict[str, Any]:
         return {"id": self.id, "kind": self.kind, "description": self.description, "params": self.params, "signature": self.signature}
+
+    def sign(self, secret: bytes) -> str:
+        body = {"id": self.id, "kind": self.kind, "description": self.description, "params": self.params}
+        sig = hmac.new(secret, canonical_bytes(body), hashlib.sha256).hexdigest()
+        self.signature = f"hmac-sha256:{sig}"
+        return self.signature
+
+    def verify(self, secret: bytes) -> bool:
+        if not self.signature or not self.signature.startswith("hmac-sha256:"):
+            return False
+        body = {"id": self.id, "kind": self.kind, "description": self.description, "params": self.params}
+        expected = hmac.new(secret, canonical_bytes(body), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, self.signature.split(":", 1)[1])
 
     @classmethod
     def max_spend(cls, limit: float, field_name: str = "amount", *, cumulative: bool = True, allow_negative: bool = False) -> "HardRail":

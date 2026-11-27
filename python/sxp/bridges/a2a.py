@@ -80,7 +80,7 @@ class A2ABridge:
         return {
             "name": self.kernel.agent_id,
             "url": self.base_url,
-            "version": "0.5.0",
+            "version": "0.6.0",
             "protocolVersion": "1.0",
             "capabilities": {"streaming": True, "pushNotifications": False, "stateTransitionHistory": True},
             "skills": skills,

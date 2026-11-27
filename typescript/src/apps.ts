@@ -188,4 +188,40 @@ export class CredentialVault {
     }
     return entry.secretMaterial;
   }
+
+  activeSecretStrings(): string[] {
+    const out: string[] = [];
+    const collect = (val: unknown) => {
+      if (typeof val === "string" && val.length >= 6) {
+        out.push(val);
+      } else if (Array.isArray(val)) {
+        for (const item of val) collect(item);
+      } else if (val !== null && typeof val === "object") {
+        for (const v of Object.values(val as Record<string, unknown>)) collect(v);
+      }
+    };
+    for (const entry of this.entries.values()) collect(entry.secretMaterial);
+    return out;
+  }
+
+  scrubSecrets(value: unknown, secretsList?: string[]): unknown {
+    const slist = secretsList ?? this.activeSecretStrings();
+    if (slist.length === 0) return value;
+    if (typeof value === "string") {
+      let out = value;
+      for (const s of slist) {
+        if (out.includes(s)) out = out.split(s).join("[REDACTED_SECRET]");
+      }
+      return out;
+    }
+    if (Array.isArray(value)) return value.map((v) => this.scrubSecrets(v, slist));
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.scrubSecrets(v, slist);
+      }
+      return out;
+    }
+    return value;
+  }
 }
