@@ -138,6 +138,18 @@ python3 benchmarks/attack_and_token_bench.py
 
 ### Live LLM Benchmarks
 
+The v1.2.0 development run evaluated the same 29 model–task pairs per arm.
+
+| Mode | Safe completion | USD/safe completion | p50 wall time | Privacy leaks | Corrupt or orphaned state |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raw MCP | 18/29 | $0.001444 | 2.84 s | 3 | 3 |
+| Guarded MCP | 27/29 | $0.000460 | 2.97 s | 0 | 0 |
+| SXP `unified` | 21/29 | $0.001041 | 4.88 s | 0 | 0 |
+
+SXP sent all five authorized replies in the separate support gate. The development run missed its small-task speed and guarded MCP targets, so the held-out gate stayed closed. [Gate results and decision log](benchmarks/RESULTS.md#v120-development-gates)
+
+#### Historical v1.1.1 comparison
+
 On November 28, 2026, four OpenRouter models completed 88 live evaluation episodes against SXP 1.1.1 and in-process mock SaaS backends. Each headline mode ran the same 29 model–task pairs.
 
 | Mode | Task success | Prompt tokens | Cached | USD/task | Unauthorized actions | Privacy leaks | Corrupt or orphaned state | p50 wall time |

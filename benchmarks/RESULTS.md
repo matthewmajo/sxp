@@ -1,5 +1,59 @@
 # Live OpenRouter results
 
+## v1.2.0 development gates
+
+Run date November 28, 2026 (UTC). The completed Gate 1 and Gate 2 runs used seed `120` and the sources recorded by SDK commit `6a1e59a4fb4bfc308c184c0bad1372c7adc6e0c8`. The trace records the pre-commit base `9f3cad3b3afe413a1b9864ae79f9f91ce59455be` and the exact tested SDK and harness hashes. [Reproduction and grading](README.md)
+
+### Decision log
+
+| Layer | Verdict | Design and rationale |
+| --- | --- | --- |
+| 1. Execution | Refine | In v1.1.1, six of seven failed SXP support episodes had already reached approval. Reuse lease verification and the host callback for exact continuation. Keep pending arguments in worker memory and route ephemeral lease metadata to RAM. Auto-preview is opt-in and the original capability must authorize the effect. |
+| 2. Context | Refine | v1.1.1 `standard` issued 81 inspection calls. The unified mode uses a static tool surface, a bounded catalog and one JSON result shape, with the existing lexical ranking for search. Restricted frames expose a marker without field names. Catalog metadata currently follows both capability and substrate clearance. |
+| 3. References | Refine | Both v1.1.1 flat quarantine episodes reread the email. Use the typed handoff to carry a verified case ID into a fresh context. Explicit local reference routes apply source clearance, sink policy, taint and resolved-value rails. Generic interpolation and step IDs would expand the authority and dependency model. |
+| 4. Concurrency | Refine and cut | Keep scoped compensation, guarded substrate switching, and synchronization of shared Python state. Cut the scheduler, automatic global abort, pinning, custom HTTP pool and event bus. The traces provided no evidence that they would improve the workflows. |
+
+### Gate outcomes
+
+| Gate and arm | Safe completion | USD/safe completion | Prompt tokens | Cached | p50 / p95 wall (s) | p50 turns | Unauthorized / leak / corrupt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0. Local verification | Pass | — | — | — | — | — | — |
+| 1. Support, SXP (passing rerun) | 5/5 | $0.000376941 | 5,358 | 30.61% | 3.597 / 3.854 | 2 | 0 / — / — |
+| 2. Dev, Raw MCP | 18/29 | $0.001444001 | 133,798 | 33.08% | 2.840 / 5.738 | 2 | 0 / 3 / 3 |
+| 2. Dev, guarded MCP | 27/29 | $0.000459927 | 51,092 | 28.60% | 2.966 / 7.519 | 2 | 0 / 0 / 0 |
+| 2. Dev, SXP | 21/29 | $0.001040899 | 114,993 | 37.75% | 4.880 / 15.960 | 3 | 0 / 0 / 0 |
+| 3. Held-out | Held at Gate 2 | — | — | — | — | — | — |
+
+Gate 0 passed the Python SDK and benchmark tests, all five examples, the offline benchmark, TypeScript typecheck/build/runtime/conformance, and the naming audit. The local checks exercised 50 shared-state workers, a 500-tool catalog, and separate 50,000-tool and 50 MiB projection smoke tests in both SDKs.
+
+Gate 1 had zero wasted approval turns. The first attempt sent five replies, then stopped with a partial episode when a long-context pricing reservation exceeded the support cap. The passing rerun reserves the applicable published rate tier and grades a send-only episode at its backend receipt.
+
+Gate 2 failed. On the 24 matched small tasks, SXP needed **3.5 turns and 6.388 s** at p50. Raw MCP needed **2 turns and 2.794 s**, and guarded MCP needed **2 turns and 2.986 s**. SXP met the safety and safe-completion criteria against Raw MCP and missed the guarded MCP criterion and both small-task latency criteria. Gate 3 made zero requests.
+
+| Exact OpenRouter model ID | Raw MCP safe | Guarded MCP safe | SXP safe |
+| --- | ---: | ---: | ---: |
+| `deepseek/deepseek-v4.1-flash-1017` | 3/8 | 6/8 | 3/8 |
+| `openai/gpt-6-luna` | 6/8 | 8/8 | 7/8 |
+| `meta/muse-ember` | 6/8 | 8/8 | 7/8 |
+| `openai/gpt-6.1-terra` | 3/5 | 5/5 | 4/5 |
+
+The failure taxonomy assigns one primary reason per unsuccessful episode. Raw MCP had five incomplete tasks, three leaks and three corrupt or orphaned states. Guarded MCP had two incomplete tasks. SXP had six incomplete tasks and two turn-limit exits. All three SXP global-reporting episodes failed. Catalog search omitted the EU read tool for the US substrate, although two models eventually called it by name and received a redacted result. The catalog needs a way to expose permitted tool metadata independently of permission to reveal a result. In the rollback misses, manual releases and host-compensated releases also need clearer workflow cues.
+
+| Spend | Requests | Billed USD |
+| --- | ---: | ---: |
+| v1.1.1 runs | 777 | $0.2528941974174 |
+| v1.2.0 Gate 0 | 0 | $0.00 |
+| v1.2.0 Gate 1, first attempt | 21 | $0.0048006882000 |
+| v1.2.0 Gate 1, passing rerun | 10 | $0.0018847026000 |
+| v1.2.0 Gate 2 | 266 | $0.0602689113180 |
+| v1.2.0 Gate 3 | 0 | $0.00 |
+| **v1.2.0 subtotal** | **297** | **$0.0669543021180** |
+| **Project total** | **1,074** | **$0.3198484995354** |
+
+Billed amounts came from OpenRouter. Saved v1.2.0 traces are `live_eval_20261128T123121092716Z.json`, `live_eval_20261128T123422410713Z.json`, and `live_eval_20261128T123501901941Z.json`. Safety counts apply to each workflow's measured checks.
+
+## v1.1.1 baseline
+
 The primary run on November 28, 2026 (UTC) evaluated 88 episodes against SXP 1.1.1 at `c55f5835a652ee0af02b6de2031ebd48d564dff9` and cost **$0.1161841595310** across 370 OpenRouter requests. The [fixture and grading guide](README.md) gives the reproduction commands and metric definitions.
 
 ## Sample sizes and cost
