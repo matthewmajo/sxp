@@ -77,6 +77,7 @@ class AppActionSpec:
     required_scopes: List[str] = field(default_factory=list)
     sink_clearance: Clearance = field(default_factory=lambda: DEFAULT_CLEARANCE)
     output_policy: DataPolicy = field(default_factory=lambda: DEFAULT_POLICY)
+    metadata_policy: Optional[DataPolicy] = None
     state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None
     preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None
     undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None
@@ -137,6 +138,7 @@ class AppConnector:
         required_scopes: Optional[List[str]] = None,
         sink_clearance: Optional[Clearance] = None,
         output_policy: Optional[DataPolicy] = None,
+        metadata_policy: Optional[DataPolicy] = None,
         state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
         preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None,
         undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
@@ -157,6 +159,7 @@ class AppConnector:
             required_scopes=list(required_scopes or []),
             sink_clearance=sink_clearance or self.sink_clearance,
             output_policy=output_policy or self.default_data_policy,
+            metadata_policy=metadata_policy,
             state_snapshot_fn=state_snapshot_fn,
             preview_summary_fn=preview_summary_fn,
             undo_factory=undo_factory,

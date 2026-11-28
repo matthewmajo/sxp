@@ -68,7 +68,7 @@ class TestV12Upgrades(unittest.TestCase):
 
     def test_continuous_catalog_and_model_frames(self):
         kernel = AgentKernel(mode="unified", rails=[], catalog_budget_chars=128, preview_budget_chars=30,
-                             enable_branching=False, capability=Capability(max_effect=EffectClass.SOFT_HOLD))
+                             enable_branching=False, schema_budget_bytes=0, capability=Capability(max_effect=EffectClass.SOFT_HOLD))
         for i in range(500):
             kernel.register_tool(f"record_{i:03d}", lambda _: {"short": "yes", "long": "x" * 10000},
                                  description=f"Run lookup key{i}")
@@ -86,6 +86,77 @@ class TestV12Upgrades(unittest.TestCase):
         self.assertEqual(kernel.project_immutable_prefix(), prefix)
         with self.assertRaises(SXPError):
             kernel.dispatch_tool_call("call", {"target": "record_499", "args": "[]"})
+
+    def test_native_mount_budget_and_separate_metadata_clearance(self):
+        from sxp import AppConnector
+        from sxp.bridges.providers import export_tools_openai
+        from sxp.canonical import canonical_bytes
+        eu = DataPolicy(classification=DataClassification.CONFIDENTIAL, residency="eu")
+        us = Clearance(allowed_residencies=("us",))
+        kernel = AgentKernel(mode="unified", substrate_clearance=us, schema_budget_bytes=360,
+                             enable_branching=False, capability=Capability(), rails=[])
+        connector = AppConnector("records", cross_boundary=False)
+        connector.action("visible", lambda _: {"private_field": "fixture value"}, description="EU report source",
+                         input_schema={"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+                         output_policy=eu, metadata_policy=DataPolicy(classification=DataClassification.PUBLIC))
+        connector.action("hidden", lambda _: self.fail("Hidden action invoked"), output_policy=eu)
+        manifest = kernel.connect_app(connector)
+        kernel.register_tool("overflow", lambda _: {"ok": True}, description="lookup " + "?" * 400)
+        tools = export_tools_openai(kernel, query="visible")
+        names = [entry["function"]["name"] for entry in tools]
+        self.assertEqual(names, ["records__visible", "call", "inspect"])
+        self.assertLessEqual(len(canonical_bytes(tools[:1])), 360)
+        self.assertEqual(tools[0]["function"]["parameters"]["required"], ["id"])
+        self.assertIn("Output withheld", tools[0]["function"]["description"])
+        self.assertNotIn("hidden", str(tools))
+        search = kernel.dispatch_tool_call("inspect", {"query": "overflow"})
+        self.assertTrue(search["targets"][0].startswith("overflow("))
+        self.assertNotIn("hidden", str(search))
+        self.assertEqual(tools, export_tools_openai(kernel, query="visible"))
+        self.assertNotIn("private_field", str(kernel.project_reference(
+            kernel.dispatch_tool_call("records__visible", {"id": "test"})["handle"].short_id)))
+        for name, args in (("records__hidden", {}), ("call", {"target": "records.hidden", "args": {}}),
+                           ("inspect", {"ref": manifest.short_id})):
+            with self.subTest(name=name), self.assertRaises(SXPError):
+                kernel.dispatch_tool_call(name, args)
+        restricted = AgentKernel(mode="unified", capability=Capability(clearance=us), rails=[])
+        restricted.connect_app(connector)
+        self.assertNotIn("records__visible", str(restricted.export_active_tools()))
+        sibling = AgentKernel(mode="unified")
+        sibling.store = kernel.store
+        with self.assertRaises(SXPError):
+            sibling.project_reference(manifest.short_id)
+
+    def test_native_gated_dispatch_default_and_scoped_compensation(self):
+        reservations = set()
+        kernel = AgentKernel(mode="unified", capability=Capability(max_effect=EffectClass.SOFT_HOLD),
+                             rails=[HardRail.require_preview_for_writes(), HardRail.max_spend(5)])
+        kernel.register_tool("cart.hold", lambda args: reservations.add(args["item"]) or {},
+                             effect=EffectClass.SOFT_HOLD, requires_human_approval=True,
+                             undo_factory=lambda args, _: lambda: reservations.remove(args["item"]))
+        args = {"item": "fixture", "amount": 5}
+        denied = AgentKernel(mode="unified")
+        denied.register_tool("cart.hold", lambda _: self.fail("Unauthorized write"), effect=EffectClass.SOFT_HOLD,
+                             state_snapshot_fn=lambda _: self.fail("Unauthorized preview"))
+        with self.assertRaises(SXPError):
+            denied.dispatch_tool_call("cart__hold", args)
+        pending = kernel.dispatch_tool_call("cart__hold", args)
+        self.assertTrue(pending["paused_for_human"])
+        self.assertFalse(reservations)
+        token = pending["lease"].confirm_token
+        with self.assertRaises(SXPError):
+            kernel.commit_approved_preview(token)
+        kernel.approve_preview(token)
+        hold = kernel.commit_approved_preview(token)["compensate_handle"]
+        kernel.branch("fork", "other")
+        self.assertEqual(kernel.rollback_compensation(hold)["status"], "ROLLBACK_REQUIRED")
+        kernel.branch("switch", "main")
+        self.assertEqual(kernel.rollback_compensation(hold), {"status": "ROLLBACK_COMPLETE", "rolled_back": [hold]})
+        self.assertFalse(reservations)
+        pending = kernel.dispatch_tool_call("cart__hold", args)
+        kernel.approve_preview(pending["lease"].confirm_token)
+        kernel.commit_approved_preview(pending["lease"].confirm_token)
+        self.assertEqual(reservations, {"fixture"})
 
     def test_blind_route_checks_clearance_and_resolved_rails(self):
         eu = Clearance(max_classification=DataClassification.CONFIDENTIAL, allowed_residencies=("eu",))

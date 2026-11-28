@@ -175,11 +175,13 @@ class EffectCoordinator:
             self._compensations.append(CompensationRecord(handle_id=hid, action=action, effect=effect, undo_fn=undo_fn, on_rollback=on_rollback, subject=subject, branch=branch))
         return hid
 
-    def rollback_handle(self, handle_id: str) -> bool:
+    def rollback_handle(self, handle_id: str, *, owner: tuple[str, str] | None = None, soft_holds_only: bool = False) -> bool:
         with self._undo_lock:
             for rec in reversed(self._compensations):
                 if rec.handle_id != handle_id:
                     continue
+                if (owner is not None and (rec.subject, rec.branch) != owner) or (soft_holds_only and rec.effect != EffectClass.SOFT_HOLD):
+                    return False
                 if not rec.rolled_back:
                     rec.undo_fn()
                     rec.rolled_back = True

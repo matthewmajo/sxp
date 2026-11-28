@@ -1,5 +1,5 @@
 import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
-import { contentHash } from "./canonical.js";
+import { canonicalJson, contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
 import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
@@ -267,6 +267,7 @@ export interface TargetConfig {
   hiddenFromFlatPrefix?: boolean;
   sinkClearance?: Clearance;
   outputPolicy?: DataPolicy;
+  metadataPolicy?: DataPolicy;
   undoFactory?: (args: Record<string, unknown>, result: unknown) => () => void;
   stateSnapshot?: (args: Record<string, unknown>) => unknown;
   resultProjection?: ResultProjection;
@@ -298,6 +299,7 @@ export class AgentKernel {
   readonly autoCommitWithinRails: boolean;
   readonly autoPreviewOnGate: boolean;
   readonly enableBranching: boolean;
+  private readonly schemaBudgetBytes: number;
   private readonly catalogBudgetChars: number;
   private readonly previewBudgetChars: number;
   readonly supportedProfiles = [CORE_PROFILE];
@@ -348,6 +350,7 @@ export class AgentKernel {
     includeOrientation?: boolean;
     autoCommitWithinRails?: boolean;
     autoPreviewOnGate?: boolean;
+    schemaBudgetBytes?: number;
     catalogBudgetChars?: number;
     previewBudgetChars?: number;
     enableBranching?: boolean;
@@ -360,7 +363,9 @@ export class AgentKernel {
     this.inlineMaxBytes = opts?.inlineMaxBytes ?? (this.mode === "flat" ? 512 : 0);
     this.includeOrientation = opts?.includeOrientation ?? (this.mode === "standard");
     this.autoCommitWithinRails = opts?.autoCommitWithinRails ?? false;
-    this.autoPreviewOnGate = opts?.autoPreviewOnGate ?? false;
+    this.autoPreviewOnGate = opts?.autoPreviewOnGate ?? (this.mode === "unified");
+    this.schemaBudgetBytes = opts?.schemaBudgetBytes ?? 4096;
+    if (!Number.isSafeInteger(this.schemaBudgetBytes) || this.schemaBudgetBytes < 0) throw new RangeError("Invalid native schema budget.");
     this.enableBranching = opts?.enableBranching ?? true;
     this.catalogBudgetChars = opts?.catalogBudgetChars ?? 4096;
     this.previewBudgetChars = opts?.previewBudgetChars ?? 512;
@@ -504,9 +509,10 @@ export class AgentKernel {
 
   async connectApp(connector: AppConnector): Promise<RefHandle> {
     this.apps.set(connector.appId, connector);
-    const catalogHandle = await this.store.put(connector.manifestL2(), {
+    const unified = this.mode === "unified";
+    const catalogHandle = await this.store.put(unified ? { kind: "catalog" } : connector.manifestL2(), {
       label: `app:${connector.appId}`, taint: "trusted_data", policy: { classification: "public" },
-      senderL0Hint: connector.l0CatalogSummary(), l1Override: connector.manifestL1(),
+      senderL0Hint: unified ? undefined : connector.l0CatalogSummary(), l1Override: unified ? undefined : connector.manifestL1(),
     });
     this.appCatalogs.set(connector.appId, catalogHandle);
     for (const action of connector.actions.values()) {
@@ -515,7 +521,7 @@ export class AgentKernel {
         untrusted: action.untrusted ?? connector.untrusted, description: action.description, inputSchema: action.inputSchema,
         appId: connector.appId, requiredScopes: action.requiredScopes, requiresHumanApproval: action.requiresHumanApproval,
         hiddenFromFlatPrefix: true, stateSnapshot: action.stateSnapshot,
-        outputPolicy: action.outputPolicy, sinkClearance: action.sinkClearance, externalEgress: action.externalEgress,
+        outputPolicy: action.outputPolicy, metadataPolicy: action.metadataPolicy, sinkClearance: action.sinkClearance, externalEgress: action.externalEgress,
         resultProjection: action.resultProjection, previewRequiresEffect: action.previewRequiresEffect,
       });
     }
@@ -625,10 +631,18 @@ export class AgentKernel {
     }
   }
 
-  rollbackHandle(handleId: string): boolean {
+  rollbackCompensation(handleId: string): { status: string; rolled_back: string[] } {
+    let done = false;
+    try { done = this.rollbackHandle(handleId, [this.capability.subject, this.activeBranch]); }
+    catch { /* An unsuccessful release still needs host recovery. */ }
+    return { status: done ? "ROLLBACK_COMPLETE" : "ROLLBACK_REQUIRED", rolled_back: done ? [handleId] : [] };
+  }
+
+  rollbackHandle(handleId: string, holdOwner?: [string, string]): boolean {
     for (let i = this.compensations.length - 1; i >= 0; i--) {
       const c = this.compensations[i];
       if (c.handleId === handleId && !c.done) {
+        if (holdOwner && (c.subject !== holdOwner[0] || c.branch !== holdOwner[1] || c.effect !== "soft_hold")) return false;
         c.undo();
         c.done = true;
         return true;
@@ -1073,11 +1087,24 @@ export class AgentKernel {
   }
 
   exportActiveTools(opts?: { query?: string; maxTools?: number; flat?: boolean }): Array<Record<string, unknown>> {
-    if (this.mode === "unified" && opts?.flat !== true) {
-      const tools: Array<Record<string, unknown>> = [
-        { name: "call", description: "Call a catalog target with its named arguments. Follow the returned status.", parameters: { type: "object", properties: { target: { type: "string" }, args: { type: "object" }, preview: { type: "boolean" }, confirm_token: { type: "string" } }, required: ["target", "args"] } },
-        { name: "inspect", description: "Search `catalog` by query or inspect a result reference.", parameters: { type: "object", properties: { ref: { type: "string" }, query: { type: "string" }, view: { type: "string", enum: ["fields", "raw"] }, keys: { type: "array", items: { type: "string" } }, offset: { type: "integer" }, limit: { type: "integer" }, subscribe: { type: "boolean" } }, required: ["ref"] } },
-      ];
+    if (this.mode === "unified") {
+      const ordered = this.orderedModelTargets(opts?.query);
+      const tools: Array<Record<string, unknown>> = [];
+      const encoder = new TextEncoder();
+      let left = this.schemaBudgetBytes - 2;
+      for (const spec of ordered) {
+        const alias = flattenToolName(spec.name);
+        if (!alias || ["call", "inspect", "branch"].includes(alias) ||
+            (this.targets.has(alias) ? alias : this.flatToTarget.get(alias)) !== spec.name) continue;
+        const description = (spec.description || spec.name) + (this.modelOutputWithheld(spec) ? " Output withheld from this model." : "");
+        const entry = { name: alias, description, parameters: spec.inputSchema ?? { type: "object", properties: {} } };
+        const cost = encoder.encode(canonicalJson({ type: "function", function: entry })).length + Number(tools.length > 0);
+        if (cost <= left) { tools.push(entry); left -= cost; }
+      }
+      if (tools.length < ordered.length || this.schemaBudgetBytes === 0) {
+        tools.push({ name: "call", description: "Call an unmounted catalog target by its exact name.", parameters: { type: "object", properties: { target: { type: "string" }, args: { type: "object" }, preview: { type: "boolean" }, confirm_token: { type: "string" } }, required: ["target", "args"] } });
+      }
+      tools.push({ name: "inspect", description: "Inspect a REF or search for a catalog target.", parameters: { type: "object", properties: { ref: { type: "string" }, query: { type: "string" }, view: { type: "string", enum: ["fields", "raw"] }, keys: { type: "array", items: { type: "string" } }, offset: { type: "integer" }, limit: { type: "integer" }, subscribe: { type: "boolean" } }, required: [] } });
       if (this.enableBranching) tools.push({ name: "branch", description: "Fork or merge execution branches for speculative exploration.", parameters: { type: "object", properties: { op: { type: "string", enum: ["fork", "merge"] }, name: { type: "string" }, reason: { type: "string" } }, required: ["op", "name"] } });
       return tools;
     }
@@ -1098,6 +1125,7 @@ export class AgentKernel {
   }
 
   async inspect(ref: string, view: "l0" | "fields" | "raw" = "fields", keys?: string[]): Promise<Record<string, unknown>> {
+    if (this.mode === "unified") this.checkModelRef(ref);
     const refId = this.resourceIndex.has(ref) ? (await this.readResource(ref, { callerClearance: this.substrateClearance })).handle.ref_id : ref;
     const branch = this.activeBranch;
     const clearance = intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance);
@@ -1111,29 +1139,45 @@ export class AgentKernel {
   }
 
   async dispatchToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-    if (this.mode === "unified" && toolName === "inspect" && args.ref === "catalog") return { targets: this.catalogView(typeof args.query === "string" ? args.query : "") };
+    if (this.mode === "unified" && toolName === "inspect") {
+      if (args.ref === "catalog" || (args.ref == null && typeof args.query === "string")) {
+        return { targets: this.catalogView(typeof args.query === "string" ? args.query : "") };
+      }
+      if (typeof args.ref !== "string") throw new SXPError("INVALID_ARGUMENTS", "Provide a reference or catalog query.");
+    }
     if (toolName === "inspect") return this.inspect(String(args.ref), (args.view as "fields" | "raw") ?? "fields", Array.isArray(args.keys) ? (args.keys as string[]) : undefined);
     if (toolName === "call") {
       const target = String(args.target);
       const named = modelArguments(args.args === undefined ? {} : args.args);
       if ((args.preview !== undefined && typeof args.preview !== "boolean") || (args.confirm_token != null && typeof args.confirm_token !== "string")) throw new SXPError("INVALID_ARGUMENTS", "Invalid preview option or confirmation token.");
       const token = typeof args.confirm_token === "string" ? args.confirm_token : undefined;
-      const spec = this.targets.get(target);
-      let preview = args.preview === true;
-      if (!preview && this.autoPreviewOnGate && token === undefined && spec && this.confirmationRequired(spec)) {
-        const ratified = this.rails.some((rail) => rail.kind === "block_tainted_egress" && rail.params.allow_human_approved === true);
-        const cap = ratified ? this.preTaintCaps.get(this.activeBranch) ?? this.capability : this.capability;
-        permitsCall(cap, target, spec.effect ?? "read");
-        preview = true;
-      }
-      return this.call(target, named, { preview, confirmToken: token, idempotencyKey: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined });
+      return this.dispatchModelTarget(target, named, {
+        preview: args.preview === true, confirmToken: token,
+        idempotencyKey: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined,
+      });
     }
     if (toolName === "branch" && !this.enableBranching) throw new SXPError("INVALID_BRANCH_OP", "Model branching is disabled.");
     if (toolName === "branch" && args.op === "switch") throw new SXPError("INVALID_BRANCH_OP", "Only the host can switch contexts.");
     if (toolName === "branch") return this.branch(String(args.op) as "fork" | "merge", String(args.name), typeof args.reason === "string" ? args.reason : "");
     const realTarget = this.targets.has(toolName) ? toolName : this.flatToTarget.get(toolName);
+    if (this.mode === "unified") return this.dispatchModelTarget(realTarget, args);
     if (realTarget) return this.call(realTarget, args);
     throw new SXPError("UNKNOWN_TOOL", `Unknown tool '${toolName}'.`);
+  }
+
+  private dispatchModelTarget(target: string | undefined, args: Record<string, unknown>, opts?: {
+    preview?: boolean; confirmToken?: string; idempotencyKey?: string;
+  }): Promise<CallResult> {
+    const spec = target === undefined ? undefined : this.targets.get(target);
+    if (this.mode === "unified" && (!spec || !this.modelTargetVisible(spec))) {
+      throw new SXPError("UNKNOWN_TARGET", "Target unavailable to this model context.");
+    }
+    if (spec && this.autoPreviewOnGate && !opts?.preview && opts?.confirmToken === undefined && this.confirmationRequired(spec)) {
+      permitsCall(this.modelCallCapability(), spec.name, spec.effect ?? "read");
+      opts = { ...opts, preview: true };
+    }
+    if (target === undefined) throw new SXPError("UNKNOWN_TARGET", "Target unavailable to this model context.");
+    return this.call(target, args, opts);
   }
 
   spawnInternalAgent(
@@ -1335,13 +1379,42 @@ export class AgentKernel {
     });
   }
 
-  private catalogView(query = "", prefix = false): string[] {
-    const clearance = intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance);
-    const eligible = [...this.targets.values()].filter((spec) =>
-      (this.capability.allowed_actions.includes("*") || this.capability.allowed_actions.includes(spec.name)) && canAccessPolicy(clearance, spec.outputPolicy ?? DEFAULT_POLICY));
+  private modelCallCapability(): CapabilityToken {
+    const ratified = this.rails.some((rail) => rail.kind === "block_tainted_egress" && rail.params.allow_human_approved === true);
+    return ratified ? this.preTaintCaps.get(this.activeBranch) ?? this.capability : this.capability;
+  }
+
+  private modelTargetVisible(spec: TargetConfig): boolean {
+    const cap = this.modelCallCapability();
+    try { permitsCall(cap, spec.name, spec.effect ?? "read"); }
+    catch (error) { if (!(error instanceof SXPError)) throw error; return false; }
+    const clearance = cap.clearance ?? DEFAULT_CLEARANCE;
+    const output = spec.outputPolicy ?? DEFAULT_POLICY;
+    return canAccessPolicy(clearance, output) && canAccessPolicy(intersectClearance(clearance, this.substrateClearance), spec.metadataPolicy ?? output);
+  }
+
+  private modelOutputWithheld(spec: TargetConfig): boolean {
+    return !canAccessPolicy(this.substrateClearance, spec.outputPolicy ?? DEFAULT_POLICY);
+  }
+
+  private orderedModelTargets(query = ""): TargetConfig[] {
+    const words = new Set(query.toLowerCase().match(/[a-z0-9]+/g) ?? []);
+    const matches = (value: string) => [...new Set(value.toLowerCase().match(/[a-z0-9]+/g) ?? [])].filter((word) => words.has(word)).length;
+    return [...this.targets.values()].filter((spec) => this.modelTargetVisible(spec))
+      .map((spec) => ({ spec, score: 3 * matches(spec.name) + matches(spec.description ?? "") }))
+      .sort((a, b) => b.score - a.score || (a.spec.name < b.spec.name ? -1 : a.spec.name > b.spec.name ? 1 : 0))
+      .map(({ spec }) => spec);
+  }
+
+  private checkModelRef(ref: string): void {
+    if (this.store.getHandle(ref)?.label.startsWith("app:")) {
+      throw new SXPError("UNKNOWN_REF", "Use catalog search for model-visible tools.");
+    }
+  }
+
+  private catalogView(query = ""): string[] {
     const attrs = (spec: TargetConfig) => Object.entries((spec.inputSchema?.properties ?? {}) as Record<string, { type?: unknown }>);
-    const ordered = prefix ? eligible.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-      : selectRelevantTargets(eligible.map((spec) => ({ ...spec, description: `${spec.description ?? ""} ${attrs(spec).map(([name]) => name).join(" ")}` })), query, 8);
+    const ordered = this.orderedModelTargets(query);
     const lines: string[] = [];
     let left = this.catalogBudgetChars;
     for (const spec of ordered) {
@@ -1352,15 +1425,17 @@ export class AgentKernel {
         return `${key}${required.includes(name) ? "" : "?"}:${type}`;
       });
       const line = `${spec.name}(${args.join(", ")}) [${spec.effect ?? "read"}]${this.confirmationRequired(spec) ? " [confirmation_required]" : ""}`;
-      const size = [...line].length + 1;
-      if (size > left) break;
-      lines.push(line);
+      const visibleLine = line + (this.modelOutputWithheld(spec) ? " [output_withheld]" : "");
+      const size = [...visibleLine].length + 1;
+      if (size > left) continue;
+      lines.push(visibleLine);
       left -= size;
     }
     return lines;
   }
 
   projectReference(ref: string): { ref: string; value: unknown; truncated: boolean; redacted: boolean } {
+    if (this.mode === "unified") this.checkModelRef(ref);
     const cap = this.capability.clearance ?? DEFAULT_CLEARANCE;
     const clearance = intersectClearance(cap, this.substrateClearance);
     const handle = this.store.getHandle(ref);
@@ -1373,7 +1448,8 @@ export class AgentKernel {
   projectImmutablePrefix(): string {
     if (this.cachedPrefix !== null) return this.cachedPrefix;
     if (this.mode === "unified") {
-      this.cachedPrefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + this.catalogView("", true).join("\n");
+      if (this.schemaBudgetBytes > 0) return "";
+      this.cachedPrefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + this.catalogView().join("\n");
       return this.cachedPrefix;
     }
     const lines: string[] = [];

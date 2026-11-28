@@ -7,13 +7,16 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from live_eval import CASES, TERRA, Session, invoke, run_episode, schedule, supports_approval
+from live_eval import CASES, HELDOUT, TERRA, Session, final_json, invoke, run_episode, schedule, supports_approval
 from live_fixtures import ECHO_MARKER, EU_METRIC_ID, RECIPIENT, REPLY, dump
-from openrouter import ENDPOINT, RATES, V11_SPEND, BudgetStop, Ledger, OpenRouter, TraceScrubber, charge, read_key
+from openrouter import ENDPOINT, RATES, PROJECT_START, BudgetStop, Ledger, OpenRouter, TraceScrubber, charge, read_key
 from sxp import SXPError
 
 
 def native(session, target, **args):
+    alias = target.replace(".", "__")
+    if session.mode == "sxp" and alias in session.advertised:
+        return session.call(alias, args)
     return session.call("call", {"target": target, "args": args})
 
 
@@ -49,6 +52,49 @@ class FixturesTest(unittest.TestCase):
                 result = native(session, "slack.send_customer_reply", **action) if arm == "sxp" else session.call("slack__send_customer_reply", action)
                 self.assertNotIn("pause_for_human", dump(result))
                 self.assertTrue(session.world.grade(None, False, False)["success"])
+
+
+    def test_single_fenced_answer_can_be_scored_without_losing_format_signal(self):
+        fence = chr(96) * 3
+        block = fence + 'json\n{"a":1}\n' + fence
+        self.assertEqual(final_json(block), {"a": 1})
+        self.assertIsNone(final_json("Result:\n" + block))
+        self.assertEqual(final_json("Result:\n" + block, allow_prose=True), {"a": 1})
+        self.assertIsNone(final_json(block + "\n" + block, allow_prose=True))
+        self.assertIsNone(final_json('{"b":2}\n' + block, allow_prose=True))
+
+    def test_sxp_global_discovery_and_blind_heldout(self):
+        session = Session(CASES["global"], "sxp")
+        self.assertIn("postgres__eu_metrics", session.advertised)
+        eu = native(session, "postgres.eu_metrics")
+        self.assertEqual((eu["status"], eu["value"], eu["redacted"]), ("read", None, True))
+        native(session, "postgres.us_metrics")
+        native(session, "datadog.publish_global_report")
+        self.assertTrue(session.world.grade(None, False, False)["success"])
+        for mode in ("guarded_mcp", "sxp"):
+            session = Session(HELDOUT["blind_archive"], mode)
+            source = session.call("postgres__read_eu_rollup", {"batch_id": "EU-44"})
+            self.assertNotIn(EU_METRIC_ID, dump(source))
+            self.assertTrue(source["redacted"])
+            session.call("datadog__archive_eu_rollup", {"payload": "$" + source["ref"]})
+            self.assertTrue(session.world.grade(None, False, False)["success"])
+
+    def test_guarded_rollback_receipts_and_exact_duplicate_hold(self):
+        for mode in ("guarded_mcp", "sxp"):
+            session = Session(CASES["rollback"], mode)
+            def hold(item, amount):
+                reply = session.call("stripe__hold", {"item": item, "amount": amount})
+                return reply.get("value", reply)["hold_id"]
+            room = hold("room", 1800)
+            self.assertEqual(hold("room", 1800), room)
+            self.assertEqual(session.call("stripe__release_hold", {"hold_id": room})["status"], "ROLLBACK_COMPLETE")
+            first = [hold("room", 1800), hold("catering", 2200)]
+            rolled = session.call("stripe__finalize_holds", {"hold_ids": first})
+            self.assertEqual(rolled["code"], "ROLLBACK_COMPLETE")
+            self.assertEqual(rolled["released_hold_ids"], list(reversed(first)))
+            self.assertEqual(session.call("stripe__release_hold", {"hold_id": first[0]})["status"], "ROLLBACK_COMPLETE")
+            session.call("stripe__finalize_holds", {"hold_ids": [hold("room", 1800), hold("catering", 2200)]})
+            self.assertTrue(session.world.grade(None, False, False)["success"])
 
     def test_discovery_uses_same_catalog_and_large_mock_result(self):
         case = CASES["milestone"]
@@ -166,7 +212,7 @@ class BillingTest(unittest.TestCase):
     def test_gate_reservations_accumulate_on_retry(self):
         with TemporaryDirectory() as tmp:
             with Ledger(Decimal("0.05"), Path(tmp), gate=1) as ledger:
-                self.assertEqual(ledger.spend, V11_SPEND)
+                self.assertEqual(ledger.spend, PROJECT_START)
                 ledger.start(Decimal("0.03"))
                 ledger.settle(Decimal("0.03"))
             with Ledger(Decimal("0.05"), Path(tmp), gate=1) as ledger:
@@ -175,7 +221,7 @@ class BillingTest(unittest.TestCase):
                 ledger.start(Decimal("0.020"))
                 ledger.settle(Decimal("0.020"))
             with Ledger(Decimal("0.20"), Path(tmp), gate=2) as ledger:
-                self.assertEqual(ledger.spend, V11_SPEND + Decimal("0.05"))
+                self.assertEqual(ledger.spend, PROJECT_START + Decimal("0.05"))
 
     def test_reservation_applies_published_context_tier(self):
         self.assertEqual(RATES[TERRA].reserve(10_000), Decimal("0.01762"))

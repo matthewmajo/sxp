@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scoped-execution-protocol"
-version = "1.2.0"
+version = "1.2.1"
 description = "Python SDK for SXP (Scoped Execution Protocol), with guarded tool execution and MCP, A2A, and AG-UI adapters."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -32,6 +32,7 @@ export interface AppActionConfig {
   requiredScopes?: string[];
   stateSnapshot?: (args: Record<string, unknown>) => unknown;
   outputPolicy?: DataPolicy;
+  metadataPolicy?: DataPolicy;
   sinkClearance?: Clearance;
   externalEgress?: boolean;
   resultProjection?: ResultProjection;

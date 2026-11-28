@@ -11,7 +11,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .apps import AppConnector, ElicitationNeeded, _schema_from_callable
 from .budget import Budget, BudgetAccount
-from .canonical import content_hash
+from .canonical import canonical_bytes, content_hash
 from .dag import CausalDAG
 from .effects import EffectCoordinator
 from .policy import ResultProjection
@@ -73,6 +73,7 @@ class TargetSpec:
     hidden_from_flat_prefix: bool = False
     sink_clearance: Clearance = field(default_factory=lambda: DEFAULT_CLEARANCE)
     output_policy: DataPolicy = field(default_factory=lambda: DEFAULT_POLICY)
+    metadata_policy: Optional[DataPolicy] = None
     declared_purpose: Optional[str] = None
     auto_reducer: Optional[Reducer] = None
     auto_reducer_extractor: Optional[Callable[[Any], Any]] = None
@@ -125,7 +126,8 @@ class AgentKernel:
         state_store: Optional[StateStore] = None,
         signature_verifier: Optional[Callable[[bytes, str], bool]] = None,
         pii_identity_key: Optional[bytes] = None,
-        auto_preview_on_gate: bool = False,
+        auto_preview_on_gate: Optional[bool] = None,
+        schema_budget_bytes: int = 4096,
         catalog_budget_chars: int = 4096,
         preview_budget_chars: int = 512,
         enable_branching: bool = True,
@@ -156,7 +158,10 @@ class AgentKernel:
         self.effects = EffectCoordinator(self.state_store)
         self._local_previews = MemoryStateStore()
         self._pending_previews: Dict[str, str] = {}
-        self.auto_preview_on_gate = auto_preview_on_gate
+        self.auto_preview_on_gate = mode == "unified" if auto_preview_on_gate is None else auto_preview_on_gate
+        if type(schema_budget_bytes) is not int or schema_budget_bytes < 0:
+            raise ValueError("Invalid native schema budget.")
+        self.schema_budget_bytes = schema_budget_bytes
         self.enable_branching = enable_branching
         self._pre_taint_capabilities: Dict[str, Capability] = {}
         self.dag = CausalDAG(max_nodes=max_dag_nodes)
@@ -307,6 +312,7 @@ class AgentKernel:
         hidden_from_flat_prefix: bool = False,
         sink_clearance: Optional[Clearance] = None,
         output_policy: Optional[DataPolicy] = None,
+        metadata_policy: Optional[DataPolicy] = None,
         declared_purpose: Optional[str] = None,
         auto_reducer: Optional[Reducer] = None,
         auto_reducer_extractor: Optional[Callable[[Any], Any]] = None,
@@ -328,6 +334,7 @@ class AgentKernel:
                 cross_boundary=True,
                 sink_clearance=s.get("sink_clearance"),
                 output_policy=s.get("output_policy"),
+                metadata_policy=s.get("metadata_policy"),
                 declared_purpose=s.get("declared_purpose"),
                 result_projection=s.get("result_projection"),
                 preview_requires_effect=s.get("preview_requires_effect", False),
@@ -360,6 +367,7 @@ class AgentKernel:
             hidden_from_flat_prefix=hidden_from_flat_prefix,
             sink_clearance=sink_clearance if sink_clearance is not None else DEFAULT_CLEARANCE,
             output_policy=output_policy if output_policy is not None else DEFAULT_POLICY,
+            metadata_policy=metadata_policy,
             declared_purpose=declared_purpose,
             auto_reducer=auto_reducer,
             auto_reducer_extractor=auto_reducer_extractor,
@@ -377,13 +385,14 @@ class AgentKernel:
 
     def connect_app(self, connector: AppConnector) -> RefHandle:
         self.apps[connector.app_id] = connector
+        unified = self.projector.mode == "unified"
         catalog_handle = self.store.put(
-            connector.manifest_l2(),
+            {"kind": "catalog"} if unified else connector.manifest_l2(),
             label=f"app:{connector.app_id}",
             taint=TaintLevel.TRUSTED_DATA,
             policy=DataPolicy(classification=DataClassification.PUBLIC),
-            sender_l0_hint=connector.l0_catalog_summary(),
-            l1_override=connector.manifest_l1(),
+            sender_l0_hint=None if unified else connector.l0_catalog_summary(),
+            l1_override=None if unified else connector.manifest_l1(),
         )
         self._app_catalog_refs[connector.app_id] = catalog_handle
 
@@ -406,6 +415,7 @@ class AgentKernel:
                 hidden_from_flat_prefix=True,
                 sink_clearance=action.sink_clearance,
                 output_policy=action.output_policy,
+                metadata_policy=action.metadata_policy,
                 result_projection=action.result_projection,
                 preview_requires_effect=action.preview_requires_effect,
             )
@@ -518,6 +528,16 @@ class AgentKernel:
         branch = self.active_branch
         owner = None if cascade else (self._branch_capabilities[branch].subject, branch)
         return self.effects.rollback_all_lifo(owner=owner, soft_holds_only=True)
+
+    def rollback_compensation(self, handle_id: str) -> Dict[str, Any]:
+        """Release one registered hold and refund its reservation in this context."""
+        branch = self.active_branch
+        owner = (self._branch_capabilities[branch].subject, branch)
+        try:
+            done = self.effects.rollback_handle(handle_id, owner=owner, soft_holds_only=True)
+        except Exception:
+            done = False
+        return {"status": "ROLLBACK_COMPLETE" if done else "ROLLBACK_REQUIRED", "rolled_back": [handle_id] if done else []}
 
     def swap_substrate(self, substrate: str, *, substrate_clearance: Clearance) -> None:
         """Change the host's model substrate between turns."""
@@ -1460,6 +1480,8 @@ class AgentKernel:
         subscribe: bool = False,
         for_model: bool = True,
     ) -> Dict[str, Any]:
+        if for_model and self.projector.mode == "unified":
+            self._check_model_ref(ref_or_uri)
         if ref_or_uri in self._resource_index:
             ref_or_uri = self.read_resource(ref_or_uri, subscribe=subscribe)["handle"].ref_id
 
@@ -1477,13 +1499,14 @@ class AgentKernel:
         return inspected
 
     def export_active_tools(self, *, query: Optional[str] = None, max_tools: int = 6, flat: Optional[bool] = None, include_inspect: bool = True) -> List[Dict[str, Any]]:
-        if self.projector.mode == "unified" and flat is not True:
+        if self.projector.mode == "unified":
             inspect_tool, call_tool, branch_tool = build_native_tool_schemas()
-            inspect_tool["description"] = "Search `catalog` by query or inspect a result reference."
+            inspect_tool["description"] = "Inspect a REF or search for a catalog target."
             inspect_tool["parameters"]["properties"]["query"] = {"type": "string"}
-            inspect_tool["parameters"]["required"] = ["ref"]
-            call_tool["description"] = "Call a catalog target with its named arguments. Follow the returned status."
-            return [call_tool, inspect_tool, *([branch_tool] if self.enable_branching else [])]
+            inspect_tool["parameters"]["required"] = []
+            call_tool["description"] = "Call an unmounted catalog target by its exact name."
+            mounted, overflow = self._mount_model_tools(query)
+            return [*mounted, *([call_tool] if overflow else []), inspect_tool, *([branch_tool] if self.enable_branching else [])]
         use_flat = (self.projector.mode == "flat") if flat is None else bool(flat)
         if not use_flat:
             return build_native_tool_schemas()
@@ -1498,24 +1521,20 @@ class AgentKernel:
 
     def dispatch_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if tool_name == "inspect":
-            if self.projector.mode == "unified" and arguments["ref"] == "catalog":
-                return {"targets": self._catalog_view(query=arguments.get("query", ""), branch=self.active_branch)}
+            if self.projector.mode == "unified":
+                ref = arguments.get("ref")
+                query = arguments.get("query")
+                if ref == "catalog" or (ref is None and isinstance(query, str)):
+                    return {"targets": self._catalog_view(query=query if isinstance(query, str) else "", branch=self.active_branch)}
+                if not isinstance(ref, str):
+                    raise SXPError("INVALID_ARGUMENTS", "Provide a reference or catalog query.")
             return self.inspect(arguments["ref"], view=arguments.get("view", "fields"), keys=arguments.get("keys"), offset=int(arguments.get("offset", 0)), limit=arguments.get("limit"), subscribe=bool(arguments.get("subscribe", False)), for_model=True)
         if tool_name == "call":
             target, args = arguments["target"], model_arguments(arguments.get("args", {}))
             preview, token = arguments.get("preview", False), arguments.get("confirm_token")
             if type(preview) is not bool or (token is not None and not isinstance(token, str)):
                 raise SXPError("INVALID_ARGUMENTS", "Invalid preview option or confirmation token.")
-            spec = self.targets.get(target)
-            if self.auto_preview_on_gate and token is None and spec is not None:
-                branch = self.active_branch
-                if not preview and self._confirmation_required(spec, branch):
-                    cap = self._branch_capabilities[branch]
-                    if self._allows_human_ratified_tainted():
-                        cap = self._pre_taint_capabilities.get(branch, cap)
-                    cap.permits(spec.name, spec.effect)
-                    preview = True
-            return self.call(target, args, preview=preview, confirm_token=token)
+            return self._dispatch_model_target(target, args, preview=preview, token=token)
         if tool_name == "branch":
             if not self.enable_branching:
                 raise SXPError("INVALID_BRANCH_OP", "Model branching is disabled.")
@@ -1523,10 +1542,22 @@ class AgentKernel:
                 raise SXPError("INVALID_BRANCH_OP", "Only the host can switch model contexts.")
             return self.branch(arguments["op"], arguments["name"], reason=arguments.get("reason", ""))
         real_target = tool_name if tool_name in self.targets else self._flat_to_target.get(tool_name)
+        if self.projector.mode == "unified":
+            return self._dispatch_model_target(real_target, arguments)
         if real_target is not None:
             args = dict(arguments)
             return self.call(real_target, args, preview=bool(args.pop("_preview", False)), confirm_token=args.pop("_confirm_token", None))
         raise SXPError("UNKNOWN_TOOL", f"Unknown tool '{tool_name}'.", "Use 'inspect', 'call', 'branch', or an active flat tool name.")
+
+    def _dispatch_model_target(self, target, args, *, preview=False, token=None):
+        spec = self.targets.get(target) if isinstance(target, str) else None
+        branch = self.active_branch
+        if self.projector.mode == "unified" and (spec is None or not self._model_target_visible(spec, branch)):
+            raise SXPError("UNKNOWN_TARGET", "Target unavailable to this model context.")
+        if self.auto_preview_on_gate and token is None and not preview and spec is not None and self._confirmation_required(spec, branch):
+            self._model_call_cap(branch).permits(spec.name, spec.effect)
+            preview = True
+        return self.call(target, args, preview=preview, confirm_token=token)
 
     def branch(self, op: str, name: str, *, reason: str = "") -> Dict[str, Any]:
         if self.projector.mode == "unified":
@@ -1558,26 +1589,69 @@ class AgentKernel:
             return {"op": "merge", "from": name, "into": self.active_branch, "node_id": node.node_id}
         raise SXPError("INVALID_BRANCH_OP", f"Unsupported branch op '{op}'.", "Use 'fork' or 'merge'.")
 
-    def _catalog_view(self, *, query: str = "", branch: str, prefix: bool = False) -> list[str]:
+    def _model_call_cap(self, branch):
         cap = self._branch_capabilities[branch]
-        clearance = cap.clearance.intersect(self.substrate_clearance)
-        candidates = [{"name": name, "description": spec.description + " " + " ".join(spec.input_schema.get("properties") or {})}
-                      for name, spec in self.targets.items()
-                      if ("*" in cap.allowed_actions or name in cap.allowed_actions) and clearance.can_access(spec.output_policy)]
-        ordered = sorted(candidates, key=lambda item: item["name"]) if prefix else select_relevant_targets(candidates, query=query, max_tools=8)
+        return self._pre_taint_capabilities.get(branch, cap) if self._allows_human_ratified_tainted() else cap
+
+    def _model_target_visible(self, spec: TargetSpec, branch: str) -> bool:
+        cap = self._model_call_cap(branch)
+        try:
+            cap.permits(spec.name, spec.effect)
+        except SXPError:
+            return False
+        model = cap.clearance.intersect(self.substrate_clearance)
+        return cap.clearance.can_access(spec.output_policy) and model.can_access(spec.metadata_policy or spec.output_policy)
+
+    def _ordered_model_targets(self, query: Optional[str], branch: str) -> list[TargetSpec]:
+        eligible = [spec for spec in self.targets.values() if self._model_target_visible(spec, branch)]
+        words = set(re.findall(r"[a-z0-9]+", (query or "").lower()))
+        def rank(spec):
+            name = set(re.findall(r"[a-z0-9]+", spec.name.lower()))
+            desc = set(re.findall(r"[a-z0-9]+", spec.description.lower()))
+            return -(3 * len(words & name) + len(words & desc)), spec.name
+        return sorted(eligible, key=rank)
+
+    def _mount_model_tools(self, query):
+        ordered = self._ordered_model_targets(query, self.active_branch)
+        remaining = self.schema_budget_bytes - 2
+        mounted = []
+        for spec in ordered:
+            alias = flatten_tool_name(spec.name)
+            if not alias or alias in {"call", "inspect", "branch"} or (alias if alias in self.targets else self._flat_to_target.get(alias)) != spec.name:
+                continue
+            description = spec.description or spec.name
+            if not self.substrate_clearance.can_access(spec.output_policy):
+                description += " Output withheld from this model."
+            entry = {"name": alias, "description": description, "parameters": spec.input_schema}
+            cost = len(canonical_bytes({"type": "function", "function": entry})) + bool(mounted)
+            if cost <= remaining:
+                mounted.append(entry)
+                remaining -= cost
+        return mounted, len(mounted) < len(ordered) or self.schema_budget_bytes == 0
+
+    def _check_model_ref(self, ref: str) -> None:
+        handle = self.store.get_handle(ref)
+        if handle is not None and handle.label.startswith("app:"):
+            raise SXPError("UNKNOWN_REF", "Use catalog search for model-visible tools.")
+
+    def _catalog_view(self, *, query: str = "", branch: str) -> list[str]:
+        ordered = self._ordered_model_targets(query, branch)
         remaining = self.projector.catalog_budget_chars
         lines = []
-        for item in ordered:
-            spec = self.targets[item["name"]]
+        for spec in ordered:
             line = signature(spec.name, spec.input_schema, spec.effect.value, self._confirmation_required(spec, branch))
+            if not self.substrate_clearance.can_access(spec.output_policy):
+                line += " [output_withheld]"
             if len(line) + 1 > remaining:
-                break
+                continue
             remaining -= len(line) + 1
             lines.append(line)
         return lines
 
     def project_reference(self, ref: str) -> Dict[str, Any]:
         """Bounded local model frame. A denied view reveals no field names or values."""
+        if self.projector.mode == "unified":
+            self._check_model_ref(ref)
         cap = self._branch_capabilities[self.active_branch]
         clearance = cap.clearance.intersect(self.substrate_clearance)
         handle = self.store.get_handle(ref)
@@ -1590,8 +1664,10 @@ class AgentKernel:
 
     def project_immutable_prefix(self, *, query: Optional[str] = None, max_tools: int = 6) -> str:
         if self.projector.mode == "unified":
+            if self.schema_budget_bytes:
+                return ""
             if self._cached_prefix is None:
-                self._cached_prefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + "\n".join(self._catalog_view(branch=self.active_branch, prefix=True))
+                self._cached_prefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + "\n".join(self._catalog_view(branch=self.active_branch))
             return self._cached_prefix
         if self.projector.mode == "flat":
             eligible = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description} for s in self.targets.values()]

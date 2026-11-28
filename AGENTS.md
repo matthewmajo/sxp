@@ -1,6 +1,6 @@
 # AGENTS.md — Coding Agent Guide for SXP
 
-This repository implements **SXP (Scoped Execution Protocol)** v1.2.0 across Python (`sxp`) and TypeScript (`@sxp/core`).
+This repository implements **SXP (Scoped Execution Protocol)** v1.2.1 across Python (`sxp`) and TypeScript (`@sxp/core`).
 
 ## Repository Layout
 

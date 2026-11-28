@@ -1200,7 +1200,7 @@ function capability(maxEffect, clearance = "internal") {
 }
 {
   const kernel = new AgentKernel({ mode: "unified", autoPreviewOnGate: true, enableBranching: false,
-    catalogBudgetChars: 128, previewBudgetChars: 30, capability: capability("soft_hold"), rails: [] });
+    catalogBudgetChars: 128, previewBudgetChars: 30, schemaBudgetBytes: 0, capability: capability("soft_hold"), rails: [] });
   for (let i = 0; i < 500; i++) kernel.registerTool({ name: `record_${i}`, description: `key${i}`, fn: () => ({ short: "yes", long: "x".repeat(10_000) }) });
   const sent = [];
   kernel.registerTool({ name: "send", effect: "soft_hold", requiresHumanApproval: true, fn: (args) => { sent.push(args.body); return { sent: true }; } });
@@ -1258,6 +1258,72 @@ function capability(maxEffect, clearance = "internal") {
   const readOnly = new AgentKernel({ autoPreviewOnGate: true });
   readOnly.registerTool({ name: "write", effect: "soft_hold", fn: () => assert.fail("Unexpected write"), stateSnapshot: () => assert.fail("Unexpected preview") });
   await assert.rejects(readOnly.dispatchToolCall("call", { target: "write", args: {} }), (error) => error.code === "CAPABILITY_ESCALATION");
+}
+
+
+{
+  const eu = { classification: "confidential", residency: "eu" };
+  const us = { max_classification: "internal", allowed_residencies: ["us"], allowed_purposes: ["*"] };
+  const kernel = new AgentKernel({ mode: "unified", substrateClearance: us, schemaBudgetBytes: 360, enableBranching: false, capability: capability("read", "confidential"), rails: [] });
+  const records = new AppConnector("records");
+  records.action({ name: "visible", description: "EU report source", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    outputPolicy: eu, metadataPolicy: { classification: "public" }, fn: () => ({ private_field: "fixture value" }) });
+  records.action({ name: "hidden", outputPolicy: eu, fn: () => assert.fail("Hidden action invoked") });
+  const manifest = await kernel.connectApp(records);
+  kernel.registerTool({ name: "overflow", description: "lookup " + "?".repeat(400), fn: () => ({ ok: true }) });
+  const tools = kernel.exportActiveTools({ query: "visible" });
+  assert.deepEqual(tools.map((entry) => entry.name), ["records__visible", "call", "inspect"]);
+  assert.ok(new TextEncoder().encode(JSON.stringify([{ type: "function", function: tools[0] }])).length <= 360);
+  assert.deepEqual(tools[0].parameters.required, ["id"]);
+  assert.match(tools[0].description, /Output withheld/);
+  assert.doesNotMatch(JSON.stringify(tools), /hidden/);
+  const search = await kernel.dispatchToolCall("inspect", { query: "overflow" });
+  assert.match(search.targets[0], /^overflow\(/);
+  assert.doesNotMatch(JSON.stringify(search), /hidden/);
+  assert.deepEqual(kernel.exportActiveTools({ query: "visible" }), tools);
+  const read = await kernel.dispatchToolCall("records__visible", { id: "test" });
+  const frame = kernel.projectReference(read.handle.short_id);
+  assert.equal(frame.redacted, true);
+  assert.doesNotMatch(JSON.stringify(frame), /private_field/);
+  await assert.rejects(kernel.dispatchToolCall("records__hidden", {}), (error) => error.code === "UNKNOWN_TARGET");
+  await assert.rejects(kernel.dispatchToolCall("call", { target: "records.hidden", args: {} }), (error) => error.code === "UNKNOWN_TARGET");
+  await assert.rejects(kernel.dispatchToolCall("inspect", { ref: manifest.short_id }), (error) => error.code === "UNKNOWN_REF");
+  const sibling = new AgentKernel({ mode: "unified", store: kernel.store });
+  assert.throws(() => sibling.projectReference(manifest.short_id), (error) => error.code === "UNKNOWN_REF");
+  const restricted = new AgentKernel({ mode: "unified", capability: { ...capability("read"), clearance: us }, rails: [] });
+  await restricted.connectApp(records);
+  assert.doesNotMatch(JSON.stringify(restricted.exportActiveTools()), /records__visible/);
+}
+
+{
+  const reservations = new Set();
+  const kernel = new AgentKernel({ mode: "unified", capability: capability("soft_hold"), rails: [
+    { id: "preview", kind: "require_preview", description: "Preview a hold", params: {} },
+    { id: "spend", kind: "max_numeric_arg", description: "Spend cap", params: { max: 5, field: "amount" } },
+  ] });
+  const hold = { name: "cart.hold", effect: "soft_hold", requiresHumanApproval: true,
+    fn: ({ item }) => { reservations.add(item); return {}; }, undoFactory: ({ item }) => () => reservations.delete(item) };
+  const args = { item: "fixture", amount: 5 };
+  const denied = new AgentKernel({ mode: "unified" });
+  denied.registerTool({ ...hold, stateSnapshot: () => assert.fail("Unexpected preview") });
+  await assert.rejects(denied.dispatchToolCall("cart__hold", args), (error) => error.code === "UNKNOWN_TARGET");
+  kernel.registerTool(hold);
+  const pending = await kernel.dispatchToolCall("cart__hold", args);
+  assert.equal(pending.pausedForHuman, true);
+  assert.equal(reservations.size, 0);
+  assert.throws(() => kernel.commitApprovedPreview(pending.confirmToken), /must approve/);
+  kernel.approvePreview(pending.confirmToken);
+  const committed = await kernel.commitApprovedPreview(pending.confirmToken);
+  kernel.branch("fork", "sibling");
+  assert.equal(kernel.rollbackCompensation(committed.compensateHandle).status, "ROLLBACK_REQUIRED");
+  kernel.branch("switch", "main");
+  assert.deepEqual(kernel.rollbackCompensation(committed.compensateHandle),
+    { status: "ROLLBACK_COMPLETE", rolled_back: [committed.compensateHandle] });
+  assert.equal(reservations.size, 0);
+  const retry = await kernel.dispatchToolCall("cart__hold", args);
+  kernel.approvePreview(retry.confirmToken);
+  await kernel.commitApprovedPreview(retry.confirmToken);
+  assert.deepEqual([...reservations], ["fixture"]);
 }
 
 console.log("Compiled kernel, security and bridge tests passed.");

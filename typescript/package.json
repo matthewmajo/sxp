@@ -1,6 +1,6 @@
 {
   "name": "@sxp/core",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-dependency TypeScript/ESM reference SDK for SXP (Scoped Execution Protocol).",
   "author": "Matthew Major",
   "type": "module",

@@ -19,9 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "benchmarks" / "results"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 MAX_COMPLETION = 1024
-V11_SPEND = Decimal("0.2528941974174")
-V12_CAP = Decimal("0.70")
-HARD_CAP = V11_SPEND + V12_CAP
+PROJECT_START = Decimal("0.3198484995354")
+HARD_CAP = PROJECT_START + Decimal("0.60")
 INITIAL_CAP = Decimal("0.85")
 MILLION = Decimal(1_000_000)
 ZERO = Decimal(0)
@@ -127,11 +126,12 @@ class Ledger:
             old = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
             self.spend = Decimal(old.get("spend_usd", "0"))
             self.pending = Decimal(old.get("pending_reservation_usd", "0"))
-            self.gates = old.get("v12_gates", {})
+            self.previous_gates = old.get("v12_gates", {})
+            self.gates = old.get("v121_gates", {})
             if self.pending:
                 raise BudgetStop(f"A prior request has an unsettled reservation of ${self.pending}.")
             if self.gate is not None:
-                self.spend = max(self.spend, V11_SPEND)
+                self.spend = max(self.spend, PROJECT_START)
                 previous = Decimal(self.gates.get(str(self.gate), "0"))
                 self.cap = min(HARD_CAP, self.spend + max(ZERO, self.cap - previous))
         except BaseException:
@@ -143,7 +143,7 @@ class Ledger:
         self.lock.rmdir()
 
     def save(self):
-        atomic_json(self.path, {"spend_usd": str(self.spend), "pending_reservation_usd": str(self.pending), "v12_gates": self.gates})
+        atomic_json(self.path, {"spend_usd": str(self.spend), "pending_reservation_usd": str(self.pending), "v12_gates": self.previous_gates, "v121_gates": self.gates})
 
     def start(self, reserve):
         if self.spend >= self.cap or self.spend + reserve > self.cap:
