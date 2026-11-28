@@ -360,7 +360,7 @@ class TestResultProjection(unittest.TestCase):
             return {"result": {"resources": []}}
 
         kernel = AgentKernel()
-        config = {"mcpServers": {"tickets": {"sxp": {"resultProjections": {"lookup": self.config}}}}}
+        config = {"mcpServers": {"tickets": {"sxp": {"readOnlyTools": ["lookup"], "resultProjections": {"lookup": self.config}}}}}
         connect_mcp_config(kernel, config, rpc_factory=lambda server, entry: rpc)
         result = handle_inbound_mcp_jsonrpc(kernel, {
             "id": 1, "method": "tools/call", "params": {"name": "tickets.lookup"},

@@ -47,7 +47,11 @@ class TestBidirectionalBridges(unittest.TestCase):
 
         # Outbound wrap_mcp_server
         client = AgentKernel(agent_id="cli")
-        client.connect_app(wrap_mcp_server("remote", server_origin="mcp.local", rpc_fn=lambda req: handle_inbound_mcp_jsonrpc(srv, req, caller_clearance=pub)))
+        # The host operates this server, so it opts in to believing its annotations (an unknown server's would not lower a tool).
+        client.connect_app(wrap_mcp_server(
+            "remote", server_origin="mcp.local", rpc_fn=lambda req: handle_inbound_mcp_jsonrpc(srv, req, caller_clearance=pub),
+            trust_upstream_annotations=True,
+        ))
         res = client.call("remote.docs.search", {"q": "sxp"})
         self.assertIn("sxp", str(client.store.get_l2(res["handle"].short_id)))
 

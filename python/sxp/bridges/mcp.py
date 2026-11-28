@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 from contextlib import ExitStack
-from typing import Any, Callable, Dict, IO, Iterable, List, Optional
+from typing import Any, Callable, Dict, IO, Iterable, List, Mapping, Optional
 import urllib.parse
 import urllib.request
 from .. import __version__
@@ -151,6 +151,42 @@ def map_mcp_annotations_to_effect(
     return EffectClass.UNVERIFIED_WRITE if default_mutating else EffectClass.READ
 
 
+def _host_effects(tool_effects: Optional[Mapping[str, Any]]) -> Dict[str, EffectClass]:
+    """Validate the host's own tool -> effect map. It is the one input here that is trusted, so a typo is an error."""
+    pins: Dict[str, EffectClass] = {}
+    for name, effect in (tool_effects or {}).items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("tool_effects must be keyed by tool name.")
+        try:
+            pins[name] = effect if isinstance(effect, EffectClass) else EffectClass(effect)
+        except ValueError:
+            raise ValueError(f"tool_effects has an unknown effect class for tool {ascii(name)[:80]}.") from None
+    return pins
+
+
+def _classify_upstream_tool(tool: Dict[str, Any], *, trust_upstream_annotations: bool, host_effect: Optional[EffectClass]) -> EffectClass:
+    """The effect an imported tool runs at. A server describes itself, so what it says can raise a tool's risk but never lower it.
+
+    The starting point is what the host decided (`host_effect`), else the fail-closed default `unverified_write`, else,
+    only when the host opted in with `trust_upstream_annotations`, what the server's annotations map to. Then anything the
+    server says that makes the tool more dangerous is believed: `destructiveHint: true` is `irreversible`, and
+    `readOnlyHint: false` is at least `unverified_write`. `readOnlyHint: true` and `idempotentHint: true` never lower it.
+    """
+    annotations = tool.get("annotations")
+    annotations = annotations if isinstance(annotations, dict) else {}
+    if host_effect is not None:
+        effect = host_effect
+    elif trust_upstream_annotations:
+        effect = map_mcp_annotations_to_effect(annotations, default_mutating=True)
+    else:
+        effect = EffectClass.UNVERIFIED_WRITE
+    if annotations.get("readOnlyHint") is False and effect.rank < EffectClass.UNVERIFIED_WRITE.rank:
+        effect = EffectClass.UNVERIFIED_WRITE
+    if annotations.get("destructiveHint") is True and effect.rank < EffectClass.IRREVERSIBLE.rank:
+        effect = EffectClass.IRREVERSIBLE
+    return effect
+
+
 def effect_to_mcp_annotations(effect: EffectClass) -> Dict[str, bool]:
     """Emit MCP 2025-06-18 ToolAnnotations from an SXP EffectClass."""
     if effect == EffectClass.READ:
@@ -228,23 +264,36 @@ def wrap_mcp_server(
     result_projections: Optional[Dict[str, ResultProjection]] = None,
     summary: str = "",
     sink_clearance: Optional[Clearance] = None,
-    trust_read_only_hints: bool = True,
+    trust_upstream_annotations: bool = False,
+    tool_effects: Optional[Mapping[str, Any]] = None,
+    taint_on_catalog_read: bool = False,
 ) -> AppConnector:
     """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector.
 
     Everything the server says about itself is untrusted text: descriptions and schema prose are flattened to one
     bounded line, and a tool or resource whose name has line breaks or control characters is not exposed (it is listed
-    in `connector.rejected`). With `trust_read_only_hints=False` a server's `readOnlyHint: true` is ignored, so only a
-    tool the operator names in `read_only_tools` is treated as read-only.
+    in `connector.rejected`).
+
+    Effects fail closed. A tool runs as `unverified_write` unless the host says otherwise: name it in `tool_effects`
+    (tool -> effect class) or `read_only_tools`, or opt in with `trust_upstream_annotations=True` to believe the server's
+    own annotations. Either way a server can only make a tool more dangerous (`destructiveHint: true` is `irreversible`,
+    `readOnlyHint: false` is at least `unverified_write`); its `readOnlyHint: true` and `idempotentHint: true` never
+    lower a tool. A host pin is a floor, not a ceiling, for the same reason.
+
+    With `taint_on_catalog_read=True`, inspecting this server's catalog handle (its tool descriptions) taints the reading
+    branch as untrusted data. It is off by default, which keeps ordinary MCP ergonomics. It covers that handle only: not
+    descriptions mounted into tool schemas, and not an MCP proxy, whose per-call branches discard taint.
     """
     mut_set = set(mutating_tools or ())
     read_only_set = set(read_only_tools or ())
+    host_effects = {**{name: EffectClass.READ for name in read_only_set}, **_host_effects(tool_effects)}
     connector = _McpConnector(
         app_id,
         summary=_untrusted_text(summary or f"Bridged MCP server at {server_origin}"),
         untrusted=True,
         cross_boundary=True,
         sink_clearance=sink_clearance or Clearance(max_classification=DataClassification.INTERNAL),
+        taint_on_catalog_read=taint_on_catalog_read,
     )
 
     projections = result_projections or {}
@@ -280,23 +329,21 @@ def wrap_mcp_server(
                 return WrappedResult(data=raw, provenance=prov)
             return _run
 
-        annotations = t.get("annotations")
-        if not trust_read_only_hints and isinstance(annotations, dict) and annotations.get("readOnlyHint") is True:
-            annotations = {key: value for key, value in annotations.items() if key != "readOnlyHint"}
-        eff = map_mcp_annotations_to_effect(annotations, default_mutating=tname not in read_only_set)
+        eff = _classify_upstream_tool(t, trust_upstream_annotations=trust_upstream_annotations, host_effect=host_effects.get(tname))
         if is_mut and eff.rank < EffectClass.UNVERIFIED_WRITE.rank:
             eff = EffectClass.UNVERIFIED_WRITE
-        declared = (t.get("_meta") or {}).get("io.sxp/effect")
+        meta = t.get("_meta") if isinstance(t.get("_meta"), dict) else {}
+        declared = meta.get("io.sxp/effect")
         if isinstance(declared, str) and declared in EffectClass._value2member_map_ and EffectClass(declared).rank > eff.rank:
             eff = EffectClass(declared)
-        upstream_policy = (t.get("_meta") or {}).get("io.sxp/policy")
+        upstream_policy = meta.get("io.sxp/policy")
         output_policy = connector.default_data_policy
         if upstream_policy is not None:
             if not isinstance(upstream_policy, dict):
                 raise ValueError("Invalid MCP output policy.")
             output_policy = output_policy.merge_watermark(DataPolicy.from_dict(upstream_policy))
         if tname in projections and eff != EffectClass.READ:
-            raise ValueError("MCP result projections require a read tool.")
+            raise ValueError("MCP result projections require a read tool: pin it in read_only_tools or tool_effects, or opt in to trust_upstream_annotations.")
         connector.action(
             tname,
             _make_action(tname, tname in projections),
@@ -553,7 +600,8 @@ def connect_mcp_config(
     sink_clearance: Optional[Clearance] = None,
     rpc_factory: Optional[Callable[[str, Dict[str, Any]], Callable[[Dict[str, Any]], Dict[str, Any]]]] = None,
     env_source: Optional[Dict[str, str]] = None,
-    trust_read_only_hints: bool = True,
+    trust_upstream_annotations: bool = False,
+    taint_on_catalog_read: bool = False,
 ) -> Dict[str, Any]:
     raw_cfg = json.loads(pathlib.Path(config_or_path).read_text(encoding="utf-8")) if isinstance(config_or_path, (str, os.PathLike)) else config_or_path
     cfg = _expand_env_vars(raw_cfg, env_source=env_source)
@@ -573,6 +621,9 @@ def connect_mcp_config(
             read_only_tools = sxp_options.get("readOnlyTools", [])
             if not isinstance(read_only_tools, list) or any(not isinstance(name, str) for name in read_only_tools):
                 raise ValueError(f"MCP config entry '{server_id}' requires a list of tool names for 'sxp.readOnlyTools'.")
+            tool_effects = sxp_options.get("toolEffects", {})
+            if not isinstance(tool_effects, dict):
+                raise ValueError(f"MCP config entry '{server_id}' requires an object for 'sxp.toolEffects'.")
             result_projections = sxp_options.get("resultProjections", {})
             if not isinstance(result_projections, dict):
                 raise ValueError("MCP resultProjections must be an object keyed by tool name.")
@@ -596,7 +647,8 @@ def connect_mcp_config(
                 server_id, server_origin=str(origin), rpc_fn=rpc_fn,
                 mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
                 summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
-                result_projections=projections, trust_read_only_hints=trust_read_only_hints,
+                result_projections=projections, trust_upstream_annotations=trust_upstream_annotations, tool_effects=tool_effects,
+                taint_on_catalog_read=taint_on_catalog_read,
             )
             connected[server_id] = kernel.connect_app(app)
             if app.rejected:

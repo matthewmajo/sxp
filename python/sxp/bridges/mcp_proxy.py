@@ -77,7 +77,7 @@ class McpGuardProxy:
         clearance: Optional[Clearance] = None,
         rails: Optional[List[Any]] = None,
         mutating_tools: Optional[Dict[str, Iterable[str]]] = None,
-        trust_read_only_hints: bool = True,
+        trust_upstream_annotations: bool = False,
         rpc_factory: Optional[Callable[[str, Dict[str, Any]], Callable[[Dict[str, Any]], Dict[str, Any]]]] = None,
         env_source: Optional[Dict[str, str]] = None,
         caller_clearance: Optional[Clearance] = None,
@@ -89,8 +89,9 @@ class McpGuardProxy:
         """Mount every server of an `.mcp.json` (a path or a parsed object) behind a guarded kernel.
 
         The kernel may run at most `max_effect` (read by default) and keeps the default rails unless `rails` is given.
-        With `trust_read_only_hints=False` a server's own `readOnlyHint` is ignored, so only tools the config names in
-        `sxp.readOnlyTools` are treated as reads.
+        Effects fail closed: a tool is an `unverified_write` unless the config pins it (`sxp.readOnlyTools` or
+        `sxp.toolEffects`) or the host opts in with `trust_upstream_annotations=True`. A server's hints can only
+        make a tool more dangerous, never less.
         """
         kernel = AgentKernel(
             agent_id="sxp-proxy",
@@ -103,7 +104,7 @@ class McpGuardProxy:
         )
         mounted = connect_mcp_config(
             kernel, config, mutating_tools=mutating_tools, rpc_factory=rpc_factory, env_source=env_source,
-            trust_read_only_hints=trust_read_only_hints,
+            trust_upstream_annotations=trust_upstream_annotations,
         )
         return cls(
             kernel, clients=mounted["clients"], rejected=mounted["rejected"], caller_clearance=caller_clearance,
@@ -361,7 +362,7 @@ def serve_cli(args: Any) -> int:
     try:
         with McpGuardProxy.from_config(
             args.config, max_effect=args.max_effect or EffectClass.READ, progressive_facade=not args.flat,
-            trusted_input=args.trusted_input, trust_read_only_hints=not args.strict_effects,
+            trusted_input=args.trusted_input, trust_upstream_annotations=args.trust_upstream_annotations,
         ) as proxy:
             for where, names in proxy.rejected.items():
                 print(f"sxp proxy: {where}: refused to expose {len(names)} item(s) with unsafe names", file=sys.stderr)

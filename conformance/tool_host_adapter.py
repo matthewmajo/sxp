@@ -77,7 +77,7 @@ def make_adapter(rpc, document, writes, snapshots):
 
     local.action("update", update, effect=EffectClass.UNVERIFIED_WRITE, state_snapshot_fn=snapshot,
                  untrusted=False)
-    upstream = wrap_mcp_server("tickets", server_origin="fixture", rpc_fn=rpc)
+    upstream = wrap_mcp_server("tickets", server_origin="fixture", rpc_fn=rpc, read_only_tools=["lookup"])  # the host declares the read
     projections = {
         "tickets.lookup": ResultProjection({"version": 1, "source": "structuredContent", "fields": {
             "id": {"kind": "identifier"}, "status": {"kind": "enum", "allowed": ["open", "closed"]},
@@ -100,7 +100,7 @@ def run_experiment():
         writes, snapshots = [], []
 
         plain = AgentKernel()
-        plain.connect_app(wrap_mcp_server("tickets", server_origin="fixture", rpc_fn=upstream.rpc))
+        plain.connect_app(wrap_mcp_server("tickets", server_origin="fixture", rpc_fn=upstream.rpc, read_only_tools=["lookup"]))
         raw = plain.call("tickets.lookup", {})["handle"]
         assert PRIVATE_NOTE in json.dumps(plain.inspect(raw.ref_id, view="raw")["data"])
 

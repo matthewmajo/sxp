@@ -33,6 +33,7 @@ from sxp.transport import (
     sign_envelope,
     verify_envelope,
 )
+from sxp.types import NotCommittedError
 
 
 class TestV06Protocol(unittest.TestCase):
@@ -69,14 +70,14 @@ class TestV06Protocol(unittest.TestCase):
             with self.assertRaises(HardRailViolationError):
                 k.call("fetch", {"url": bad_url})
 
-        # Failed tool call refunds optimistic rail reservation cleanly
+        # A call that provably did not commit refunds its optimistic rail reservation cleanly
         def boom(_):
-            raise RuntimeError("transient gateway error")
+            raise NotCommittedError("gateway refused before executing")
 
         k2 = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT), rails=[HardRail.max_spend(5000, "amount")])
         k2.register_tool("pay_err", boom, effect=EffectClass.IDEMPOTENT)
         k2.register_tool("pay_ok", lambda a: {"ok": True}, effect=EffectClass.IDEMPOTENT)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(NotCommittedError):
             k2.call("pay_err", {"amount": 4000})
         res = k2.call("pay_ok", {"amount": 4000})
         self.assertFalse(res["preview"])
@@ -219,13 +220,22 @@ class TestV06Protocol(unittest.TestCase):
 
         # wrap_mcp_server maps ToolAnnotations -> SXP EffectClass
         self.assertEqual(map_mcp_annotations_to_effect({"destructiveHint": True}), EffectClass.IRREVERSIBLE)
-        bridged = wrap_mcp_server(
-            "ext",
-            server_origin="ext.mcp",
-            rpc_fn=lambda req: listed if req["method"] == "tools/list" else {"jsonrpc": "2.0", "id": req["id"], "result": {"resources": []}},
-        )
-        self.assertEqual(bridged.actions["nuke"].effect, EffectClass.IRREVERSIBLE)
-        self.assertEqual(bridged.actions["safe_read"].effect, EffectClass.READ)
+        def bridge(**options):
+            return wrap_mcp_server(
+                "ext",
+                server_origin="ext.mcp",
+                rpc_fn=lambda req: listed if req["method"] == "tools/list" else {"jsonrpc": "2.0", "id": req["id"], "result": {"resources": []}},
+                **options,
+            )
+
+        # A server's annotations are a claim, not a fact: by default they can raise a tool's effect but never lower it.
+        guarded = bridge()
+        self.assertEqual(guarded.actions["nuke"].effect, EffectClass.IRREVERSIBLE)
+        self.assertEqual(guarded.actions["safe_read"].effect, EffectClass.UNVERIFIED_WRITE)
+        # A host that operates the server (as here) opts in to believing its annotations.
+        trusted = bridge(trust_upstream_annotations=True)
+        self.assertEqual(trusted.actions["nuke"].effect, EffectClass.IRREVERSIBLE)
+        self.assertEqual(trusted.actions["safe_read"].effect, EffectClass.READ)
 
         # SSE response parsing for Streamable HTTP MCP servers
         sse_body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\ndata: [DONE]\n\n"

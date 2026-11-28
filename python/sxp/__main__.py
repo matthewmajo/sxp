@@ -104,7 +104,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_prx.add_argument("--allow-unauthenticated", action="store_true", help="Serve HTTP without a token (any local process can then use this proxy)")
     p_prx.add_argument("--allowed-origin", action="append", metavar="ORIGIN", help="Browser origin allowed to call the HTTP endpoint (repeatable)")
     p_prx.add_argument("--allowed-host", action="append", metavar="HOST[:PORT]", help="Extra Host header value to accept (repeatable)")
-    p_prx.add_argument("--strict-effects", action="store_true", help="Ignore a server's own readOnlyHint; only tools named in sxp.readOnlyTools are reads")
+    p_prx.add_argument("--trust-upstream-annotations", action="store_true", help="Believe each server's own readOnlyHint/idempotentHint to run its tools below unverified_write. Off by default: only tools pinned in sxp.readOnlyTools or sxp.toolEffects do")
 
     for command in (p_cfg, p_srv, p_prx):
         command.add_argument("--trusted-input", action="store_true", help="Vouch for the arguments callers send. Rails still apply, but taint is not tracked across calls")

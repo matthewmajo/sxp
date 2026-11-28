@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 import threading
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from .apps import AppConnector, ElicitationNeeded, _schema_from_callable
 from .budget import Budget, BudgetAccount
 from .canonical import canonical_bytes, content_hash
@@ -36,6 +36,8 @@ from .types import (
     AuthRequiredError,
     HardRailViolationError,
     InsufficientScopeError,
+    NotCommittedError,
+    OutcomeUncertainError,
     CoreEnvelope,
     DataClassification,
     EffectClass,
@@ -55,6 +57,7 @@ _RETRY_TTL_MS = 300_000
 _MAX_RETRY_KEYS = 4096
 _MAX_PENDING_RUNNING = 64
 _MAX_PENDING_RECORDS = 1024
+_MAX_UNCERTAIN = 4096  # unreconciled outcomes this kernel will carry before it refuses to dispatch more spending calls
 _ERROR_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 MAX_CATALOG_TTL_MS = 86_400_000  # an advisory cache hint above a day is a stale catalog waiting to happen
 _GENESIS_AUDIT_HASH = f"sha256:{'0' * 64}"
@@ -166,6 +169,8 @@ class AgentKernel:
         max_dag_nodes: Optional[int] = 10_000,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         max_audit_entries: int = 10_000,
+        on_checkpoint: Optional[Callable[[str, int], None]] = None,
+        checkpoint_every: int = 100,
         state_store: Optional[StateStore] = None,
         signature_verifier: Optional[Callable[[bytes, str], bool]] = None,
         pii_identity_key: Optional[bytes] = None,
@@ -225,6 +230,11 @@ class AgentKernel:
         self.supported_profiles = [CORE_PROFILE]
         self.on_event = on_event
         self.max_audit_entries = max_audit_entries
+        if type(checkpoint_every) is not int or checkpoint_every < 1:
+            raise ValueError("checkpoint_every must be a positive integer.")
+        self.on_checkpoint = on_checkpoint
+        self.checkpoint_every = checkpoint_every
+        self.audit_checkpoint_failures = 0  # a sink that keeps failing is a chain nobody is anchoring: alarm on this
 
         self.targets: Dict[str, TargetSpec] = {}
         self._flat_to_target: Dict[str, str] = {}
@@ -247,6 +257,7 @@ class AgentKernel:
         self._idempotency_lock = threading.Lock()
         self._idempotency_inflight: Set[Tuple[str, str, str]] = set()
         self._pending: Dict[str, PendingCall] = {}
+        self._uncertain: Dict[str, Dict[str, Any]] = {}  # receipts for calls whose outcome is unknown; the hold itself is in the state store
         self._has_long_running = False
 
     def _invalidate_prefix_cache(self) -> None:
@@ -288,17 +299,43 @@ class AgentKernel:
                 self.on_event(deepcopy(entry))
             except Exception:
                 pass
+        if self.on_checkpoint is not None and self._audit_seq % self.checkpoint_every == 0:
+            try:
+                self.on_checkpoint(self._audit_prev_hash, self._audit_seq)
+            except Exception:
+                self.audit_checkpoint_failures += 1
         return entry
 
     def export_audit_log(self) -> List[Dict[str, Any]]:
         """Return a copy of the tamper-evident hash-chained audit ledger."""
         return deepcopy(self._audit_log)
 
+    def checkpoint(self) -> Optional[Tuple[str, int]]:
+        """Ship the current chain head `(root_hash, seq)` to `on_checkpoint` now, for a timer or at shutdown.
+
+        The hash commits to every earlier entry, so one signed or externally stored pair anchors the whole log
+        up to `seq`. Returns None when nothing has been logged. Unlike the automatic checkpoints, a failure in
+        the sink is raised to the caller.
+        """
+        if self._audit_seq == 0:
+            return None
+        head = (self._audit_prev_hash, self._audit_seq)
+        if self.on_checkpoint is not None:
+            self.on_checkpoint(*head)
+        return head
+
     @staticmethod
-    def verify_audit_chain(entries: List[Dict[str, Any]]) -> bool:
-        """Verify hash-chain integrity of an exported SXP audit log."""
+    def verify_audit_chain(entries: List[Dict[str, Any]], checkpoints: Optional[Iterable[Tuple[str, int]]] = None) -> bool:
+        """Verify hash-chain integrity of an exported SXP audit log.
+
+        A chain alone proves consistency, not authenticity: whoever can write the whole log can rewrite it and
+        recompute every hash. Pass the `(root_hash, seq)` pairs a host shipped to an external sink and the log
+        must also contain each one unchanged. A log shorter than a checkpoint has lost its tail and fails; a
+        checkpoint older than the first retained entry (see `max_audit_entries`) cannot be checked and is skipped.
+        """
+        anchors = list(checkpoints or ())
         if not entries:
-            return True
+            return not anchors
         for i, entry in enumerate(entries):
             if "entry_hash" not in entry or "prev_hash" not in entry:
                 return False
@@ -311,6 +348,19 @@ class AgentKernel:
             body = {k: v for k, v in entry.items() if k != "entry_hash"}
             if content_hash(body) != entry["entry_hash"]:
                 return False
+        if anchors:
+            by_seq = {entry.get("seq"): entry for entry in entries}
+            first = entries[0].get("seq")
+            for anchor in anchors:
+                if not isinstance(anchor, (tuple, list)) or len(anchor) != 2 or not isinstance(anchor[0], str) or type(anchor[1]) is not int:
+                    return False
+                root_hash, seq = anchor
+                entry = by_seq.get(seq)
+                if entry is not None:
+                    if entry["entry_hash"] != root_hash:
+                        return False
+                elif not isinstance(first, int) or seq >= first:
+                    return False  # inside or beyond the retained range but absent: the log was cut or rewritten
         return True
 
     def rollback_all_lifo(self) -> Dict[str, Any]:
@@ -448,7 +498,8 @@ class AgentKernel:
         catalog_handle = self.store.put(
             {"kind": "catalog"} if unified else connector.manifest_l2(),
             label=f"app:{connector.app_id}",
-            taint=TaintLevel.TRUSTED_DATA,
+            # Trusted unless the connector opted in: then reading the catalog (its descriptions) taints the branch like any untrusted read.
+            taint=TaintLevel.UNTRUSTED_DATA if connector.taint_on_catalog_read else TaintLevel.TRUSTED_DATA,
             policy=DataPolicy(classification=DataClassification.PUBLIC),
             sender_l0_hint=None if unified else connector.l0_catalog_summary(),
             l1_override=None if unified else connector.manifest_l1(),
@@ -1291,6 +1342,8 @@ class AgentKernel:
     def _reserve_call(self, ctx: _CallContext) -> None:
         """Last admission step, after any credential is resolved: hash the arguments and hold the rail reservations."""
         ctx.args_hash = ctx.args_hash or content_hash(ctx.args)
+        if ctx.rail_increments and len(self._uncertain) >= _MAX_UNCERTAIN:
+            raise SXPError("UNCERTAIN_CAPACITY", "Too many calls have an unreconciled outcome.", "Check the external system, then reconcile_spend() each receipt.")
         self._reserve_rails(ctx.rail_increments)
         ctx.reservations = ctx.rail_increments
 
@@ -1301,9 +1354,81 @@ class AgentKernel:
             return spec.fn(ctx.args, credential=ctx.credential)
         return spec.fn(ctx.args)
 
+    def _hold_uncertain(self, ctx: _CallContext, code: str) -> Optional[str]:
+        """Keep a failed call's reservation counted against the cap and issue a receipt for the host to reconcile.
+
+        Returns None when nothing was reserved (no spend rail applies, or every amount is zero): there is no
+        money at stake, so the failure is reported as it always was. The hold itself is the counter that already
+        includes the amount, so holding means simply not refunding it. The receipt is stored next to that
+        counter, so a durable store keeps both across a restart.
+        """
+        holds = [{"rail": rid, "key": key, "amount": amount} for rid, (key, amount, _, _) in (ctx.reservations or {}).items() if amount > 0]
+        if not holds:
+            return None
+        receipt = "spd_" + secrets.token_hex(12)
+        record = {
+            "receipt": receipt, "target": ctx.target, "effect": ctx.spec.effect.value, "subject": ctx.cap.subject,
+            "branch": ctx.branch, "args_hash": ctx.args_hash, "code": code, "created_ms": now_ms(), "holds": holds,
+        }
+        self.state_store.set(f"uncertain:{receipt}", record)
+        self._uncertain[receipt] = record
+        self._record_audit("call.uncertain", branch=ctx.branch, target=ctx.target, effect=ctx.spec.effect.value, status="OUTCOME_UNCERTAIN", details={"receipt": receipt, "args_hash": ctx.args_hash, "code": code})
+        return receipt
+
+    def uncertain_spend(self) -> List[Dict[str, Any]]:
+        """Receipts this kernel holds for calls whose outcome is unknown, oldest first. Hold amounts are per spend rail.
+
+        Only receipts issued by this process are listed. After a restart a durable `state_store` still holds
+        the amounts and `reconcile_spend` still accepts a receipt id the host kept (from the `call.uncertain` audit event).
+        """
+        return [
+            {**{k: v for k, v in record.items() if k != "holds"}, "held": {hold["rail"]: hold["amount"] for hold in record["holds"]}}
+            for record in sorted(self._uncertain.values(), key=lambda r: r["created_ms"])
+        ]
+
+    def reconcile_spend(self, receipt: str, *, committed: bool) -> Dict[str, Any]:
+        """Resolve an `uncertain` hold once the host has checked the external system.
+
+        `committed=True` confirms the effect happened: the amount stays counted for good. `committed=False`
+        confirms it did not: the amount is released back under the cap. A receipt resolves exactly once, even
+        when several workers race to resolve it.
+        """
+        if not isinstance(receipt, str) or type(committed) is not bool:
+            raise SXPError("INVALID_ARGUMENTS", "A receipt id and a boolean `committed` are required.")
+        key = f"uncertain:{receipt}"
+        record = self.state_store.get(key)
+        if record is None or not self.state_store.replace_if_equal(key, record, None):
+            raise SXPError("UNKNOWN_RECEIPT", "That receipt is unknown or was already reconciled.")
+        if not committed:
+            try:
+                for hold in record["holds"]:
+                    self.state_store.incr_atomic(hold["key"], -hold["amount"])
+            except BaseException:
+                self.state_store.set(key, record)  # the release did not finish, so the receipt must stay resolvable
+                raise
+        self._uncertain.pop(receipt, None)
+        outcome = "committed" if committed else "released"
+        self._record_audit("spend.reconciled", branch=record["branch"], target=record["target"], effect=record["effect"], status=outcome, details={"receipt": receipt})
+        return {"receipt": receipt, "outcome": outcome, "target": record["target"], "held": {hold["rail"]: hold["amount"] for hold in record["holds"]}}
+
     def _handler_failed(self, ctx: _CallContext, exc: BaseException) -> Dict[str, Any]:
-        """Refund reservations, then turn an elicitation into a paused result or re-raise a scrubbed error."""
-        self._refund_rails(ctx.reservations)
+        """Settle the reservation, then turn an elicitation into a paused result or re-raise a scrubbed error.
+
+        Only a typed pause (`ElicitationNeeded`) or `NotCommittedError` proves that nothing was committed, so only
+        they refund. Any other failure may have happened after dispatch (a timeout proves nothing about the remote
+        side), so the reservation stays counted against the cap and the caller gets `OUTCOME_UNCERTAIN` with a receipt.
+        """
+        receipt: Optional[str] = None
+        if isinstance(exc, (ElicitationNeeded, NotCommittedError)):
+            self._refund_rails(ctx.reservations)
+        else:
+            receipt = self._hold_uncertain(ctx, self._failure_code(exc))
+        if receipt is not None and isinstance(exc, Exception):
+            # The message is ours, never the tool's, so it needs no scrubbing. Chain the cause only when no credential could be in it.
+            raise OutcomeUncertainError(
+                f"The outcome of '{ctx.target}' is unknown, so its spend stays counted against the cap.",
+                "Check the external system, then call reconcile_spend() with the receipt.", receipt=receipt,
+            ) from (None if ctx.credential is not None else exc)
         if isinstance(exc, ElicitationNeeded):
             if ctx.credential is not None:
                 exc = ElicitationNeeded(
@@ -1422,7 +1547,10 @@ class AgentKernel:
             return
         if not ok:
             code = self._failure_code(value)
-            self._refund_rails(ctx.reservations)
+            if isinstance(value, (ElicitationNeeded, NotCommittedError)):
+                self._refund_rails(ctx.reservations)
+            elif self._hold_uncertain(ctx, code) is not None:
+                code = "OUTCOME_UNCERTAIN"  # a code only: the receipt is for the host, not a model-visible status view
             self._record_audit("call.failed", branch=branch, target=spec.name, effect=effect, status=code, details={"ref": rec.short_id})
             rec.end(FAILED, code)
             return

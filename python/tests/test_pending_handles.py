@@ -7,7 +7,7 @@ import unittest
 
 from sxp import AgentKernel, Capability, Clearance, CredentialVault, DataClassification, DataPolicy, EffectClass, HardRail
 from sxp.bridges.mcp import handle_inbound_mcp_jsonrpc
-from sxp.types import HardRailViolationError, PrivacyViolationError, SXPError, TaintLevel
+from sxp.types import HardRailViolationError, NotCommittedError, PrivacyViolationError, SXPError, TaintLevel
 
 TOKEN = "tok-live-9f8e7d6c5b4a"
 
@@ -237,7 +237,7 @@ class PendingSpendTests(unittest.TestCase):
         def tool(args):
             gate.wait(5)
             if outcome["fail"]:
-                raise RuntimeError("down")
+                raise NotCommittedError("refused before executing")  # proves nothing was committed, so it refunds
             return {"ok": 1}
 
         self.addCleanup(gate.set)

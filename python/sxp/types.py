@@ -85,6 +85,30 @@ class WireError(SXPError, ValueError):
     """
 
 
+class NotCommittedError(SXPError):
+    """Raise from a tool handler only when it can PROVE nothing was committed (it refused before any remote effect).
+
+    It is the one failure that lets the kernel refund the call's spend reservation. Anything else a handler raises
+    (a timeout, a broken connection, an unexpected exception) does not prove the effect did not happen, so the
+    reservation stays counted against the cap as `uncertain` until the host reconciles it.
+    """
+
+    def __init__(self, message: str = "The call was rejected before anything was committed.", recovery_hint: Optional[str] = None):
+        super().__init__("NOT_COMMITTED", message, recovery_hint)
+
+
+class OutcomeUncertainError(SXPError):
+    """A call with spend at stake failed in a way that does not prove the effect did not happen.
+
+    The reservation stays counted against the cap. `receipt` identifies it: once the host has checked the external
+    system, `AgentKernel.reconcile_spend(receipt, committed=...)` confirms the charge or releases it.
+    """
+
+    def __init__(self, message: str, recovery_hint: Optional[str] = None, *, receipt: Optional[str] = None):
+        super().__init__("OUTCOME_UNCERTAIN", message, recovery_hint)
+        self.receipt = receipt
+
+
 class CapabilityEscalationError(SXPError):
     def __init__(self, message: str, recovery_hint: Optional[str] = None):
         super().__init__("CAPABILITY_ESCALATION", message, recovery_hint)

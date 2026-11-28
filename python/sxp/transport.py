@@ -22,6 +22,8 @@ from .types import CoreEnvelope, ProfileDescriptor, SXPError, WireError, now_ms
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap prevents decompression / line OOM bombs
 MAX_RAILS_CACHE_ENTRIES = 256
+# Every other wire error is the sender's fault (400). A full replay window is the receiver's: retry later.
+_WIRE_STATUS = {"FRAME_TOO_LARGE": 413, "REPLAY_CAPACITY_EXCEEDED": 503}
 _MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -30,9 +32,15 @@ class ReplayGuard:
 
     In memory by default, bounded by `max_entries`. Pass a `StateStore` to survive restarts and to
     share the window between workers (for example `SQLiteStateStore`).
+
+    It never forgets an ID that is still inside `ttl_ms`. Expired IDs are dropped first; if the window is
+    still full of live IDs it raises `REPLAY_CAPACITY_EXCEEDED` and records nothing, because evicting a live
+    ID would let a captured envelope be replayed. The sender retries with a new envelope.
     """
 
-    def __init__(self, *, max_entries: int = 4096, ttl_ms: int = 300_000, state_store: Optional[StateStore] = None) -> None:
+    def __init__(self, *, max_entries: int = 65_536, ttl_ms: int = 300_000, state_store: Optional[StateStore] = None) -> None:
+        if type(max_entries) is not int or max_entries < 1:
+            raise ValueError("max_entries must be a positive integer.")
         self.max_entries = max_entries
         self.ttl_ms = ttl_ms
         self._store = state_store
@@ -52,9 +60,12 @@ class ReplayGuard:
             self._seen.popitem(last=False)
         if envelope_id in self._seen:
             raise WireError("REPLAY_DETECTED", f"REPLAY_DETECTED: Duplicate envelope id {envelope_id}")
+        if len(self._seen) >= self.max_entries:
+            raise WireError(
+                "REPLAY_CAPACITY_EXCEEDED", "The replay window is full of unexpired envelope IDs.",
+                "Retry later with a new envelope, or raise max_entries or use a shared StateStore.",
+            )
         self._seen[envelope_id] = t
-        while len(self._seen) > self.max_entries:
-            self._seen.popitem(last=False)
 
 
 WIRE_HINT_TARGET = "SXP-Target"
@@ -421,7 +432,7 @@ class SXPHttpServer:
                     self.end_headers()
                     self.wfile.write(out_raw)
                 except SXPError as exc:
-                    self.wire_error(413 if exc.code == "FRAME_TOO_LARGE" else 400, exc.code)
+                    self.wire_error(_WIRE_STATUS.get(exc.code, 400), exc.code)
                 except (ValueError, TypeError, KeyError):
                     self.wire_error(400, "INVALID_FRAME")
                 except Exception:
