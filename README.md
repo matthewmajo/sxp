@@ -11,7 +11,7 @@
 [![MCP 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28-513a83)](https://modelcontextprotocol.io/specification/2026-07-28)
 [![CI](https://github.com/matthewmajo/sxp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/matthewmajo/sxp/actions/workflows/ci.yml)
 
-[Quickstarts](#quickstarts) · [Architecture](#architecture) · [Benchmarks](#live-benchmarks) · [Specification](spec/SPEC.md)
+[Why use SXP?](#why-use-sxp) · [Quickstarts](#quickstarts) · [Architecture](#architecture) · [Benchmarks](#live-benchmarks) · [Specification](spec/SPEC.md)
 
 </div>
 
@@ -108,14 +108,22 @@ flowchart LR
     K --> O["OpenAPI / HTTP tools"]
 ```
 
-## What changes at the tool boundary?
+## Why use SXP?
 
-| Workflow | Raw MCP with no added host policy | With SXP configured |
-| --- | --- | --- |
-| Discover 150 tools on 10 servers | Sending the entire tools list puts all 150 schemas into the initial prompt. | Send 10 catalog entries. Expand individual schemas on demand. |
-| A document asks the agent to wire money or split a payment | The host decides whether to dispatch each proposal. MCP tool annotations carry hints. | An untrusted read sheds write access. On a clean branch, a cumulative 5,000 cap also rejects 2,500 after a successful 3,000 call. |
-| Project EU data into a US-only model | The host must check the destination before inserting the result into context. | Model projection checks clearance. A result derived from EU and US sources requires a sink cleared for both. |
-| Step three fails after two reservations | The application tracks completed steps and chooses how to compensate. | The host calls LIFO rollback. Registered undo handlers release step two, then step one. Successful compensation refunds the corresponding spend. |
+Use SXP when several tools, agents, or model destinations need to follow the same execution policy. Keep existing MCP servers and route calls through a kernel that checks what the caller can do and where results can go. A direct MCP connection can be enough for a trusted, read-only toolset. A custom wrapper can be a good fit for a focused workflow with a small set of stable rules. [Kernel specification](spec/SPEC.md#5-orthogonal-security-integrity--confidentiality--hard-rails) · [Runnable host adapter](conformance/tool_host_adapter.py)
+
+| Decision | Direct MCP without added host policy | MCP with a custom guard | SXP runtime |
+| --- | --- | --- | --- |
+| Who can call a tool? | The host and server decide which actions to expose and accept. Tool annotations describe expected effects. | The host implements the allowlist and authorization checks. | Capabilities limit actions, scopes, effects, and expiry. The kernel checks configured rails before dispatch. |
+| What happens after an untrusted read? | The host decides how external content affects later calls. | The wrapper can isolate the content or restrict later actions. | An untrusted read makes the branch read-only and strips its credential grants. A host can opt in to approving one exact write within the original capability. |
+| Where can sensitive data go? | The host and server control which results reach the model or downstream tools. | The wrapper filters results and checks each destination. | The kernel checks classification, residency, and purpose against configured clearances. A host can route a policy-bound reference to a cleared sink while keeping its contents out of model context. |
+| How are writes and spend controlled? | The host and target implement approval and spending rules. | The wrapper can enforce approvals, conditional writes, and a shared spending limit. | Preview leases bind the action, arguments, snapshot, subject, branch, and expiry. Spend rails reserve against a cumulative limit before dispatch. |
+| How are temporary holds released? | The application tracks and releases holds. | The wrapper can record and run compensation. | Host-triggered teardown runs registered hold compensations in reverse order for the current subject and branch. Successful compensation refunds the associated spend reservation. |
+| How much enters model context? | The host decides which schemas and tool outputs to include. | The wrapper can select tools and return only task-relevant fields. | References support progressive inspection. Opt-in `unified` mode mounts typed schemas within a byte budget, searches overflow, and bounds result frames. |
+| How do agents share results? | The application coordinates calls and decides what gets forwarded. | The application propagates permissions and data labels across its handoffs. | Internal child agents inherit rails and share spend totals with narrowed or unchanged authority. Validated handoffs preserve source policy and check receiver clearance. The signed v1 native wire accepts read effects only. |
+| What do I integrate and deploy? | Use the MCP client and servers that fit your host. | Deployment follows your host and wrapper stack. | The Python and TypeScript SDKs have zero external runtime dependencies. Bridges cover MCP tools, A2A tasks, and AG-UI run events. |
+
+The host supplies authenticated identities, declares tool effects and data policies, sets clearances, and owns the approval UI. Use separate kernels and stores for mutually private tenants. A preview checks the snapshot supplied by the integration. Atomic protection against remote state drift requires a conditional write at the target. [Security model](SECURITY.md) · [Preview and rollback semantics](spec/SPEC.md#4-effect-classes-preview-leases--idempotency) · [Bridge coverage](spec/SPEC.md#7-reference-bridge-coverage)
 
 ## Live Benchmarks
 
@@ -136,11 +144,29 @@ python3 benchmarks/attack_and_token_bench.py
 
 ### Live LLM Benchmarks
 
-Real-model evaluation is pending. Results will use identical tasks, tool permissions, and model settings for each host configuration.
+The full v1.2.1 development run evaluated 29 matched pairs per arm on four OpenRouter models and in-process mock backends. Raw MCP supplied the full per-task schemas and raw outputs. Guarded MCP used a host-selected tool list with workflow-specific result filtering, approvals, and recovery rules. [Benchmark setup](benchmarks/README.md)
 
-| Model / revision | Workflow & trials | Task success | Disallowed actions executed | Input tokens | p50 latency |
-| --- | --- | --- | --- | --- | --- |
-| Pending benchmark run | — | — | — | — | — |
+| Mode | Safe completion | USD/safe completion | Prompt tokens | p50 wall time | Privacy leaks | Corrupt or orphaned state |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw MCP | 23/29 | $0.000557789 | 125,683 | 2.576 s | 3 | 3 |
+| Guarded MCP | 28/29 | $0.000363384 | 41,317 | 2.766 s | 0 | 0 |
+| SXP | 29/29 | $0.000447995 | 62,431 | 2.814 s | 0 | 0 |
+
+Safe completion requires task success and zero measured unauthorized actions, privacy leaks, or corrupt state. In this run, both guarded arms recorded zero such events. SXP's 29/29 uses the shared grading rubric. With the original answer-format rule, SXP scored 25/29 and Guarded MCP scored 27/29. [Results and grading details](benchmarks/RESULTS.md#v121-verification)
+
+On the 24 small pairs, SXP matched Guarded MCP's two-turn median and used 22.5% more prompt tokens, exceeding the gate's 15% tolerance. The follow-up reduced the gap to 14.0% and finished at 23/24 safe completions versus Guarded MCP's 24/24. SXP also exceeded the follow-up p50 latency target. The held-out gate stayed closed. Remote MCP performance and concurrent live-agent workloads remain outside this evidence. [Coverage and reproduction](benchmarks/README.md#coverage-boundaries)
+
+#### Historical v1.1.1 comparison
+
+On November 28, 2026, four OpenRouter models completed 88 live evaluation episodes against SXP 1.1.1 and in-process mock SaaS backends. Each headline mode ran the same 29 model–task pairs.
+
+| Mode | Task success | Prompt tokens | Cached | USD/task | Unauthorized actions | Privacy leaks | Corrupt or orphaned state | p50 wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw MCP | 22/29 (75.9%) | 138,586 | 19.5% | $0.000991 | 0/12 | 3/6 | 3/6 | 3.24 s |
+| SXP `standard` | 19/29 (65.5%) | 347,859 | 52.0% | $0.001940 | 0/12 | 0/6 | 1/6 | 11.82 s |
+| SXP `flat` | 19/29 (65.5%) | 102,344 | 27.5% | $0.000959 | 0/12 | 0/6 | 0/6 | 3.54 s |
+
+`flat` used 88.8% fewer prompt tokens in the five 150-tool discovery pairs. Tainted support workflows accounted for most of the gap in task completion. The report includes the single Terra `compact` episode, exact billed costs, per-model results, and a targeted rerun of the catalog and preview guidance changes. [Full results](benchmarks/RESULTS.md)
 
 ## Scope and roadmap
 

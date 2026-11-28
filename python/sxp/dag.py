@@ -1,6 +1,8 @@
 """Lightweight Causal DAG with O(descendants) adjacency index for instant lease invalidation."""
 from __future__ import annotations
 from dataclasses import dataclass, field
+from functools import wraps
+from threading import RLock
 from typing import Any, Dict, List, Optional, Set
 from .canonical import content_hash
 from .types import now_ms
@@ -33,6 +35,14 @@ class CausalNode:
         )
 
 
+def _dag_locked(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class CausalDAG:
     def __init__(self, *, max_nodes: Optional[int] = None) -> None:
         self.nodes: Dict[str, CausalNode] = {}
@@ -41,7 +51,9 @@ class CausalDAG:
         self.branch_taint: Dict[str, bool] = {"main": False}
         self._seq: int = 0
         self.max_nodes = max_nodes
+        self._lock = RLock()
 
+    @_dag_locked
     def append(
         self,
         *,
@@ -94,6 +106,7 @@ class CausalDAG:
                         del self._children[parent]
         return node
 
+    @_dag_locked
     def fork(self, from_branch: str, new_branch: str, reason: str = "") -> CausalNode:
         if from_branch not in self.branches:
             raise KeyError(f"Unknown branch: {from_branch}")
@@ -101,6 +114,7 @@ class CausalDAG:
         self.branch_taint[new_branch] = self.branch_taint.get(from_branch, False)
         return self.append(branch=new_branch, kind="fork", summary=reason or f"Forked {new_branch} from {from_branch}")
 
+    @_dag_locked
     def merge(self, source_branch: str, target_branch: str, summary: str = "") -> CausalNode:
         src_head = self.branches.get(source_branch)
         if src_head is None:
@@ -114,6 +128,7 @@ class CausalDAG:
             extra_parents=[src_head],
         )
 
+    @_dag_locked
     def descendants(self, node_id: str) -> Set[str]:
         """O(descendants) graph traversal via adjacency list."""
         affected: Set[str] = {node_id}

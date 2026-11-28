@@ -1,9 +1,9 @@
-export const SXP_VERSION = "1.1.1";
+export const SXP_VERSION = "1.2.1";
 
 export type TaintLevel = "instruction" | "trusted_data" | "untrusted_data";
 export type DataClassification = "public" | "internal" | "confidential" | "restricted";
 export type EffectClass = "read" | "idempotent" | "soft_hold" | "best_effort_undo" | "unverified_write" | "irreversible";
-export type ProjectionMode = "standard" | "compact" | "flat";
+export type ProjectionMode = "standard" | "compact" | "flat" | "unified";
 
 export const EFFECT_RANK: Record<EffectClass, number> = {
   read: 0, idempotent: 1, soft_hold: 2, best_effort_undo: 3, unverified_write: 4, irreversible: 5,

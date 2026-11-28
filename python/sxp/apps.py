@@ -77,6 +77,7 @@ class AppActionSpec:
     required_scopes: List[str] = field(default_factory=list)
     sink_clearance: Clearance = field(default_factory=lambda: DEFAULT_CLEARANCE)
     output_policy: DataPolicy = field(default_factory=lambda: DEFAULT_POLICY)
+    metadata_policy: Optional[DataPolicy] = None
     state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None
     preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None
     undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None
@@ -137,6 +138,7 @@ class AppConnector:
         required_scopes: Optional[List[str]] = None,
         sink_clearance: Optional[Clearance] = None,
         output_policy: Optional[DataPolicy] = None,
+        metadata_policy: Optional[DataPolicy] = None,
         state_snapshot_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
         preview_summary_fn: Optional[Callable[[Dict[str, Any], Any], str]] = None,
         undo_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
@@ -157,6 +159,7 @@ class AppConnector:
             required_scopes=list(required_scopes or []),
             sink_clearance=sink_clearance or self.sink_clearance,
             output_policy=output_policy or self.default_data_policy,
+            metadata_policy=metadata_policy,
             state_snapshot_fn=state_snapshot_fn,
             preview_summary_fn=preview_summary_fn,
             undo_factory=undo_factory,
@@ -226,15 +229,26 @@ class AppConnector:
         return f"app:{self.app_id} v{self.version} ({len(self.actions)} actions, {len(self.resources)} resources | max_effect: {self.max_effect().value}{scope_txt}) — {self.summary}"
 
     def manifest_l1(self) -> Dict[str, Any]:
+        actions = []
+        for action in sorted(self.actions.values(), key=lambda item: item.name):
+            entry = {
+                "target": f"{self.app_id}.{action.name}",
+                "effect": action.effect.value,
+                "supports_preview": action.supports_preview,
+                "requires_human_approval": action.requires_human_approval,
+                "required_scopes": action.required_scopes,
+                "description": action.description,
+            }
+            required = action.input_schema.get("required")
+            if isinstance(required, list) and required and all(isinstance(name, str) for name in required):
+                entry["required_args"] = list(required)
+            actions.append(entry)
         return {
             "app_id": self.app_id,
             "version": self.version,
             "summary": self.summary,
             "max_effect": self.max_effect().value,
-            "actions": [
-                {"target": f"{self.app_id}.{a.name}", "effect": a.effect.value, "supports_preview": a.supports_preview, "requires_human_approval": a.requires_human_approval, "required_scopes": a.required_scopes, "description": a.description}
-                for a in sorted(self.actions.values(), key=lambda x: x.name)
-            ],
+            "actions": actions,
             "resources": [
                 {"uri": r.uri, "mime_type": r.mime_type, "subscribable": r.subscribable, "description": r.description}
                 for r in sorted(self.resources.values(), key=lambda x: x.uri)

@@ -57,6 +57,8 @@ class CompensationRecord:
     handle_id: str
     action: str
     effect: EffectClass
+    subject: str
+    branch: str
     undo_fn: Callable[[], Any]
     on_rollback: Optional[Callable[[], Any]] = None
     rolled_back: bool = False
@@ -65,14 +67,18 @@ class CompensationRecord:
 class EffectCoordinator:
     def __init__(self, state_store: Optional[StateStore] = None) -> None:
         self._state = state_store if state_store is not None else MemoryStateStore()
+        self._ephemeral = MemoryStateStore()
         self._undo_lock = threading.RLock()
         self._compensations: List[CompensationRecord] = []
 
     def _load_lease(self, token: str) -> Optional[PreviewLease]:
-        data = self._state.get(f"lease:{token}")
+        data = self._lease_store(token).get(f"lease:{token}")
         if data is None:
             return None
         return PreviewLease(**{**data, "effect": EffectClass(data["effect"])})
+
+    def _lease_store(self, token: str) -> StateStore:
+        return self._ephemeral if token.startswith("cfm_ram_") else self._state
 
     def create_preview_lease(
         self,
@@ -87,9 +93,10 @@ class EffectCoordinator:
         bound_branch: Optional[str] = None,
         ttl_ms: int = 30_000,
         current_ms: Optional[int] = None,
+        ephemeral: bool = False,
     ) -> PreviewLease:
         t = now_ms() if current_ms is None else current_ms
-        token = f"cfm_{secrets.token_hex(12)}"
+        token = ("cfm_ram_" if ephemeral else "cfm_") + secrets.token_hex(12)
         lease = PreviewLease(
             confirm_token=token,
             action=action,
@@ -102,7 +109,7 @@ class EffectCoordinator:
             bound_subject=bound_subject,
             bound_branch=bound_branch,
         )
-        self._state.set(f"lease:{token}", asdict(lease), ttl_ms=ttl_ms)
+        self._lease_store(token).set(f"lease:{token}", asdict(lease), ttl_ms=ttl_ms)
         return lease
 
     def is_human_approved(self, token: str, action: str, args: Dict[str, Any], subject: str, branch: str) -> bool:
@@ -113,13 +120,18 @@ class EffectCoordinator:
 
     def approve_lease(self, confirm_token: str, approver: str = "user") -> PreviewLease:
         lease = self._load_lease(confirm_token)
-        if lease is None or lease.consumed:
+        if lease is None or lease.consumed or lease.expires_at_ms < now_ms():
             raise StateDriftError("Unknown or already-consumed preview confirm_token.")
         previous = asdict(lease)
         lease.approve(approver=approver)
-        if not self._state.replace_if_equal(f"lease:{confirm_token}", previous, asdict(lease)):
+        if not self._lease_store(confirm_token).replace_if_equal(f"lease:{confirm_token}", previous, asdict(lease)):
             raise StateDriftError("Preview changed before approval.")
         return lease
+
+    def reject_lease(self, confirm_token: str) -> None:
+        lease = self._load_lease(confirm_token)
+        if lease is None or not self._lease_store(confirm_token).replace_if_equal(f"lease:{confirm_token}", asdict(lease), None):
+            raise StateDriftError("Preview expired, changed or was already consumed.")
 
     def verify_and_consume_lease(
         self,
@@ -152,22 +164,24 @@ class EffectCoordinator:
                 f"PreviewLease '{confirm_token}' for '{action}' awaits explicit human approval.",
                 "Present impact_summary to the user and call kernel.approve_preview(confirm_token) before committing.",
             )
-        if not self._state.replace_if_equal(f"lease:{confirm_token}", asdict(lease), None):
+        if not self._lease_store(confirm_token).replace_if_equal(f"lease:{confirm_token}", asdict(lease), None):
             raise StateDriftError("Preview changed before commit.")
         lease.consumed = True
         return lease
 
-    def register_compensation(self, *, action: str, effect: EffectClass, undo_fn: Callable[[], Any], on_rollback: Optional[Callable[[], Any]] = None) -> str:
+    def register_compensation(self, *, action: str, effect: EffectClass, undo_fn: Callable[[], Any], on_rollback: Optional[Callable[[], Any]] = None, subject: str = "", branch: str = "main") -> str:
         hid = f"undo_{secrets.token_hex(8)}"
         with self._undo_lock:
-            self._compensations.append(CompensationRecord(handle_id=hid, action=action, effect=effect, undo_fn=undo_fn, on_rollback=on_rollback))
+            self._compensations.append(CompensationRecord(handle_id=hid, action=action, effect=effect, undo_fn=undo_fn, on_rollback=on_rollback, subject=subject, branch=branch))
         return hid
 
-    def rollback_handle(self, handle_id: str) -> bool:
+    def rollback_handle(self, handle_id: str, *, owner: tuple[str, str] | None = None, soft_holds_only: bool = False) -> bool:
         with self._undo_lock:
             for rec in reversed(self._compensations):
                 if rec.handle_id != handle_id:
                     continue
+                if (owner is not None and (rec.subject, rec.branch) != owner) or (soft_holds_only and rec.effect != EffectClass.SOFT_HOLD):
+                    return False
                 if not rec.rolled_back:
                     rec.undo_fn()
                     rec.rolled_back = True
@@ -177,10 +191,12 @@ class EffectCoordinator:
                 return True
         return False
 
-    def rollback_all_lifo(self) -> Dict[str, Any]:
+    def rollback_all_lifo(self, *, owner: tuple[str, str] | None = None, soft_holds_only: bool = False) -> Dict[str, Any]:
         rolled, errors = [], []
         with self._undo_lock:
             for rec in reversed(self._compensations.copy()):
+                if owner is not None and (rec.subject, rec.branch) != owner or soft_holds_only and rec.effect != EffectClass.SOFT_HOLD:
+                    continue
                 try:
                     if self.rollback_handle(rec.handle_id):
                         rolled.append(rec.handle_id)

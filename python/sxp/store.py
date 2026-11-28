@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import wraps
 import hmac
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+from threading import RLock
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 from .canonical import canonical_bytes, raw_bytes_hash
 from .privacy import DEFAULT_POLICY, Clearance, DataPolicy, _mask_pii
@@ -296,6 +298,7 @@ class SQLiteBackend:
     def __init__(self, db_path: str | os.PathLike[str] = "sxp.sqlite") -> None:
         self.db_path = str(db_path)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("CREATE TABLE IF NOT EXISTS refs (ref_id TEXT PRIMARY KEY, raw BLOB NOT NULL)")
@@ -322,6 +325,14 @@ class SQLiteBackend:
         self._conn.close()
 
 
+def _store_locked(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class HandleStore:
     def __init__(self, backend: Optional[BlobBackend] = None, *, pii_identity_key: Optional[bytes] = None) -> None:
         if pii_identity_key is not None and len(pii_identity_key) < 32:
@@ -339,6 +350,7 @@ class HandleStore:
         self._by_short: Dict[str, RefHandle] = {}
         self._ref_shorts: Dict[str, Dict[str, None]] = {}
         self._counter = 0
+        self._lock = RLock()
 
     def _drop_index_entry(self, ref_id: str) -> None:
         self._handles.pop(ref_id, None)
@@ -391,13 +403,6 @@ class HandleStore:
         ref_id = raw_bytes_hash(raw)
         payload = json.loads(record_bytes)["payload"]
 
-        if eff_policy.ephemeral:
-            self._ephemeral_ram.put_object(ref_id, payload, raw)
-        elif isinstance(self.backend, MemoryBackend):
-            self.backend.put_object(ref_id, payload, raw)
-        else:
-            self.backend.put_raw(ref_id, raw)
-
         trust_hint = taint != TaintLevel.UNTRUSTED_DATA
         l0_summary, l0_keys, unprojected = extract_l0(
             payload,
@@ -417,45 +422,57 @@ class HandleStore:
         if sender_l0_hint and not trust_hint:
             anomalies.append("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.")
 
-        self._counter += 1
-        short_id = f"REF#{self._counter}"
+        byte_size = len(canonical_bytes(payload))
+        cached_view = deepcopy(l1_override) if l1_override is not None and trust_hint else None
+        with self._lock:
+            if eff_policy.ephemeral:
+                self._ephemeral_ram.put_object(ref_id, payload, raw)
+            elif isinstance(self.backend, MemoryBackend):
+                self.backend.put_object(ref_id, payload, raw)
+            else:
+                self.backend.put_raw(ref_id, raw)
 
-        handle = RefHandle(
-            ref_id=ref_id,
-            short_id=short_id,
-            label=label,
-            taint=taint,
-            byte_size=len(canonical_bytes(payload)),
-            l0_summary=l0_summary,
-            policy=eff_policy,
-            l0_keys=l0_keys,
-            unprojected_fields=unprojected,
-            expires_at_ms=expires_at_ms,
-            provenance=provenance,
-            created_at_ms=created_at_ms,
-            anomalies=anomalies,
-        )
-        if not (self._ephemeral_ram if eff_policy.ephemeral else self.backend).has(ref_id):
-            self._short_to_full.pop(short_id, None)
+            self._counter += 1
+            short_id = f"REF#{self._counter}"
+
+            handle = RefHandle(
+                ref_id=ref_id,
+                short_id=short_id,
+                label=label,
+                taint=taint,
+                byte_size=byte_size,
+                l0_summary=l0_summary,
+                policy=eff_policy,
+                l0_keys=l0_keys,
+                unprojected_fields=unprojected,
+                expires_at_ms=expires_at_ms,
+                provenance=provenance,
+                created_at_ms=created_at_ms,
+                anomalies=anomalies,
+            )
+            if not (self._ephemeral_ram if eff_policy.ephemeral else self.backend).has(ref_id):
+                self._short_to_full.pop(short_id, None)
+                return handle
+            aliases = self._ref_shorts.setdefault(ref_id, {})
+            if len(aliases) >= 256:
+                oldest = next(iter(aliases))
+                del aliases[oldest]
+                self._drop_alias(oldest)
+            aliases[short_id] = None
+            self._by_short[short_id] = handle
+            self._short_to_full[short_id] = ref_id
+            self._handles[ref_id] = handle
+            if l1_override is not None and trust_hint:
+                self._l1_cache[short_id] = cached_view
+            else:
+                self._l1_cache.pop(ref_id, None)  # Lazy L1: built on demand only!
             return handle
-        aliases = self._ref_shorts.setdefault(ref_id, {})
-        if len(aliases) >= 256:
-            oldest = next(iter(aliases))
-            del aliases[oldest]
-            self._drop_alias(oldest)
-        aliases[short_id] = None
-        self._by_short[short_id] = handle
-        self._short_to_full[short_id] = ref_id
-        self._handles[ref_id] = handle
-        if l1_override is not None and trust_hint:
-            self._l1_cache[short_id] = deepcopy(l1_override)
-        else:
-            self._l1_cache.pop(ref_id, None)  # Lazy L1: built on demand only!
-        return handle
 
+    @_store_locked
     def resolve_id(self, ref_or_short: str) -> str:
         return self._short_to_full.get(ref_or_short, ref_or_short)
 
+    @_store_locked
     def get_handle(self, ref_or_short: str) -> Optional[RefHandle]:
         ref_id = self.resolve_id(ref_or_short)
         handle = self._by_short.get(ref_or_short) or self._handles.get(ref_id)
@@ -488,6 +505,7 @@ class HandleStore:
             return json.loads(raw[len(_REF_RECORD_PREFIX):])
         return None
 
+    @_store_locked
     def _set_provenance(self, handle: RefHandle, provenance: Provenance) -> RefHandle:
         updated = replace(handle, provenance=provenance)
         if self._handles.get(handle.ref_id) is handle:
@@ -507,6 +525,7 @@ class HandleStore:
             raise PrivacyViolationError("Legacy REF has no stored security policy.")
         return handle
 
+    @_store_locked
     def inspect(
         self,
         ref_or_short: str,
@@ -573,6 +592,7 @@ class HandleStore:
             return {"ref_id": ref_id, "view": "l0", "summary": summary}
         return {"view": "l0", **deepcopy(handle.to_metadata())}
 
+    @_store_locked
     def get_l2(self, ref_or_short: str, *, clearance: Optional[Clearance] = None) -> Any:
         ref_id = self.resolve_id(ref_or_short)
         self._check_acl(ref_id, clearance, context_label=f"read({ref_or_short})")
@@ -593,6 +613,7 @@ class HandleStore:
         record = self._decode_record(ref_id, raw)
         return record["payload"] if record is not None else json.loads(raw)
 
+    @_store_locked
     def purge(self, ref_or_short: str) -> bool:
         ref_id = self.resolve_id(ref_or_short)
         existed = ref_id in self._handles
@@ -601,6 +622,7 @@ class HandleStore:
         d2 = self.backend.delete(ref_id)
         return bool(existed or d1 or d2)
 
+    @_store_locked
     def sweep_expired(self, current_ms: Optional[int] = None) -> List[str]:
         t = now_ms() if current_ms is None else current_ms
         expired = [rid for rid, h in list(self._handles.items()) if h.is_expired(t)]
@@ -608,6 +630,7 @@ class HandleStore:
             self.purge(rid)
         return expired
 
+    @_store_locked
     def all_handles(self, *, include_ephemeral: bool = True) -> List[RefHandle]:
         if include_ephemeral:
             return list(self._handles.values())

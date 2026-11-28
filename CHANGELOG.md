@@ -2,14 +2,14 @@
 
 ## Unreleased
 
-Versions are not bumped yet. This section is the release notes for the next 1.x release.
+These changes sit on top of 1.2.1. Versions are not bumped yet, and this section is the release notes for the next 1.x release.
 
 ### Behavior changes to read before upgrading
 
 - **REST `DELETE` is now `irreversible`.** `wrap_http_endpoint` / `wrapHttpEndpoint` and `wrap_openapi_spec` / `wrapOpenApiSpec` used to class `DELETE` as `unverified_write`, the same as `POST`. An agent whose capability tops out at `unverified_write` now gets `CAPABILITY_ESCALATION` for a `DELETE` tool. Where deleting is intended, grant `max_effect="irreversible"`. The default rails then also require human approval for it. Kernels on the default read-only capability are unaffected. The other verbs keep their mapping: `GET`, `HEAD` and `OPTIONS` are `read`, `PUT` is `idempotent`, and everything else is `unverified_write`.
 - **TypeScript profile overrides now use the Python error code.** A profile payload that tries to override a core invariant is rejected with `INVARIANT_DOMINANCE_VIOLATION`. TypeScript used to emit `INVARIANT_VIOLATION`, so code that matched on the old value must be updated.
 - **TypeScript frame errors are coded.** `decodeNdjsonFrame` and `handleEnvelope` throw `SXPError` with `INVALID_FRAME` or `FRAME_TOO_LARGE` instead of a plain `Error`. An oversized frame passed to either now reports `FRAME_TOO_LARGE` instead of an uncoded error. The fetch handler already answered 413 for oversized bodies. `SXPError` extends `Error`, so existing `catch` blocks keep working.
-- **Upstream text is flattened to one line in the immutable prefix.** Rail descriptions, tool names, tool descriptions and catalog summaries can no longer open their own line or section there. Ordinary text is unchanged byte for byte, so prefix caches and token counts are unaffected. Text that contained line breaks or control characters now appears on a single line.
+- **Upstream text is flattened to one line in the immutable prefix.** Rail descriptions, tool names, tool descriptions and catalog summaries can no longer open their own line or section there. That includes the unified-mode catalog signatures, where a tool name containing a line break could otherwise forge a header line. Ordinary text is unchanged byte for byte, so prefix caches and token counts are unaffected. Text that contained line breaks or control characters now appears on a single line.
 
 ### Added
 

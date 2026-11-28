@@ -50,7 +50,11 @@ class TestAppsAndDataPrivacy(unittest.TestCase):
         )
         cat = kernel.connect_app(gh)
         self.assertIn("[CONNECTED APPS — L0 CATALOG]", kernel.project_immutable_prefix())
-        self.assertEqual(len(kernel.inspect(cat.short_id, view="fields")["data"]["actions"]), 1)
+        actions = kernel.inspect(cat.short_id, view="fields")["data"]["actions"]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["required_args"], ["title"])
+        self.assertNotIn("input_schema", actions[0])
+        self.assertIn("target or rail requires confirmation", kernel.project_immutable_prefix())
 
         # Live resource subscription + O(descendants) invalidation
         r = kernel.read_resource("app://github/README.md", subscribe=True)
