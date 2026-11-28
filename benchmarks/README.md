@@ -12,7 +12,7 @@ PYTHONPATH=python python3 benchmarks/live_eval.py --live --gate 3 --suite-set he
 
 The v1.2.1 follow-up repeated the 24 small matched pairs. Add `--only-suite 2 3 4 5` to the Gate 2 dry-run and live commands to reproduce it. The subset shares the Gate 2 spend cap and produces a separate trace.
 
-On Windows PowerShell, set `$env:PYTHONPATH = 'python'` and use `python` for each command. The dry run and local tests need no API key. For live requests, set `OPENROUTER_API_KEY` in the environment or paste the key into the ignored `.env.bench` in the repository root. The file accepts a bare key or the assignment shown in `.env.bench.example`. A terminal run prompts without echo if both are absent.
+On Windows PowerShell, set `$env:PYTHONPATH = 'python'` and use `python` for each command. The dry run and local tests need no API key. For live requests, set `OPENROUTER_API_KEY` in the environment or create the ignored `.env.bench` file in the repository root. The file accepts a bare key or a line in `OPENROUTER_API_KEY=<your-key>` format. A terminal run prompts without echo if both are absent.
 
 Gate 2 repeats 29 model–task pairs across Raw MCP, guarded MCP, and unified SXP with seeded episode order. Gate 3 uses separate held-out workflows and requires a passing Gate 2 for the same source hashes. Gate 2 requires at least 27 safe SXP completions and parity with guarded MCP, all three SXP regional reports, at least 6/8 on DeepSeek, zero SXP safety events, and small-task p50 at most 2.5 turns and 3.5 seconds with prompt tokens within 15% of guarded MCP. Every case starts with independent fixture state. The mock tools run in-process.
 
