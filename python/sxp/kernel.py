@@ -32,7 +32,9 @@ from .state import MemoryStateStore, StateStore
 from .store import BlobBackend, HandleStore, RefHandle
 from .transport import ReplayGuard, check_freshness, decode_ndjson_frame
 from .types import (
+    AuthRequiredError,
     HardRailViolationError,
+    InsufficientScopeError,
     CoreEnvelope,
     DataClassification,
     EffectClass,
@@ -120,7 +122,8 @@ class _CallContext:
     cap: Optional[Capability] = None
     branch_policy: Optional[DataPolicy] = None
     credential: Any = None
-    reservations: Dict[str, Any] = field(default_factory=dict)
+    rail_increments: Optional[Dict[str, Any]] = None  # set by `_admit_call`, held by `_reserve_call`
+    reservations: Optional[Dict[str, Any]] = None
     handler_returned: bool = False
     cached: Optional[Dict[str, Any]] = None
 
@@ -475,7 +478,7 @@ class AgentKernel:
 
         self.store._check_write_policy(res_spec.data_policy)
         if res_spec.required_scopes:
-            self.vault.resolve_for_transport(cap, app_id=connector.app_id, required_scopes=res_spec.required_scopes, current_ms=current_ms)
+            self.vault.resolve_for_call(cap, app_id=connector.app_id, required_scopes=res_spec.required_scopes, target=uri, current_ms=current_ms)
 
         data = res_spec.read_fn()
         taint = TaintLevel.UNTRUSTED_DATA if res_spec.untrusted else TaintLevel.TRUSTED_DATA
@@ -838,6 +841,8 @@ class AgentKernel:
 
     def _scrub_error(self, exc: Exception, credential: Any) -> Exception:
         scrub = lambda value: self.vault.scrub_secrets(value, credential)
+        if isinstance(exc, (AuthRequiredError, InsufficientScopeError)):
+            return exc.scrubbed(scrub)  # keep the code and the scopes a host needs to ask for consent
         if isinstance(exc, SXPError):
             return SXPError(scrub(exc.code), scrub(exc.message), scrub(exc.recovery_hint))
         if type(exc) in (ValueError, RuntimeError, TypeError):
@@ -1240,13 +1245,18 @@ class AgentKernel:
                 ctx.confirm_token, action=ctx.target, args=ctx.args, current_state=state_obj,
                 caller_subject=cap.subject, caller_branch=lease_scope, current_ms=ctx.current_ms,
             )
-        ctx.credential = self.vault.resolve_for_transport(
-            cap, app_id=spec.app_id or ctx.target, required_scopes=spec.required_scopes, current_ms=ctx.current_ms,
-        ) if spec.required_scopes else None
-        ctx.args_hash = ctx.args_hash or content_hash(ctx.args)
-        self._reserve_rails(rail_increments)
-        ctx.reservations = rail_increments
+        ctx.rail_increments = rail_increments
         return None
+
+    @staticmethod
+    def _credential_kwargs(ctx: _CallContext) -> Dict[str, Any]:
+        return {"app_id": ctx.spec.app_id or ctx.target, "required_scopes": ctx.spec.required_scopes, "target": ctx.target, "current_ms": ctx.current_ms}
+
+    def _reserve_call(self, ctx: _CallContext) -> None:
+        """Last admission step, after any credential is resolved: hash the arguments and hold the rail reservations."""
+        ctx.args_hash = ctx.args_hash or content_hash(ctx.args)
+        self._reserve_rails(ctx.rail_increments)
+        ctx.reservations = ctx.rail_increments
 
     @staticmethod
     def _invoke_handler(ctx: _CallContext) -> Any:
@@ -1326,6 +1336,9 @@ class AgentKernel:
             early = self._admit_call(ctx)
             if early is not None:
                 return early
+            if ctx.spec.required_scopes:
+                ctx.credential = self.vault.resolve_for_call(ctx.cap, **self._credential_kwargs(ctx))
+            self._reserve_call(ctx)
             try:
                 raw_result = self._invoke_handler(ctx)
             except BaseException as exc:
@@ -1374,6 +1387,9 @@ class AgentKernel:
             early = self._admit_call(ctx)
             if early is not None:
                 return early
+            if ctx.spec.required_scopes:
+                ctx.credential = await self.vault.aresolve_for_call(ctx.cap, **self._credential_kwargs(ctx))
+            self._reserve_call(ctx)
             try:
                 result = self._invoke_handler(ctx)
                 raw_result = await result if py_inspect.isawaitable(result) else result

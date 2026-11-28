@@ -10,11 +10,14 @@ import secrets
 import unicodedata
 import urllib.parse
 from copy import deepcopy
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+import inspect as py_inspect
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from .canonical import canonical_bytes
 from .privacy import DEFAULT_CLEARANCE, Clearance, _intersect_grants
 from .types import (
+    AuthRequiredError,
     CapabilityEscalationError,
+    InsufficientScopeError,
     EffectClass,
     HardRailViolationError,
     SXPError,
@@ -264,8 +267,14 @@ class CredentialVault:
     """Edge-only credential store. Raw OAuth tokens / API keys never enter HandleStore,
     CoreEnvelope, CausalDAG, or model contexts."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, token_provider: Optional[Callable[[str, str, Tuple[str, ...]], Any]] = None) -> None:
+        """`token_provider(subject, target, scopes)` lets the host fetch or refresh a token at call time.
+
+        It only supplies token material. It is consulted after the taint and capability-scope gates,
+        so it cannot widen what a capability allows. It may be sync or async (async needs `acall`).
+        """
         self._entries: Dict[str, _VaultEntry] = {}
+        self.token_provider = token_provider
 
     def register(
         self,
@@ -337,6 +346,64 @@ class CredentialVault:
             if entry.refresher is None or (entry.expires_at_ms is not None and t > entry.expires_at_ms):
                 raise CapabilityEscalationError(f"Credential '{cap.credential_ref}' has expired.")
         return entry.secret_payload
+
+    def _provider_scopes(self, cap: Capability, app_id: str, required_scopes: Iterable[str]) -> Tuple[str, ...]:
+        req = tuple(sorted(set(required_scopes)))
+        if cap.taint == TaintLevel.UNTRUSTED_DATA:
+            raise CapabilityEscalationError(
+                f"Tainted branch cannot resolve credentials for app '{app_id}'.",
+                "Run Reducer.extract() on untrusted data before calling authenticated apps.",
+            )
+        if not cap.credential_ref:  # same binding rule as the static path; attenuation drops scopes without it
+            raise CapabilityEscalationError(
+                f"No credential_ref bound on capability for app '{app_id}'.",
+                "Bind a credential_ref (any label) on the capability; the token_provider supplies the token itself.",
+            )
+        if "*" not in cap.credential_scopes and not set(req).issubset(cap.credential_scopes):
+            raise CapabilityEscalationError(
+                f"Capability credential_scopes {sorted(cap.credential_scopes)} missing {sorted(set(req) - cap.credential_scopes)}."
+            )
+        return req
+
+    @staticmethod
+    def _accept_token(token: Any, scopes: Tuple[str, ...], target: str) -> Any:
+        if token is None or token == "" or token == {}:
+            raise AuthRequiredError(f"No credential is available for '{target}'.", scopes, target=target)
+        return token
+
+    @staticmethod
+    def _provider_failed(exc: Exception, scopes: Tuple[str, ...], target: str) -> Exception:
+        # Provider messages can embed the token it just handled, so keep only the typed scope metadata.
+        if isinstance(exc, InsufficientScopeError):
+            return InsufficientScopeError(f"The credential for '{target}' lacks required scopes.", exc.required_scopes or scopes, target=target)
+        return AuthRequiredError(f"No credential is available for '{target}'.", getattr(exc, "required_scopes", None) or scopes, target=target)
+
+    def resolve_for_call(self, cap: Capability, *, app_id: str, required_scopes: Iterable[str], target: str, current_ms: Optional[int] = None) -> Any:
+        """Resolve a credential for one call. Uses the host's `token_provider` when one is set."""
+        if self.token_provider is None:
+            return self.resolve_for_transport(cap, app_id=app_id, required_scopes=required_scopes, current_ms=current_ms)
+        scopes = self._provider_scopes(cap, app_id, required_scopes)
+        try:
+            token = self.token_provider(cap.subject, target, scopes)
+        except Exception as exc:
+            raise self._provider_failed(exc, scopes, target) from None
+        if py_inspect.isawaitable(token):
+            if py_inspect.iscoroutine(token):
+                token.close()
+            raise TypeError("An async token_provider requires acall().")
+        return self._accept_token(token, scopes, target)
+
+    async def aresolve_for_call(self, cap: Capability, *, app_id: str, required_scopes: Iterable[str], target: str, current_ms: Optional[int] = None) -> Any:
+        if self.token_provider is None:
+            return self.resolve_for_transport(cap, app_id=app_id, required_scopes=required_scopes, current_ms=current_ms)
+        scopes = self._provider_scopes(cap, app_id, required_scopes)
+        try:
+            token = self.token_provider(cap.subject, target, scopes)
+            if py_inspect.isawaitable(token):
+                token = await token
+        except Exception as exc:
+            raise self._provider_failed(exc, scopes, target) from None
+        return self._accept_token(token, scopes, target)
 
     @staticmethod
     def _extract_secret_strings(payload: Any) -> List[str]:

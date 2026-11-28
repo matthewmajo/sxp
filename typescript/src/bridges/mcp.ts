@@ -1,7 +1,7 @@
 import { AppConnector, ElicitationNeeded } from "../apps.js";
 import { attenuateCapability, type AgentKernel } from "../kernel.js";
 import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, mergePolicyWatermark, intersectClearance } from "../privacy.js";
-import { CLASSIFICATION_RANK, EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type DataPolicy, type EffectClass } from "../types.js";
+import { CLASSIFICATION_RANK, EFFECT_RANK, ScopeError, SXPError, SXP_VERSION, type Clearance, type DataPolicy, type EffectClass } from "../types.js";
 import { contentHash } from "../canonical.js";
 import { MAX_FRAME_BYTES, readFrame } from "../transport.js";
 import { ResultProjection } from "../policy.js";
@@ -280,7 +280,10 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
       try {
         res = await kernel.callInbound("mcp", namespace, name, args, { preview, confirmToken, capability: cap });
       } catch (err) {
-        return { jsonrpc: "2.0", id: request.id, result: { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] } };
+        const failure: Record<string, unknown> = { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] };
+        // AUTH_REQUIRED / INSUFFICIENT_SCOPE: tell the client which consent to request.
+        if (err instanceof ScopeError) failure._meta = { "io.sxp/error": err.toDict() };
+        return { jsonrpc: "2.0", id: request.id, result: failure };
       }
 
       if (res.elicitation && modern) {

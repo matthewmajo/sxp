@@ -716,7 +716,10 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text_out}], "structuredContent": structured, "_meta": meta}}
         except Exception as exc:
             message = exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else "Tool execution failed."
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": message}], "isError": True}}
+            failure: Dict[str, Any] = {"content": [{"type": "text", "text": message}], "isError": True}
+            if hasattr(exc, "required_scopes"):  # AUTH_REQUIRED / INSUFFICIENT_SCOPE: tell the client which consent to request
+                failure["_meta"] = {"io.sxp/error": exc.to_dict()}
+            return {"jsonrpc": "2.0", "id": req_id, "result": failure}
 
     if method == "resources/list":
         resources = [

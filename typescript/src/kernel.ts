@@ -5,7 +5,7 @@ import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
 import { CORE_PROFILE, checkFreshness, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
-  CLASSIFICATION_RANK, EFFECT_RANK, SXPError, TAINT_RANK,
+  CLASSIFICATION_RANK, EFFECT_RANK, ScopeError, SXPError, TAINT_RANK,
   type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
   type EffectClass, type ElicitationRequest, type HardRail, type ProjectionMode, type RefHandle,
 } from "./types.js";
@@ -545,7 +545,7 @@ export class AgentKernel {
     const cap = this.capability;
     checkClearance(cap.clearance ?? DEFAULT_CLEARANCE, policy, "resource_branch");
     if (opts?.callerClearance) checkClearance(opts.callerClearance, policy, "resource_caller");
-    if (spec.requiredScopes?.length) this.vault.resolveForTransport(opts?.callerClearance ? shedForTaint(cap) : cap, connector.appId, spec.requiredScopes);
+    if (spec.requiredScopes?.length) await this.vault.resolve(opts?.callerClearance ? shedForTaint(cap) : cap, connector.appId, spec.requiredScopes, uri);
     const data = await spec.readFn();
     const taint = spec.untrusted ? "untrusted_data" : "trusted_data";
     const handle = await this.store.put(data, { label: uri, taint, policy });
@@ -1021,7 +1021,7 @@ export class AgentKernel {
             throw new SXPError("TAINTED_EGRESS", "Branch read untrusted data before execution.");
         }
         if (spec.sinkClearance || spec.externalEgress) checkClearance(spec.sinkClearance ?? DEFAULT_CLEARANCE, currentPolicy, target);
-        const resolvedCred = spec.requiredScopes?.length ? this.vault.resolveForTransport(ratified ? executionCap : currentCap, spec.appId ?? target, spec.requiredScopes) : undefined;
+        const resolvedCred = spec.requiredScopes?.length ? await this.vault.resolve(ratified ? executionCap : currentCap, spec.appId ?? target, spec.requiredScopes, target) : undefined;
         let result: unknown;
         try {
           result = await spec.fn(args, resolvedCred);
@@ -1042,7 +1042,10 @@ export class AgentKernel {
             return { preview: false, pausedForElicitation: true, elicitation: req, handle: null };
           }
           if (resolvedCred !== undefined) {
-            throw new Error(String(this.vault.scrubSecrets(err instanceof Error ? err.message : String(err), resolvedCred)));
+            const scrub = (value: string): string => String(this.vault.scrubSecrets(value, resolvedCred));
+            if (err instanceof ScopeError) throw err.scrubbed(scrub); // keep the code and the scopes a host needs to ask for consent
+            if (err instanceof SXPError) throw new SXPError(err.code, scrub(err.message), err.recoveryHint === undefined ? undefined : scrub(err.recoveryHint));
+            throw new Error(scrub(err instanceof Error ? err.message : String(err)));
           }
           throw err;
         }
