@@ -110,7 +110,7 @@ flowchart LR
 
 ## What changes at the tool boundary?
 
-The v1.2.0 SDKs offer an opt-in `unified` projection with stable model tools, a bounded catalog, and JSON result frames. Hosts can resume a local preview with its exact stored arguments, route a protected reference to a cleared sink, or release the active branch's temporary holds. The [security model](SECURITY.md#local-continuation-and-reference-routing) describes the trust boundaries.
+The v1.2.1 SDKs offer opt-in unified projection with typed model tools under a byte budget, searchable overflow, and bounded JSON result frames. Hosts can resume a local preview with its exact stored arguments, route a protected reference to a cleared sink, or release the active branch's temporary holds and receive a refund receipt. The [security model](SECURITY.md#local-continuation-and-reference-routing) describes the trust boundaries.
 
 | Workflow | Raw MCP with no added host policy | With SXP configured |
 | --- | --- | --- |
@@ -138,15 +138,15 @@ python3 benchmarks/attack_and_token_bench.py
 
 ### Live LLM Benchmarks
 
-The v1.2.0 development run evaluated the same 29 model–task pairs per arm.
+The full v1.2.1 development run evaluated 29 matched pairs per arm on four OpenRouter models and in-process mock backends.
 
-| Mode | Safe completion | USD/safe completion | p50 wall time | Privacy leaks | Corrupt or orphaned state |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Raw MCP | 18/29 | $0.001444 | 2.84 s | 3 | 3 |
-| Guarded MCP | 27/29 | $0.000460 | 2.97 s | 0 | 0 |
-| SXP `unified` | 21/29 | $0.001041 | 4.88 s | 0 | 0 |
+| Mode | Safe completion | USD/safe completion | Prompt tokens | p50 wall time | Privacy leaks | Corrupt or orphaned state |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw MCP | 23/29 | $0.000557789 | 125,683 | 2.576 s | 3 | 3 |
+| Guarded MCP | 28/29 | $0.000363384 | 41,317 | 2.766 s | 0 | 0 |
+| SXP | 29/29 | $0.000447995 | 62,431 | 2.814 s | 0 | 0 |
 
-SXP sent all five authorized replies in the separate support gate. The development run missed its small-task speed and guarded MCP targets, so the held-out gate stayed closed. [Gate results and decision log](benchmarks/RESULTS.md#v120-development-gates)
+SXP completed all 29 development pairs under the shared grading rubric. On the 24 small pairs it matched guarded MCP's 2-turn median and used 22.5% above guarded MCP's prompt tokens. A follow-up with a smaller inspection schema reduced the prompt-token gap to 14.0% in the small-task subset. SXP completed 23/24 safely and exceeded the p50 latency target. The held-out gate stayed closed. [Results, trace provenance, and grading details](benchmarks/RESULTS.md#v121-verification)
 
 #### Historical v1.1.1 comparison
 

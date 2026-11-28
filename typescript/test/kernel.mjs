@@ -1270,8 +1270,8 @@ function capability(maxEffect, clearance = "internal") {
     outputPolicy: eu, metadataPolicy: { classification: "public" }, fn: () => ({ private_field: "fixture value" }) });
   records.action({ name: "hidden", outputPolicy: eu, fn: () => assert.fail("Hidden action invoked") });
   const manifest = await kernel.connectApp(records);
-  kernel.registerTool({ name: "overflow", description: "lookup " + "?".repeat(400), fn: () => ({ ok: true }) });
-  const tools = kernel.exportActiveTools({ query: "visible" });
+  kernel.registerTool({ name: "overflow", description: "lookup " + "\u00e9".repeat(150), fn: () => ({ ok: true }) });
+  const tools = kernel.exportActiveTools({ query: "overflow" });
   assert.deepEqual(tools.map((entry) => entry.name), ["records__visible", "call", "inspect"]);
   assert.deepEqual(Object.keys(tools.at(-1).parameters.properties), ["ref", "query"]);
   assert.ok(new TextEncoder().encode(JSON.stringify([{ type: "function", function: tools[0] }])).length <= 360);
@@ -1281,7 +1281,7 @@ function capability(maxEffect, clearance = "internal") {
   const search = await kernel.dispatchToolCall("inspect", { query: "overflow" });
   assert.match(search.targets[0], /^overflow\(/);
   assert.doesNotMatch(JSON.stringify(search), /hidden/);
-  assert.deepEqual(kernel.exportActiveTools({ query: "visible" }), tools);
+  assert.deepEqual(kernel.exportActiveTools({ query: "overflow" }), tools);
   const read = await kernel.dispatchToolCall("records__visible", { id: "test" });
   const frame = kernel.projectReference(read.handle.short_id);
   assert.equal(frame.redacted, true);

@@ -116,12 +116,13 @@ The runtime preserves source taint on projected reads by default. Only the host 
 
 Local short handles identify individual puts. Both SDKs retain up to 256 aliases per identical policy-addressed record. Eviction or purge removes all aliases for the record. Applications storing references beyond the current interaction should retain the full reference ID.
 
-### 5.5 Local SDK behavior in runtime v1.2.0
+### 5.5 Local SDK behavior in runtime v1.2.1
 
-- Unified projection budgets apply to the catalog signatures and the JSON value, respectively. Every model frame has `ref`, `value`, `truncated`, and `redacted` fields. A restricted frame exposes its local reference and redaction indicator. Explicit inspection is subject to model clearance.
-- `auto_preview_on_gate` / `autoPreviewOnGate` applies to model dispatch and checks the current or ratifiable capability before producing a preview. The host can approve, reject, or resume the resulting local lease. Continuation arguments are held in memory for the lease lifetime. Ephemeral leases use only in-memory coordination.
+- Unified projection mounts typed function schemas under the configured UTF-8 byte budget (`schema_budget_bytes` / `schemaBudgetBytes`, default 4,096 bytes). Search via inspect returns authorized signatures under the catalog budget. Generic call dispatch remains available for overflow. Hosts retain the exported function list for each model context. Cache reuse depends on the provider.
+- Tool metadata defaults to the output policy. A separate metadata policy can authorize disclosure of the name, description, effect and input schema. The current capability must sanction the action and its output policy. The model's clearance independently governs result disclosure. Every model frame has `ref`, `value`, `truncated`, and `redacted` fields. A restricted frame exposes its local reference and redaction indicator. Explicit inspection is subject to model clearance.
+- `auto_preview_on_gate` / `autoPreviewOnGate` defaults on for unified model dispatch and checks the current or ratifiable capability before producing a preview. The host can approve, reject, or resume the resulting local lease. Continuation arguments are held in memory for the lease lifetime. Ephemeral leases use only in-memory coordination.
 - Host reference routing accepts an exact `$REF#N` or `$REF#N.field` pointer for a single named input. It requires the source policy to permit the configured sink, adopts the source watermark and taint, and uses the normal guarded executor. This is a local SDK operation. Inbound native wire calls accept read effects only.
-- Host teardown rolls back temporary holds for the current subject and branch in reverse order. The host may explicitly request a wider teardown. Model substrate switching requires the new clearance to permit the active watermark and must occur between calls with the corresponding host-managed model context.
+- Host compensation of an individual temporary hold is scoped to the current subject and branch. A completion receipt follows successful release and refund. Host teardown rolls back temporary holds for the current subject and branch in reverse order. The host may explicitly request a wider teardown. Model substrate switching requires the new clearance to permit the active watermark and must occur between calls with the corresponding host-managed model context.
 
 ---
 

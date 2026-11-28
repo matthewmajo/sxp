@@ -101,8 +101,8 @@ class TestV12Upgrades(unittest.TestCase):
                          output_policy=eu, metadata_policy=DataPolicy(classification=DataClassification.PUBLIC))
         connector.action("hidden", lambda _: self.fail("Hidden action invoked"), output_policy=eu)
         manifest = kernel.connect_app(connector)
-        kernel.register_tool("overflow", lambda _: {"ok": True}, description="lookup " + "?" * 400)
-        tools = export_tools_openai(kernel, query="visible")
+        kernel.register_tool("overflow", lambda _: {"ok": True}, description="lookup " + "\u00e9" * 150)
+        tools = export_tools_openai(kernel, query="overflow")
         names = [entry["function"]["name"] for entry in tools]
         self.assertEqual(names, ["records__visible", "call", "inspect"])
         self.assertEqual(set(tools[-1]["function"]["parameters"]["properties"]), {"ref", "query"})
@@ -113,7 +113,7 @@ class TestV12Upgrades(unittest.TestCase):
         search = kernel.dispatch_tool_call("inspect", {"query": "overflow"})
         self.assertTrue(search["targets"][0].startswith("overflow("))
         self.assertNotIn("hidden", str(search))
-        self.assertEqual(tools, export_tools_openai(kernel, query="visible"))
+        self.assertEqual(tools, export_tools_openai(kernel, query="overflow"))
         self.assertNotIn("private_field", str(kernel.project_reference(
             kernel.dispatch_tool_call("records__visible", {"id": "test"})["handle"].short_id)))
         for name, args in (("records__hidden", {}), ("call", {"target": "records.hidden", "args": {}}),
