@@ -3,7 +3,7 @@ import { contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
 import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
-import { CORE_PROFILE, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
+import { CORE_PROFILE, checkFreshness, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
   CLASSIFICATION_RANK, EFFECT_RANK, SXPError, TAINT_RANK,
   type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
@@ -1082,17 +1082,24 @@ export class AgentKernel {
       replayGuard?: ReplayGuard;
       callerClearance?: Clearance;
       railsCache?: Map<string, HardRail[]>;
+      /** Require `payload.iat_ms` to be within this many milliseconds of now. */
+      freshnessWindowMs?: number;
     }
   ): Promise<CoreEnvelope> {
     if (typeof envelopeOrLine !== "string" && opts?.signingSecret !== undefined) {
       throw new Error("Wire authentication requires a signed frame.");
+    }
+    const windowMs = opts?.freshnessWindowMs;
+    if (windowMs !== undefined && (!Number.isSafeInteger(windowMs) || windowMs < 1)) {
+      throw new RangeError("freshnessWindowMs must be a positive integer.");
     }
     const env = typeof envelopeOrLine === "string"
       ? await decodeNdjsonFrame(envelopeOrLine, opts?.railsCache, { signingSecret: opts?.signingSecret })
       : envelopeOrLine;
     const { id: _declared, ...body } = env;
     const expectedId = await contentHash(body);
-    if (env.id !== expectedId) throw new Error("Envelope integrity mismatch.");
+    if (env.id !== expectedId) throw new SXPError("INVALID_FRAME", "Envelope integrity mismatch.");
+    if (windowMs !== undefined) checkFreshness(env.payload ?? {}, windowMs);
     if (opts?.replayGuard) opts.replayGuard.checkAndRecord(env.id);
 
     const payload = env.payload ?? {};
@@ -1112,8 +1119,9 @@ export class AgentKernel {
     if (scope !== undefined && scope !== null && typeof scope !== "string") throw new SXPError("INVALID_SCOPE", "Wire scope must be a string.");
     const profilePayload = payload.profile_payload;
     if (profilePayload && typeof profilePayload === "object") {
-      for (const key of ["bypass_rails", "override_taint", "clear_taint", "disable_budget", "downgrade_effect"]) {
-        if (Object.hasOwn(profilePayload, key)) throw new SXPError("INVARIANT_VIOLATION", `Profile may not override '${key}'.`);
+      const overridden = ["bypass_rails", "clear_taint", "disable_budget", "downgrade_effect", "override_taint"].filter((key) => Object.hasOwn(profilePayload, key));
+      if (overridden.length) {
+        throw new SXPError("INVARIANT_DOMINANCE_VIOLATION", `Profile payload attempted to override core invariants: ${JSON.stringify(overridden)}.`);
       }
     }
     const remote = readCapability(env.capability);
@@ -1195,6 +1203,8 @@ export class AgentKernel {
 
   projectImmutablePrefix(): string {
     if (this.cachedPrefix !== null) return this.cachedPrefix;
+    // Upstream text must not be able to open its own line or section in the prefix.
+    const oneLine = (text: unknown): string => String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ").replace(/^ +| +$/g, "");
     const lines: string[] = [];
     if (this.includeOrientation && (this.targets.size > 0 || this.appCatalogs.size > 0)) {
       lines.push("[EXECUTION MODEL]");
@@ -1203,18 +1213,18 @@ export class AgentKernel {
     }
     if (this.rails.length > 0) {
       lines.push(this.mode === "compact" ? "[RAILS]" : "[HARD RAILS]");
-      for (const r of this.rails) lines.push(`- ${r.description}`);
+      for (const r of this.rails) lines.push(`- ${oneLine(r.description)}`);
     }
     const flatTargets = [...this.targets.values()].filter((t) => !t.hiddenFromFlatPrefix);
     if (flatTargets.length > 0) {
       lines.push("[TARGETS]");
       for (const t of flatTargets.sort((a, b) => a.name.localeCompare(b.name))) {
-        lines.push(this.mode === "compact" ? `- ${t.name}(${t.effect})` : `- ${t.name} (effect: ${t.effect}): ${t.description ?? ""}`);
+        lines.push(this.mode === "compact" ? `- ${oneLine(t.name)}(${t.effect})` : `- ${oneLine(t.name)} (effect: ${t.effect}): ${oneLine(t.description ?? "")}`);
       }
     }
     if (this.appCatalogs.size > 0) {
       lines.push(this.mode === "compact" ? "[APPS]" : "[CONNECTED APPS — L0 CATALOG]");
-      for (const [, ref] of [...this.appCatalogs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) lines.push(`- [${ref.short_id}] ${ref.l0_summary}`);
+      for (const [, ref] of [...this.appCatalogs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) lines.push(`- [${ref.short_id}] ${oneLine(ref.l0_summary)}`);
     }
     this.cachedPrefix = lines.join("\n");
     return this.cachedPrefix;

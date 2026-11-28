@@ -76,6 +76,14 @@ class SXPError(Exception):
         return f"Blocked ({self.code}): {self.message}"
 
 
+class WireError(SXPError, ValueError):
+    """A wire frame was malformed, oversized, unauthenticated, stale or replayed.
+
+    Carries a portable `code` (`INVALID_FRAME`, `FRAME_TOO_LARGE`, `INVALID_ENVELOPE_SIGNATURE`,
+    `REPLAY_DETECTED`, `STALE_ENVELOPE`). It is also a `ValueError` so 1.0 and 1.1 callers keep working.
+    """
+
+
 class CapabilityEscalationError(SXPError):
     def __init__(self, message: str, recovery_hint: Optional[str] = None):
         super().__init__("CAPABILITY_ESCALATION", message, recovery_hint)

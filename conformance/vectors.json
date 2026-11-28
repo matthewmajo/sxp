@@ -732,5 +732,24 @@
   "ref_policy_addressing_v2": {
     "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     "expected_ref_id": "sha256:fdb029f225f30804398c5a4d0e286389bdab135e802b27e0969a39facccef7e2"
+  },
+  "wire_freshness": {
+    "window_ms": 60000,
+    "now_ms": 1800000000000,
+    "cases": [
+      {"name": "exact_now", "payload": {"iat_ms": 1800000000000}, "expected": "ok"},
+      {"name": "past_boundary_is_inclusive", "payload": {"iat_ms": 1799999940000}, "expected": "ok"},
+      {"name": "future_boundary_is_inclusive", "payload": {"iat_ms": 1800000060000}, "expected": "ok"},
+      {"name": "integral_float_is_an_integer", "payload": {"iat_ms": 1800000000000.0}, "expected": "ok"},
+      {"name": "one_ms_too_old", "payload": {"iat_ms": 1799999939999}, "expected": "STALE_ENVELOPE"},
+      {"name": "one_ms_too_far_ahead", "payload": {"iat_ms": 1800000060001}, "expected": "STALE_ENVELOPE"},
+      {"name": "missing", "payload": {"target": "echo"}, "expected": "STALE_ENVELOPE"},
+      {"name": "null", "payload": {"iat_ms": null}, "expected": "STALE_ENVELOPE"},
+      {"name": "string", "payload": {"iat_ms": "1800000000000"}, "expected": "STALE_ENVELOPE"},
+      {"name": "boolean", "payload": {"iat_ms": true}, "expected": "STALE_ENVELOPE"},
+      {"name": "fractional", "payload": {"iat_ms": 1800000000000.5}, "expected": "STALE_ENVELOPE"},
+      {"name": "negative", "payload": {"iat_ms": -1}, "expected": "STALE_ENVELOPE"},
+      {"name": "beyond_safe_integer", "payload": {"iat_ms": 9007199254740993}, "expected": "STALE_ENVELOPE"}
+    ]
   }
 }

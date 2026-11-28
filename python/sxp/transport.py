@@ -5,6 +5,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import sys
 import threading
 from typing import Any, Callable, Dict, IO, Iterator, List, Optional
@@ -14,26 +15,33 @@ import zlib
 from .canonical import canonical_bytes, canonical_json, content_hash
 from .privacy import Clearance
 from .realtime import CORE_PROFILE, negotiate_0rtt_profile
-from .types import CoreEnvelope, ProfileDescriptor, SXPError, now_ms
+from .state import StateStore
+from .types import CoreEnvelope, ProfileDescriptor, SXPError, WireError, now_ms
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap prevents decompression / line OOM bombs
 MAX_RAILS_CACHE_ENTRIES = 256
-
-
-class _FrameTooLarge(ValueError):
-    pass
+_MAX_SAFE_INTEGER = 2**53 - 1
 
 
 class ReplayGuard:
-    """Bounded replay protection cache tracking seen CoreEnvelope IDs with TTL eviction."""
+    """Replay protection that remembers envelope IDs for `ttl_ms`.
 
-    def __init__(self, *, max_entries: int = 4096, ttl_ms: int = 300_000) -> None:
+    In memory by default, bounded by `max_entries`. Pass a `StateStore` to survive restarts and to
+    share the window between workers (for example `SQLiteStateStore`).
+    """
+
+    def __init__(self, *, max_entries: int = 4096, ttl_ms: int = 300_000, state_store: Optional[StateStore] = None) -> None:
         self.max_entries = max_entries
         self.ttl_ms = ttl_ms
+        self._store = state_store
         self._seen: OrderedDict[str, int] = OrderedDict()
 
     def check_and_record(self, envelope_id: str, *, current_ms: Optional[int] = None) -> None:
         t = now_ms() if current_ms is None else current_ms
+        if self._store is not None:
+            if not self._store.check_and_mark_nonce(envelope_id, ttl_ms=self.ttl_ms, current_ms=t):
+                raise WireError("REPLAY_DETECTED", f"REPLAY_DETECTED: Duplicate envelope id {envelope_id}")
+            return
         cutoff = t - self.ttl_ms
         while self._seen:
             oldest_id, oldest_ts = next(iter(self._seen.items()))
@@ -41,10 +49,23 @@ class ReplayGuard:
                 break
             self._seen.popitem(last=False)
         if envelope_id in self._seen:
-            raise ValueError(f"REPLAY_DETECTED: Duplicate envelope id {envelope_id}")
+            raise WireError("REPLAY_DETECTED", f"REPLAY_DETECTED: Duplicate envelope id {envelope_id}")
         self._seen[envelope_id] = t
         while len(self._seen) > self.max_entries:
             self._seen.popitem(last=False)
+
+
+def check_freshness(payload: Dict[str, Any], window_ms: int, *, current_ms: Optional[int] = None) -> None:
+    """Reject a request whose `payload.iat_ms` is missing, malformed, or more than `window_ms` from now.
+
+    The window is symmetric, so a `ReplayGuard` must remember IDs for at least `2 * window_ms`.
+    Together they bound replay: nothing outside the window is accepted and nothing inside it twice.
+    """
+    iat = payload.get("iat_ms")
+    now = now_ms() if current_ms is None else current_ms
+    valid = type(iat) in (int, float) and math.isfinite(iat) and iat == int(iat) and 0 <= iat <= _MAX_SAFE_INTEGER
+    if not valid or abs(now - int(iat)) > window_ms:
+        raise WireError("STALE_ENVELOPE", "Request iat_ms is missing, malformed or outside the freshness window.")
 
 
 def sign_envelope(envelope: CoreEnvelope, secret: bytes) -> str:
@@ -64,15 +85,15 @@ def verify_envelope(envelope: CoreEnvelope, secret: bytes, signature: str) -> bo
 def _decompress_bounded(data: bytes, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
     decomp = zlib.decompressobj()
     if len(data) > max_bytes or max_bytes < 1:
-        raise _FrameTooLarge("Compressed payload exceeds max limit.")
+        raise WireError("FRAME_TOO_LARGE", "Compressed payload exceeds max limit.")
     try:
         out = decomp.decompress(data, max_bytes + 1)
     except zlib.error as exc:
-        raise ValueError("Invalid deflate data.") from exc
+        raise WireError("INVALID_FRAME", "Invalid deflate data.") from exc
     if decomp.unconsumed_tail or len(out) > max_bytes:
-        raise _FrameTooLarge(f"Decompressed payload exceeds max limit ({max_bytes} bytes).")
+        raise WireError("FRAME_TOO_LARGE", f"Decompressed payload exceeds max limit ({max_bytes} bytes).")
     if not decomp.eof or decomp.unused_data:
-        raise ValueError("Incomplete or trailing deflate data.")
+        raise WireError("INVALID_FRAME", "Incomplete or trailing deflate data.")
     return out
 
 
@@ -112,38 +133,38 @@ def decode_ndjson_frame(
 ) -> CoreEnvelope:
     raw_len = len(line) if isinstance(line, bytes) else len(line.encode("utf-8"))
     if raw_len > max_frame_bytes:
-        raise ValueError(f"NDJSON frame exceeds max size ({max_frame_bytes} bytes).")
+        raise WireError("FRAME_TOO_LARGE", f"NDJSON frame exceeds max size ({max_frame_bytes} bytes).")
     text = line.decode("utf-8") if isinstance(line, bytes) else line
     data = json.loads(text.strip())
     if not isinstance(data, dict):
-        raise ValueError("Wire frame must contain an envelope object.")
+        raise WireError("INVALID_FRAME", "Wire frame must contain an envelope object.")
     wire_sig = data.pop("$sig", None)
     if set(data) != {"id", "causal_parent", "capability", "budget", "effect", "rails", "provenance", "profile", "payload"}:
-        raise ValueError("Wire frame has missing or unexpected envelope fields.")
+        raise WireError("INVALID_FRAME", "Wire frame has missing or unexpected envelope fields.")
     if not all(isinstance(data[field], dict) for field in ("capability", "budget", "profile", "payload")) or not isinstance(data["rails"], list):
-        raise ValueError("Wire envelope contains invalid field types.")
+        raise WireError("INVALID_FRAME", "Wire envelope contains invalid field types.")
     rails = data.get("rails")
     used_ref = False
     if rails_cache is not None and isinstance(rails, list) and len(rails) == 1 and isinstance(rails[0], dict) and "$rails_ref" in rails[0]:
         rh = rails[0]["$rails_ref"]
         if rh not in rails_cache:
-            raise ValueError(f"Missing cached rails for ref {rh}")
+            raise WireError("INVALID_FRAME", f"Missing cached rails for ref {rh}")
         data["rails"] = rails_cache[rh]
         used_ref = True
 
     expected_id = content_hash({key: value for key, value in data.items() if key != "id"})
     if data["id"] != expected_id:
-        raise ValueError("Envelope integrity error: declared ID does not match the wire body.")
+        raise WireError("INVALID_FRAME", "Envelope integrity error: declared ID does not match the wire body.")
     env = CoreEnvelope.from_dict(data)
     if env.compute_id() != expected_id:
-        raise ValueError("Envelope body does not match the canonical schema.")
+        raise WireError("INVALID_FRAME", "Envelope body does not match the canonical schema.")
 
     if signing_secret is not None:
         if not isinstance(wire_sig, str) or not verify_envelope(env, signing_secret, wire_sig):
-            raise ValueError("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed HMAC verification.")
+            raise WireError("INVALID_ENVELOPE_SIGNATURE", "INVALID_ENVELOPE_SIGNATURE: Wire envelope failed HMAC verification.")
     if verify_fn is not None:
         if not isinstance(wire_sig, str) or not verify_fn(env, wire_sig):
-            raise ValueError("INVALID_ENVELOPE_SIGNATURE: Wire envelope failed verifier check.")
+            raise WireError("INVALID_ENVELOPE_SIGNATURE", "INVALID_ENVELOPE_SIGNATURE: Wire envelope failed verifier check.")
 
     # Populate rails_cache ONLY after envelope integrity & signature pass, keeping cache bounded
     if rails_cache is not None and not used_ref and isinstance(env.rails, list) and env.rails and len(rails_cache) < MAX_RAILS_CACHE_ENTRIES:
@@ -172,7 +193,7 @@ def decode_batch(
     verify_fn: Optional[Callable[[CoreEnvelope, str], bool]] = None,
 ) -> List[CoreEnvelope]:
     if not compressed and len(payload) > max_bytes:
-        raise ValueError(f"Batch payload exceeds max limit ({max_bytes} bytes).")
+        raise WireError("FRAME_TOO_LARGE", f"Batch payload exceeds max limit ({max_bytes} bytes).")
     raw = _decompress_bounded(payload, max_bytes=max_bytes) if compressed else payload
     return [
         decode_ndjson_frame(line, rails_cache=rails_cache, max_frame_bytes=max_bytes, signing_secret=signing_secret, verify_fn=verify_fn)
@@ -193,7 +214,7 @@ class StdioTransport:
     def receive_all(self, *, signing_secret: Optional[bytes] = None) -> Iterator[CoreEnvelope]:
         while raw_line := self.reader.readline(MAX_FRAME_BYTES + 1):
             if len(raw_line) > MAX_FRAME_BYTES:
-                raise ValueError("NDJSON frame exceeds max size.")
+                raise WireError("FRAME_TOO_LARGE", "NDJSON frame exceeds max size.")
             if not raw_line.strip():
                 continue
             yield decode_ndjson_frame(raw_line, signing_secret=signing_secret)
@@ -241,7 +262,7 @@ class HttpTransport:
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             resp_raw = resp.read(self.max_response_bytes + 1)
             if len(resp_raw) > self.max_response_bytes:
-                raise ValueError(f"HTTP response exceeds max size ({self.max_response_bytes} bytes).")
+                raise WireError("FRAME_TOO_LARGE", f"HTTP response exceeds max size ({self.max_response_bytes} bytes).")
             if resp.headers.get("Content-Encoding") == "deflate":
                 resp_raw = _decompress_bounded(resp_raw, max_bytes=self.max_response_bytes)
             remote_hdr = resp.headers.get("X-SXP-Profiles", CORE_PROFILE)
@@ -271,11 +292,20 @@ class SXPHttpServer:
         caller_clearance: Optional[Clearance] = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
         allow_unsigned: bool = False,
+        freshness_window_ms: Optional[int] = None,
     ) -> None:
         if signing_secret == b"" or (signing_secret is None and not allow_unsigned):
             raise ValueError("Provide a wire signing secret or explicitly enable unsigned requests.")
+        if freshness_window_ms is not None:
+            if type(freshness_window_ms) is not int or freshness_window_ms < 1:
+                raise ValueError("freshness_window_ms must be a positive integer.")
+            if replay_guard is None:
+                replay_guard = ReplayGuard(ttl_ms=max(300_000, 2 * freshness_window_ms))
+            elif replay_guard.ttl_ms < 2 * freshness_window_ms:
+                raise ValueError("The ReplayGuard must remember IDs for at least twice the freshness window.")
         self.kernel = kernel
         self.signing_secret = signing_secret
+        self.freshness_window_ms = freshness_window_ms
         self.replay_guard = replay_guard or ReplayGuard()
         self.caller_clearance = caller_clearance
         if not 1 <= max_frame_bytes <= MAX_FRAME_BYTES:
@@ -308,6 +338,7 @@ class SXPHttpServer:
                             replay_guard=parent.replay_guard,
                             caller_clearance=parent.caller_clearance,
                             rails_cache=parent._rails_cache,
+                            freshness_window_ms=parent.freshness_window_ms,
                         )
                         out_raw = encode_ndjson_frame(reply, signing_secret=parent.signing_secret)
                     if len(out_raw) > parent.max_frame_bytes:
@@ -325,14 +356,10 @@ class SXPHttpServer:
                     self.send_header("Content-Length", str(len(out_raw)))
                     self.end_headers()
                     self.wfile.write(out_raw)
-                except _FrameTooLarge:
-                    self.wire_error(413, "FRAME_TOO_LARGE")
                 except SXPError as exc:
-                    self.wire_error(400, exc.code)
-                except (ValueError, TypeError, KeyError) as exc:
-                    prefix = str(exc).split(":", 1)[0]
-                    code = prefix if prefix in {"REPLAY_DETECTED", "INVALID_ENVELOPE_SIGNATURE"} else "INVALID_FRAME"
-                    self.wire_error(400, code)
+                    self.wire_error(413 if exc.code == "FRAME_TOO_LARGE" else 400, exc.code)
+                except (ValueError, TypeError, KeyError):
+                    self.wire_error(400, "INVALID_FRAME")
                 except Exception:
                     self.wire_error(500, "EXECUTION_FAILED")
 

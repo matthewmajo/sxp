@@ -6,9 +6,10 @@ export const CORE_PROFILE = "sxp:core/0.1";
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 export const MAX_RAILS_CACHE_ENTRIES = 256;
 
+/** Remembers envelope IDs for `ttlMs` in memory. Durable, shared replay memory is Python-only (`StateStore`). */
 export class ReplayGuard {
   private readonly maxEntries: number;
-  private readonly ttlMs: number;
+  readonly ttlMs: number;
   private seen = new Map<string, number>();
 
   constructor(opts?: { maxEntries?: number; ttlMs?: number }) {
@@ -31,6 +32,18 @@ export class ReplayGuard {
       if (oldest === undefined) break;
       this.seen.delete(oldest);
     }
+  }
+}
+
+/**
+ * Reject a request whose `payload.iat_ms` is missing, malformed, or more than `windowMs` from now.
+ * The window is symmetric, so a `ReplayGuard` must remember IDs for at least `2 * windowMs`:
+ * nothing outside the window is accepted and nothing inside it twice.
+ */
+export function checkFreshness(payload: Record<string, unknown>, windowMs: number, nowMs = Date.now()): void {
+  const iat = payload.iat_ms;
+  if (typeof iat !== "number" || !Number.isSafeInteger(iat) || iat < 0 || Math.abs(nowMs - iat) > windowMs) {
+    throw new SXPError("STALE_ENVELOPE", "Request iat_ms is missing, malformed or outside the freshness window.");
   }
 }
 
@@ -138,18 +151,18 @@ export async function decodeNdjsonFrame(
 ): Promise<CoreEnvelope> {
   const maxBytes = opts?.maxFrameBytes ?? MAX_FRAME_BYTES;
   if (new TextEncoder().encode(line).byteLength > maxBytes) {
-    throw new Error(`NDJSON frame exceeds max size (${maxBytes} bytes).`);
+    throw new SXPError("FRAME_TOO_LARGE", `NDJSON frame exceeds max size (${maxBytes} bytes).`);
   }
   const rawObj = JSON.parse(line.trim()) as Record<string, unknown>;
-  if (rawObj === null || typeof rawObj !== "object" || Array.isArray(rawObj)) throw new Error("Wire frame must contain an envelope object.");
+  if (rawObj === null || typeof rawObj !== "object" || Array.isArray(rawObj)) throw new SXPError("INVALID_FRAME", "Wire frame must contain an envelope object.");
   const wireSig = typeof rawObj.$sig === "string" ? rawObj.$sig : undefined;
   delete rawObj.$sig;
   const fields = ["id", "causal_parent", "capability", "budget", "effect", "rails", "provenance", "profile", "payload"];
   if (Object.keys(rawObj).length !== fields.length || fields.some((field) => !Object.hasOwn(rawObj, field))) {
-    throw new Error("Wire frame has missing or unexpected envelope fields.");
+    throw new SXPError("INVALID_FRAME", "Wire frame has missing or unexpected envelope fields.");
   }
   if ([rawObj.capability, rawObj.budget, rawObj.profile, rawObj.payload].some((field) => field === null || typeof field !== "object" || Array.isArray(field)) || !Array.isArray(rawObj.rails)) {
-    throw new Error("Wire envelope contains invalid field types.");
+    throw new SXPError("INVALID_FRAME", "Wire envelope contains invalid field types.");
   }
 
   const env = rawObj as unknown as CoreEnvelope & { rails: Array<HardRail | { $rails_ref: string }> };
@@ -157,13 +170,13 @@ export async function decodeNdjsonFrame(
   if (railsCache && env.rails.length === 1 && env.rails[0] && typeof env.rails[0] === "object" && "$rails_ref" in env.rails[0]) {
     const rh = env.rails[0].$rails_ref;
     const cached = railsCache.get(rh);
-    if (!cached) throw new Error(`Missing cached rails for ref ${rh}`);
+    if (!cached) throw new SXPError("INVALID_FRAME", `Missing cached rails for ref ${rh}`);
     env.rails = cached;
     usedRef = true;
   }
   const { id, ...body } = env as CoreEnvelope;
   const expected = await contentHash(body);
-  if (id !== expected) throw new Error("Envelope integrity error: declared ID does not match the wire body.");
+  if (id !== expected) throw new SXPError("INVALID_FRAME", "Envelope integrity error: declared ID does not match the wire body.");
   const fullEnv: CoreEnvelope = { ...(env as CoreEnvelope), id: expected };
 
   if (opts?.signingSecret !== undefined) {
@@ -231,6 +244,7 @@ export interface EnvelopeKernelLike {
       replayGuard?: ReplayGuard;
       callerClearance?: Clearance;
       railsCache?: Map<string, HardRail[]>;
+      freshnessWindowMs?: number;
     }
   ): Promise<CoreEnvelope>;
 }
@@ -244,6 +258,7 @@ export function createSxpFetchHandler(
     railsCache?: Map<string, HardRail[]>;
     allowUnsigned?: boolean;
     maxFrameBytes?: number;
+    freshnessWindowMs?: number;
   }
 ): (req: FetchLikeRequest) => Promise<Response> {
   const limit = opts?.maxFrameBytes ?? MAX_FRAME_BYTES;
@@ -252,7 +267,14 @@ export function createSxpFetchHandler(
   if (secret?.length === 0 || (secret === undefined && !opts?.allowUnsigned)) {
     throw new Error("Provide a wire signing secret or explicitly enable unsigned requests.");
   }
-  const guard = opts?.replayGuard ?? new ReplayGuard();
+  const windowMs = opts?.freshnessWindowMs;
+  if (windowMs !== undefined && (!Number.isSafeInteger(windowMs) || windowMs < 1)) {
+    throw new RangeError("freshnessWindowMs must be a positive integer.");
+  }
+  const guard = opts?.replayGuard ?? new ReplayGuard(windowMs === undefined ? undefined : { ttlMs: Math.max(300_000, 2 * windowMs) });
+  if (windowMs !== undefined && guard.ttlMs < 2 * windowMs) {
+    throw new RangeError("The ReplayGuard must remember IDs for at least twice the freshness window.");
+  }
   const railsCache = opts?.railsCache ?? new Map<string, HardRail[]>();
   return async (req: FetchLikeRequest): Promise<Response> => {
     try {
@@ -262,6 +284,7 @@ export function createSxpFetchHandler(
         replayGuard: guard,
         callerClearance: opts?.callerClearance,
         railsCache,
+        freshnessWindowMs: windowMs,
       });
       // Independent HTTP clients do not share the receiver's rails cache.
       const body = await encodeNdjsonFrame(reply, undefined, opts?.signingSecret);
