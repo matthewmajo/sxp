@@ -522,8 +522,25 @@ export class AgentKernel {
   listPublicApps(clearance: Clearance): string[] {
     return [...this.appCatalogs.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
-      .filter(([, ref]) => canAccessPolicy(clearance, ref.policy))
+      .filter(([appId, ref]) => canAccessPolicy(clearance, ref.policy) && this.catalogVisibleTo(appId, clearance))
       .map(([, ref]) => `[${ref.short_id}] ${ref.l0_summary}`);
+  }
+
+  /**
+   * A catalog snapshot is stored as public, yet it names every target and resource of its app. It is shown only to a
+   * caller cleared for all of them, so it can never reveal what `listPublicTools` hides from the same caller.
+   */
+  catalogVisibleTo(appId: string, clearance: Clearance): boolean {
+    const app = this.apps.get(appId);
+    if (!app) return true;
+    return [...this.targets.values()].every((t) => t.appId !== appId || canAccessPolicy(clearance, t.outputPolicy ?? DEFAULT_POLICY)) &&
+      [...app.resources.values()].every((r) => canAccessPolicy(clearance, r.dataPolicy ?? DEFAULT_POLICY));
+  }
+
+  /** True when `ref` (a `REF#` or full id) is the catalog snapshot of an app this caller may not see. */
+  catalogHiddenFrom(ref: string, clearance: Clearance): boolean {
+    const refId = this.store.getHandle(ref)?.ref_id;
+    return refId !== undefined && [...this.appCatalogs].some(([appId, handle]) => handle.ref_id === refId && !this.catalogVisibleTo(appId, clearance));
   }
 
   listPublicTools(clearance: Clearance): Array<{ name: string; description: string; inputSchema: Record<string, unknown>; effect: EffectClass }> {
