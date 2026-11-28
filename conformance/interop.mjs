@@ -19,16 +19,19 @@ kernel.registerTool({
   name: "lookup", outputPolicy: { classification: "public" }, untrusted: true,
   fn: () => readCase.result, resultProjection: projection,
 });
-const consumerAdapter = new ToolHostAdapter(kernel);
+const consumer = new AgentKernel();
+const consumerAdapter = new ToolHostAdapter(consumer);
 await consumerAdapter.attach([new AppConnector("tickets").action({ name: "lookup", fn: () => readCase.result })],
   { resultProjections: { "tickets.lookup": projection } });
 const lookupOutcome = await consumerAdapter.invoke("tickets.lookup", {});
 assert.equal(lookupOutcome.kind, "result");
 assert.deepEqual(lookupOutcome.data, readCase.expect);
-assert.ok(kernel.store.getHandle(lookupOutcome.refId));
+assert.ok(consumer.store.getHandle(lookupOutcome.refId));
+consumer.registerTool({ name: "derived", outputPolicy: { classification: "public" }, fn: () => lookupOutcome.data });
+assert.equal((await consumer.call("derived", {})).handle.policy.classification, "internal");
 const exposed = await consumerAdapter.ingestResult(readCase.result);
 const receiver = new AgentKernel();
-const candidate = await kernel.projectHandoff(exposed.ref_id, receiver, projection);
+const candidate = await consumer.projectHandoff(exposed.ref_id, receiver, projection);
 assert.ok(exposed.policy.ephemeral);
 assert.deepEqual((await receiver.inspect(candidate.ref_id, "raw")).data,
   { source_ref: exposed.ref_id, fields: readCase.expect });
