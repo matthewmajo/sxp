@@ -2,14 +2,21 @@ import { AppConnector } from "../apps.js";
 import type { TargetConfig } from "../kernel.js";
 import type { Clearance, EffectClass } from "../types.js";
 
+/** Safe verbs read, PUT is retry-safe, DELETE cannot be taken back, anything else is an unverified write. */
+function effectForMethod(method: string): EffectClass {
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return "read";
+  if (method === "PUT") return "idempotent";
+  if (method === "DELETE") return "irreversible";
+  return "unverified_write";
+}
+
 export function wrapHttpEndpoint(
   name: string,
   httpCallFn: (args: Record<string, unknown>) => unknown | Promise<unknown>,
   opts: { originUrl: string; method?: string; description?: string; sinkClearance?: Clearance }
 ): TargetConfig {
   const m = (opts.method ?? "GET").toUpperCase();
-  const effect: EffectClass =
-    m === "GET" || m === "HEAD" || m === "OPTIONS" ? "read" : m === "PUT" ? "idempotent" : "unverified_write";
+  const effect = effectForMethod(m);
   return {
     name,
     effect,
@@ -43,7 +50,7 @@ export function wrapOpenApiSpec(
       if (!opRaw || typeof opRaw !== "object") continue;
       const op = opRaw as Record<string, unknown>;
       const opId = String(op.operationId ?? `${m.toLowerCase()}_${pathStr.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "")}`);
-      const eff: EffectClass = m === "GET" || m === "HEAD" ? "read" : m === "PUT" ? "idempotent" : "unverified_write";
+      const eff = effectForMethod(m);
       connector.action({
         name: opId,
         effect: eff,

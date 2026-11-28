@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   AgentKernel, BudgetAccount, HandleStore, Reducer, SXPError, attenuateCapability, attenuateClearance,
-  canonicalJson, contentHash, decodeNdjsonFrame, encodeNdjsonFrame, negotiate0rttProfile, sha256Hex, signEnvelope,
+  canonicalJson, checkFreshness, contentHash, decodeNdjsonFrame, encodeNdjsonFrame, negotiate0rttProfile, sha256Hex, signEnvelope,
 } from "../dist/index.js";
 import { handleInboundMcpJsonRpc, mapMcpAnnotationsToEffect, ToolHostAdapter, wrapMcpServer } from "../dist/bridges/index.js";
 import { ResultProjection } from "../dist/policy.js";
@@ -59,6 +59,12 @@ const wire = vectors.wire_hmac;
 assert.equal(await signEnvelope(wire.envelope, wire.secret), wire.signature);
 const frame = await encodeNdjsonFrame(wire.envelope, undefined, wire.secret);
 assert.equal((await decodeNdjsonFrame(frame, undefined, { signingSecret: wire.secret })).id, wire.envelope.id);
+const freshness = vectors.wire_freshness;
+for (const c of freshness.cases) {
+  const check = () => checkFreshness(c.payload, freshness.window_ms, freshness.now_ms);
+  if (c.expected === "ok") check();
+  else assert.throws(check, hasCode(c.expected), c.name);
+}
 const ref = vectors.ref_policy_addressing;
 const refV2 = vectors.ref_policy_addressing_v2;
 const store = new HandleStore({ piiIdentityKey: Buffer.from(refV2.key_hex, "hex") });

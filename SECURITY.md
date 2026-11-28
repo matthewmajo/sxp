@@ -29,6 +29,12 @@ An untrusted result sheds the branch’s write authority and credential referenc
 
 With human-ratified egress enabled, the original capability can authorize one exact approved commit. Approval belongs to the host. Credential resolution occurs after lease validation. A model that read raw data must get a separate conversation when its host switches to a clean branch.
 
+## Replay, freshness and upstream text
+
+Wire authentication proves who signed an envelope, not when. Set `freshness_window_ms` / `freshnessWindowMs` on a receiver so it rejects requests whose `payload.iat_ms` is missing or further than the window from its clock, and give the replay guard a memory of at least twice that window. Back the Python `ReplayGuard` with a `StateStore` (for example `SQLiteStateStore`) when restarts or several workers sharing a key must not reopen the replay window. The TypeScript guard is in-memory.
+
+Tool names, tool descriptions and catalog summaries from upstream servers are flattened to one line before they enter the immutable prefix, so they cannot forge prompt sections. They remain text the model reads. Reading a connector catalog does not taint the branch, so connect only servers you would trust to write prompt text, and rely on capability limits, `ResultProjection` and rails for what their results may do. A REST `DELETE` is classed `irreversible`, so an agent needs an explicit `irreversible` grant to reach it.
+
 Use a separate kernel/store per mutually private tenant. Per-request branches isolate execution watermarks. Reference visibility is clearance-based, and two principals with identical clearance can discover the same artifacts in a shared store. Multi-user MCP hosts should bind `caller_id` / `callerId` from authenticated transport identity.
 
 ## Local continuation and reference routing

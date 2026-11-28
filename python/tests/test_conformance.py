@@ -25,8 +25,8 @@ from sxp.canonical import canonical_bytes, canonical_json, content_hash
 from sxp.policy import ResultProjection
 from sxp.realtime import negotiate_0rtt_profile
 from sxp.security import HardRail, evaluate_hard_rails
-from sxp.transport import decode_ndjson_frame, encode_ndjson_frame, sign_envelope
-from sxp.types import now_ms
+from sxp.transport import check_freshness, decode_ndjson_frame, encode_ndjson_frame, sign_envelope
+from sxp.types import WireError, now_ms
 
 VECTORS_PATH = pathlib.Path(__file__).resolve().parents[2] / "conformance" / "vectors.json"
 
@@ -58,6 +58,17 @@ class TestConformanceVectors(unittest.TestCase):
         legacy = {"payload": masked, "policy": case["policy"], "taint": case["taint"], "expires_at_ms": None}
         store.backend.put_raw(case["expected_ref_id"], b"SXP-REF/1\n" + canonical_bytes(legacy))
         self.assertEqual(store.get_l2(case["expected_ref_id"]), masked)
+
+    def test_wire_freshness(self):
+        window = self.vectors["wire_freshness"]
+        for case in window["cases"]:
+            with self.subTest(case["name"]):
+                if case["expected"] == "ok":
+                    check_freshness(case["payload"], window["window_ms"], current_ms=window["now_ms"])
+                else:
+                    with self.assertRaises(WireError) as raised:
+                        check_freshness(case["payload"], window["window_ms"], current_ms=window["now_ms"])
+                    self.assertEqual(raised.exception.code, case["expected"])
 
     def test_capability_attenuation(self):
         for case in self.vectors["capability_attenuation"]:

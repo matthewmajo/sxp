@@ -8,6 +8,17 @@ from ..privacy import Clearance
 from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, WrappedResult
 
 
+def _effect_for_method(method: str) -> EffectClass:
+    """Safe verbs read, PUT is retry-safe, DELETE cannot be taken back, anything else is an unverified write."""
+    if method in ("GET", "HEAD", "OPTIONS"):
+        return EffectClass.READ
+    if method == "PUT":
+        return EffectClass.IDEMPOTENT
+    if method == "DELETE":
+        return EffectClass.IRREVERSIBLE
+    return EffectClass.UNVERIFIED_WRITE
+
+
 def wrap_http_endpoint(
     name: str,
     http_call_fn: Callable[[Dict[str, Any]], Any],
@@ -18,7 +29,7 @@ def wrap_http_endpoint(
     sink_clearance: Optional[Clearance] = None,
 ) -> Dict[str, Any]:
     m = method.upper()
-    eff = EffectClass.READ if m in ("GET", "HEAD", "OPTIONS") else (EffectClass.IDEMPOTENT if m == "PUT" else EffectClass.UNVERIFIED_WRITE)
+    eff = _effect_for_method(m)
 
     def handler(args: Dict[str, Any]) -> Dict[str, Any]:
         raw = http_call_fn(args)
@@ -78,7 +89,7 @@ def wrap_openapi_spec(
             schema: Dict[str, Any] = {"type": "object", "properties": props}
             if required:
                 schema["required"] = required
-            eff = EffectClass.READ if m in ("GET", "HEAD") else (EffectClass.IDEMPOTENT if m == "PUT" else EffectClass.UNVERIFIED_WRITE)
+            eff = _effect_for_method(m)
 
             def _make_op(meth: str, pth: str):
                 def _run(args: Dict[str, Any]) -> Dict[str, Any]:
