@@ -1273,6 +1273,7 @@ function capability(maxEffect, clearance = "internal") {
   kernel.registerTool({ name: "overflow", description: "lookup " + "?".repeat(400), fn: () => ({ ok: true }) });
   const tools = kernel.exportActiveTools({ query: "visible" });
   assert.deepEqual(tools.map((entry) => entry.name), ["records__visible", "call", "inspect"]);
+  assert.deepEqual(Object.keys(tools.at(-1).parameters.properties), ["ref", "query"]);
   assert.ok(new TextEncoder().encode(JSON.stringify([{ type: "function", function: tools[0] }])).length <= 360);
   assert.deepEqual(tools[0].parameters.required, ["id"]);
   assert.match(tools[0].description, /Output withheld/);

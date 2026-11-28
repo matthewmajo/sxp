@@ -105,6 +105,7 @@ class TestV12Upgrades(unittest.TestCase):
         tools = export_tools_openai(kernel, query="visible")
         names = [entry["function"]["name"] for entry in tools]
         self.assertEqual(names, ["records__visible", "call", "inspect"])
+        self.assertEqual(set(tools[-1]["function"]["parameters"]["properties"]), {"ref", "query"})
         self.assertLessEqual(len(canonical_bytes(tools[:1])), 360)
         self.assertEqual(tools[0]["function"]["parameters"]["required"], ["id"])
         self.assertIn("Output withheld", tools[0]["function"]["description"])

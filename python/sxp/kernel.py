@@ -1501,9 +1501,10 @@ class AgentKernel:
     def export_active_tools(self, *, query: Optional[str] = None, max_tools: int = 6, flat: Optional[bool] = None, include_inspect: bool = True) -> List[Dict[str, Any]]:
         if self.projector.mode == "unified":
             inspect_tool, call_tool, branch_tool = build_native_tool_schemas()
-            inspect_tool["description"] = "Inspect a REF or search for a catalog target."
-            inspect_tool["parameters"]["properties"]["query"] = {"type": "string"}
-            inspect_tool["parameters"]["required"] = []
+            inspect_tool["description"] = "Inspect a REF or search the catalog."
+            inspect_tool["parameters"] = {
+                "type": "object", "properties": {"ref": {"type": "string"}, "query": {"type": "string"}},
+            }
             call_tool["description"] = "Call an unmounted catalog target by its exact name."
             mounted, overflow = self._mount_model_tools(query)
             return [*mounted, *([call_tool] if overflow else []), inspect_tool, *([branch_tool] if self.enable_branching else [])]

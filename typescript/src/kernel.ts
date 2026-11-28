@@ -1104,7 +1104,7 @@ export class AgentKernel {
       if (tools.length < ordered.length || this.schemaBudgetBytes === 0) {
         tools.push({ name: "call", description: "Call an unmounted catalog target by its exact name.", parameters: { type: "object", properties: { target: { type: "string" }, args: { type: "object" }, preview: { type: "boolean" }, confirm_token: { type: "string" } }, required: ["target", "args"] } });
       }
-      tools.push({ name: "inspect", description: "Inspect a REF or search for a catalog target.", parameters: { type: "object", properties: { ref: { type: "string" }, query: { type: "string" }, view: { type: "string", enum: ["fields", "raw"] }, keys: { type: "array", items: { type: "string" } }, offset: { type: "integer" }, limit: { type: "integer" }, subscribe: { type: "boolean" } }, required: [] } });
+      tools.push({ name: "inspect", description: "Inspect a REF or search the catalog.", parameters: { type: "object", properties: { ref: { type: "string" }, query: { type: "string" } } } });
       if (this.enableBranching) tools.push({ name: "branch", description: "Fork or merge execution branches for speculative exploration.", parameters: { type: "object", properties: { op: { type: "string", enum: ["fork", "merge"] }, name: { type: "string" }, reason: { type: "string" } }, required: ["op", "name"] } });
       return tools;
     }
