@@ -11,9 +11,62 @@ from .budget import BudgetAccount
 from .privacy import Clearance
 from .security import HardRail
 from .store import RefHandle
-from .types import DataClassification, TaintLevel
+from .types import DataClassification, SXPError, TaintLevel
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def model_arguments(value: Any) -> Dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            raise SXPError("INVALID_ARGUMENTS", "Expected a JSON object for args.") from None
+    if not isinstance(value, dict):
+        raise SXPError("INVALID_ARGUMENTS", "Expected a JSON object for args.")
+    return value
+
+
+def signature(name: str, schema: Dict[str, Any], effect: str, confirmation: bool) -> str:
+    properties = schema.get("properties")
+    required = schema.get("required", [])
+    args = []
+    if isinstance(properties, dict):
+        for key, declaration in properties.items():
+            kind = declaration.get("type") if isinstance(declaration, dict) else None
+            mark = "" if isinstance(required, list) and key in required else "?"
+            clean_key = json.dumps(key, ensure_ascii=False) if not re.fullmatch(r"[a-zA-Z0-9_]+", key) else key
+            args.append(f"{clean_key}{mark}:{kind if kind in ('string', 'integer', 'number', 'boolean', 'array', 'object', 'null') else 'json'}")
+    return f"{name}({', '.join(args)}) [{effect}]" + (" [confirmation_required]" if confirmation else "")
+
+
+def bounded_value(value: Any, budget: int) -> tuple[Any, bool]:
+    """Keep whole JSON members in traversal order within the value budget."""
+    def size(item):
+        if isinstance(item, str) and len(item) > budget:
+            return budget + 1
+        return len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+
+    if isinstance(value, (list, dict)):
+        out = {} if isinstance(value, dict) else []
+        remaining = budget - 2
+        compact = False
+        for key, item in (value.items() if isinstance(value, dict) else enumerate(value)):
+            if remaining <= 0:
+                return out, True
+            cost = size(item) + (size(key) + 1 if isinstance(out, dict) else 0) + bool(out)
+            if cost <= remaining:
+                if isinstance(out, dict):
+                    out[key] = item
+                else:
+                    out.append(item)
+                remaining -= cost
+            elif isinstance(out, list):
+                return out, True
+            else:
+                compact = True
+        return out, compact
+    return (value, False) if size(value) <= budget else (None, True)
 
 
 def flatten_tool_name(target_name: str) -> str:
@@ -123,9 +176,15 @@ class CognitiveProjector:
         *,
         inline_max_bytes: Optional[int] = None,
         include_orientation: Optional[bool] = None,
+        catalog_budget_chars: int = 4096,
+        preview_budget_chars: int = 512,
     ) -> None:
-        if mode not in ("standard", "compact", "flat"):
-            raise ValueError("mode must be 'standard', 'compact', or 'flat'.")
+        if mode not in ("standard", "compact", "flat", "unified"):
+            raise ValueError("Unknown projection mode.")
+        if catalog_budget_chars < 0 or preview_budget_chars < 4:
+            raise ValueError("Invalid projection budget.")
+        self.catalog_budget_chars = catalog_budget_chars
+        self.preview_budget_chars = preview_budget_chars
         self.mode = mode
         self.inline_max_bytes = (512 if mode == "flat" else 0) if inline_max_bytes is None else int(inline_max_bytes)
         self.include_orientation = (mode == "standard") if include_orientation is None else bool(include_orientation)

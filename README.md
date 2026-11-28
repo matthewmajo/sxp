@@ -110,6 +110,8 @@ flowchart LR
 
 ## What changes at the tool boundary?
 
+The v1.2.0 SDKs offer an opt-in `unified` projection with stable model tools, a bounded catalog, and JSON result frames. Hosts can resume a local preview with its exact stored arguments, route a protected reference to a cleared sink, or release the active branch's temporary holds. The [security model](SECURITY.md#local-continuation-and-reference-routing) describes the trust boundaries.
+
 | Workflow | Raw MCP with no added host policy | With SXP configured |
 | --- | --- | --- |
 | Discover 150 tools on 10 servers | Sending the entire tools list puts all 150 schemas into the initial prompt. | Send 10 catalog entries. Expand individual schemas on demand. |

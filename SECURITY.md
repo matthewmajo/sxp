@@ -30,3 +30,9 @@ An untrusted result sheds the branch’s write authority and credential referenc
 With human-ratified egress enabled, the original capability can authorize one exact approved commit. Approval belongs to the host. Credential resolution occurs after lease validation. A model that read raw data must get a separate conversation when its host switches to a clean branch.
 
 Use a separate kernel/store per mutually private tenant. Per-request branches isolate execution watermarks. Reference visibility is clearance-based, and two principals with identical clearance can discover the same artifacts in a shared store. Multi-user MCP hosts should bind `caller_id` / `callerId` from authenticated transport identity.
+
+## Local continuation and reference routing
+
+The host owns approval and rejection. Exact continuation arguments stay in the process that created the local preview. A lease on an ephemeral branch uses in-memory storage, including when the kernel uses a durable state store. Commit checks the active branch and subject, rechecks state and policy, and consumes the lease before running the action. The target owns any atomic business precondition needed across processes.
+
+An explicit host reference route admits a whole reference or one top-level field to a sink with configured clearance. It checks the source and sink policies, joins the source policy and taint into the branch, and evaluates the applicable rails on the resolved value. It keeps protected bytes on the host side and suppresses sink error details. Use the typed handoff for transitions between model contexts. Change model substrates and tear down temporary holds at host-controlled boundaries between calls.

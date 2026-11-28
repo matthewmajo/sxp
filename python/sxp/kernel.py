@@ -4,6 +4,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 import inspect as py_inspect
+import json
+import re
 import secrets
 import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -16,10 +18,13 @@ from .policy import ResultProjection
 from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule, Reducer, VerifiedSpan
 from .projection import (
     CognitiveProjector,
+    bounded_value,
     build_flat_tool_schemas,
     build_native_tool_schemas,
     flatten_tool_name,
+    model_arguments,
     select_relevant_targets,
+    signature,
 )
 from .realtime import CORE_PROFILE, ElicitationRequest, RealtimeControlPlane, enforce_invariant_dominance, negotiate_0rtt_profile
 from .security import Capability, CredentialVault, HardRail, evaluate_hard_rails
@@ -32,9 +37,11 @@ from .types import (
     DataClassification,
     EffectClass,
     ProfileDescriptor,
+    PrivacyViolationError,
     Provenance,
     ProvenanceRoot,
     SXPError,
+    StateDriftError,
     TaintLevel,
     WrappedResult,
     now_ms,
@@ -118,6 +125,10 @@ class AgentKernel:
         state_store: Optional[StateStore] = None,
         signature_verifier: Optional[Callable[[bytes, str], bool]] = None,
         pii_identity_key: Optional[bytes] = None,
+        auto_preview_on_gate: bool = False,
+        catalog_budget_chars: int = 4096,
+        preview_budget_chars: int = 512,
+        enable_branching: bool = True,
     ) -> None:
         self.agent_id = agent_id
         self.substrate = substrate
@@ -143,6 +154,10 @@ class AgentKernel:
         self.signature_verifier = signature_verifier
         self.state_store = state_store if state_store is not None else MemoryStateStore()
         self.effects = EffectCoordinator(self.state_store)
+        self._local_previews = MemoryStateStore()
+        self._pending_previews: Dict[str, str] = {}
+        self.auto_preview_on_gate = auto_preview_on_gate
+        self.enable_branching = enable_branching
         self._pre_taint_capabilities: Dict[str, Capability] = {}
         self.dag = CausalDAG(max_nodes=max_dag_nodes)
         self.realtime = RealtimeControlPlane()
@@ -150,6 +165,8 @@ class AgentKernel:
             mode=mode,
             inline_max_bytes=inline_max_bytes,
             include_orientation=include_orientation,
+            catalog_budget_chars=catalog_budget_chars,
+            preview_budget_chars=preview_budget_chars,
         )
         self.auto_commit_within_rails = bool(auto_commit_within_rails)
         self.tool_router = tool_router
@@ -459,7 +476,88 @@ class AgentKernel:
         return {"request": req, "handle": handle}
 
     def approve_preview(self, confirm_token: str, approver: str = "user") -> Any:
-        return self.effects.approve_lease(confirm_token, approver=approver)
+        lease = self.effects.approve_lease(confirm_token, approver=approver)
+        self._discard_pending_preview(confirm_token)
+        return lease
+
+    def _discard_pending_preview(self, confirm_token: str) -> None:
+        short_id = self._pending_previews.pop(confirm_token, None)
+        if short_id is not None:
+            self._pending_turn_handles[:] = [h for h in self._pending_turn_handles if h.short_id != short_id]
+
+    def reject_preview(self, confirm_token: str) -> None:
+        self.effects.reject_lease(confirm_token)
+        self._local_previews.delete(f"lease:{confirm_token}")
+        self._discard_pending_preview(confirm_token)
+
+    def _approved_arguments(self, token: str) -> tuple[str, Dict[str, Any], Optional[str], str]:
+        branch = self.active_branch
+        pending = self._local_previews.get(f"lease:{token}")
+        lease = self.effects._load_lease(token)
+        if pending is None or lease is None or lease.bound_branch != branch or lease.bound_subject != self._branch_capabilities[branch].subject:
+            raise StateDriftError("No live preview for this host context.")
+        if lease.requires_human_approval and not lease.human_approved:
+            raise SXPError("HUMAN_APPROVAL_REQUIRED", "The host must approve this preview before commit.")
+        return lease.action, pending["args"], pending["scope"], branch
+
+    def commit_approved_preview(self, confirm_token: str) -> Dict[str, Any]:
+        """Resume a local preview with the exact arguments retained by this host."""
+        target, args, scope, branch = self._approved_arguments(confirm_token)
+        result = self.call(target, args, scope=scope, confirm_token=confirm_token, _branch=branch)
+        self._local_previews.delete(f"lease:{confirm_token}")
+        return result
+
+    async def acommit_approved_preview(self, confirm_token: str) -> Dict[str, Any]:
+        target, args, scope, branch = self._approved_arguments(confirm_token)
+        result = await self.acall(target, args, scope=scope, confirm_token=confirm_token, _branch=branch)
+        self._local_previews.delete(f"lease:{confirm_token}")
+        return result
+
+    def teardown(self, *, cascade: bool = False) -> Dict[str, Any]:
+        """Release active temporary holds for this subject and branch."""
+        branch = self.active_branch
+        owner = None if cascade else (self._branch_capabilities[branch].subject, branch)
+        return self.effects.rollback_all_lifo(owner=owner, soft_holds_only=True)
+
+    def swap_substrate(self, substrate: str, *, substrate_clearance: Clearance) -> None:
+        """Change the host's model substrate between turns."""
+        clearance = self._branch_capabilities[self.active_branch].clearance.intersect(substrate_clearance)
+        clearance.permits(self._branch_policies[self.active_branch], context_label="new model substrate")
+        self.substrate = substrate
+        self.substrate_clearance = substrate_clearance
+        self._invalidate_prefix_cache()
+
+    def route_reference(self, target: str, argument: str, pointer: str, *, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Route one explicit reference at the trusted local host boundary."""
+        match = re.fullmatch(r"\$(REF#[1-9][0-9]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?", pointer)
+        spec = self.targets.get(target)
+        if not match or spec is None or argument in (args or {}):
+            raise SXPError("INVALID_REFERENCE_ROUTE", "Expected an explicit reference and a distinct sink argument.")
+        branch = self.active_branch
+        ref, field_name = match.groups()
+        cap = self._branch_capabilities[branch]
+        cap.permits(target, spec.effect)
+        handle = self.store.get_handle(ref)
+        if handle is None or handle.is_expired():
+            raise SXPError("UNKNOWN_REF", "Reference is unavailable.")
+        if spec.sink_clearance == DEFAULT_CLEARANCE:
+            raise PrivacyViolationError("A reference sink requires an explicit clearance.")
+        spec.sink_clearance.permits(handle.policy, context_label="reference sink", declared_purpose=spec.declared_purpose)
+        value = self.store.get_l2(ref, clearance=cap.clearance)
+        if field_name is not None:
+            if not isinstance(value, dict) or field_name not in value:
+                raise SXPError("UNKNOWN_REF", "Reference field is unavailable.")
+            value = value[field_name]
+        self._branch_policies[branch] = self._branch_policies[branch].merge_watermark(handle.policy)
+        if handle.taint == TaintLevel.UNTRUSTED_DATA:
+            self.dag.branch_taint[branch] = True
+            self._shed_branch_taint(branch)
+        try:
+            return self.call(target, {**(args or {}), argument: value}, _branch=branch)
+        except HardRailViolationError as error:
+            raise HardRailViolationError(error.rail_id, "A routed value violated a hard rail.") from None
+        except Exception:
+            raise SXPError("REFERENCE_CALL_FAILED", "The reference sink did not complete.") from None
 
     # ------------------------------------------------------------------
     # Unified Boundary Reducers (Extract, Spans, Redact, Attest)
@@ -717,6 +815,14 @@ class AgentKernel:
             and not branch_tainted
         )
 
+    def _confirmation_required(self, spec: TargetSpec, branch: str) -> bool:
+        if spec.requires_human_approval or self._rail_requires_human_approval(spec.effect):
+            return True
+        tainted = self.dag.branch_taint.get(branch, False) or self._branch_capabilities[branch].taint == TaintLevel.UNTRUSTED_DATA
+        if tainted and (spec.effect.is_mutating or spec.external_egress) and self._allows_human_ratified_tainted():
+            return True
+        return any(rail.kind == "require_preview" and spec.effect.rank >= int(rail.params.get("min_effect_rank", EffectClass.SOFT_HOLD.rank)) for rail in self.rails)
+
     def _authorize_call(
         self, target: str, *, branch: str, preview: bool, scope: Optional[str],
         inbound_taint: Optional[TaintLevel], profile_payload: Optional[Dict[str, Any]], current_ms: Optional[int],
@@ -814,6 +920,7 @@ class AgentKernel:
         current_ms: Optional[int],
         suppress: bool,
         lease_scope: str,
+        scope: Optional[str],
     ) -> Dict[str, Any]:
         state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
         if spec.preview_summary_fn:
@@ -826,14 +933,16 @@ class AgentKernel:
             action=spec.name, args=args, current_state=state_obj, impact_summary=impact,
             effect=spec.effect, requires_human_approval=needs_human,
             bound_subject=cap.subject, bound_branch=lease_scope, current_ms=current_ms,
+            ephemeral=branch_policy.ephemeral,
         )
         # Inherit branch sensitivity watermark & taint so previews never launder secrets or tainted args!
         prev_taint = TaintLevel.UNTRUSTED_DATA if branch_tainted else TaintLevel.TRUSTED_DATA
-        handle = self.store.put(lease.to_public_dict(), label=f"preview:{spec.name}", taint=prev_taint, policy=branch_policy)
+        handle = self.store.put(lease.to_public_dict(), label=f"preview:{spec.name}", taint=prev_taint, policy=branch_policy,
+                                expires_at_ms=lease.expires_at_ms, schema_keys=["status", "confirm_token", "action", "effect"])
         if not suppress:
+            self._local_previews.set(f"lease:{lease.confirm_token}", {"args": args, "scope": scope}, ttl_ms=max(1, lease.expires_at_ms - now_ms()))
             self._pending_turn_handles.append(handle)
-            if needs_human:
-                self._pending_warnings.append(f"Action '{spec.name}' paused for human approval (confirm_token={lease.confirm_token}): {impact}")
+            self._pending_previews[lease.confirm_token] = handle.short_id
         self._record_audit("call.preview", branch=branch, target=spec.name, effect=spec.effect.value, status="pause_for_human" if needs_human else "ready", ref_id=handle.ref_id, details={"args_hash": lease.args_hash})
         return {"preview": True, "paused_for_human": needs_human, "lease": lease, "handle": handle}
 
@@ -859,7 +968,7 @@ class AgentKernel:
             data = raw_result
 
         compensate_handle = (
-            self.effects.register_compensation(action=spec.name, effect=spec.effect, undo_fn=spec.undo_factory(args, data), on_rollback=lambda: self._refund_rails(reservations))
+            self.effects.register_compensation(action=spec.name, effect=spec.effect, undo_fn=spec.undo_factory(args, data), on_rollback=lambda: self._refund_rails(reservations), subject=cap.subject, branch=branch)
             if spec.undo_factory is not None
             else None
         )
@@ -1088,7 +1197,7 @@ class AgentKernel:
                 return self._run_preview(
                     spec, args, branch=branch, cap=cap, branch_policy=branch_policy,
                     branch_tainted=branch_tainted, current_ms=current_ms, suppress=_suppress_preview or _branch is not None,
-                    lease_scope=_idempotency_namespace or branch,
+                    lease_scope=_idempotency_namespace or branch, scope=scope,
                 )
             if confirm_token is not None:
                 state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
@@ -1179,7 +1288,7 @@ class AgentKernel:
                 return self._run_preview(
                     spec, args, branch=branch, cap=cap, branch_policy=branch_policy,
                     branch_tainted=branch_tainted, current_ms=current_ms, suppress=_suppress_preview or _branch is not None,
-                    lease_scope=_idempotency_namespace or branch,
+                    lease_scope=_idempotency_namespace or branch, scope=scope,
                 )
             if confirm_token is not None:
                 state_obj = spec.state_snapshot_fn(args) if spec.state_snapshot_fn else {"args": args}
@@ -1368,6 +1477,13 @@ class AgentKernel:
         return inspected
 
     def export_active_tools(self, *, query: Optional[str] = None, max_tools: int = 6, flat: Optional[bool] = None, include_inspect: bool = True) -> List[Dict[str, Any]]:
+        if self.projector.mode == "unified" and flat is not True:
+            inspect_tool, call_tool, branch_tool = build_native_tool_schemas()
+            inspect_tool["description"] = "Search `catalog` by query or inspect a result reference."
+            inspect_tool["parameters"]["properties"]["query"] = {"type": "string"}
+            inspect_tool["parameters"]["required"] = ["ref"]
+            call_tool["description"] = "Call a catalog target with its named arguments. Follow the returned status."
+            return [call_tool, inspect_tool, *([branch_tool] if self.enable_branching else [])]
         use_flat = (self.projector.mode == "flat") if flat is None else bool(flat)
         if not use_flat:
             return build_native_tool_schemas()
@@ -1382,10 +1498,27 @@ class AgentKernel:
 
     def dispatch_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if tool_name == "inspect":
+            if self.projector.mode == "unified" and arguments["ref"] == "catalog":
+                return {"targets": self._catalog_view(query=arguments.get("query", ""), branch=self.active_branch)}
             return self.inspect(arguments["ref"], view=arguments.get("view", "fields"), keys=arguments.get("keys"), offset=int(arguments.get("offset", 0)), limit=arguments.get("limit"), subscribe=bool(arguments.get("subscribe", False)), for_model=True)
         if tool_name == "call":
-            return self.call(arguments["target"], arguments.get("args", {}), preview=bool(arguments.get("preview", False)), confirm_token=arguments.get("confirm_token"))
+            target, args = arguments["target"], model_arguments(arguments.get("args", {}))
+            preview, token = arguments.get("preview", False), arguments.get("confirm_token")
+            if type(preview) is not bool or (token is not None and not isinstance(token, str)):
+                raise SXPError("INVALID_ARGUMENTS", "Invalid preview option or confirmation token.")
+            spec = self.targets.get(target)
+            if self.auto_preview_on_gate and token is None and spec is not None:
+                branch = self.active_branch
+                if not preview and self._confirmation_required(spec, branch):
+                    cap = self._branch_capabilities[branch]
+                    if self._allows_human_ratified_tainted():
+                        cap = self._pre_taint_capabilities.get(branch, cap)
+                    cap.permits(spec.name, spec.effect)
+                    preview = True
+            return self.call(target, args, preview=preview, confirm_token=token)
         if tool_name == "branch":
+            if not self.enable_branching:
+                raise SXPError("INVALID_BRANCH_OP", "Model branching is disabled.")
             if arguments["op"] == "switch":
                 raise SXPError("INVALID_BRANCH_OP", "Only the host can switch model contexts.")
             return self.branch(arguments["op"], arguments["name"], reason=arguments.get("reason", ""))
@@ -1396,11 +1529,14 @@ class AgentKernel:
         raise SXPError("UNKNOWN_TOOL", f"Unknown tool '{tool_name}'.", "Use 'inspect', 'call', 'branch', or an active flat tool name.")
 
     def branch(self, op: str, name: str, *, reason: str = "") -> Dict[str, Any]:
+        if self.projector.mode == "unified":
+            self._invalidate_prefix_cache()
         if op == "switch":
             if name not in self._branch_capabilities or name.startswith("_"):
                 raise SXPError("UNKNOWN_BRANCH", "Unknown host branch.")
             self._pending_turn_handles.clear()
             self._pending_warnings.clear()
+            self._pending_previews.clear()
             self.active_branch = name
             return {"op": op, "branch": name, "tainted": self.dag.branch_taint.get(name, False)}
         if op == "fork":
@@ -1422,7 +1558,41 @@ class AgentKernel:
             return {"op": "merge", "from": name, "into": self.active_branch, "node_id": node.node_id}
         raise SXPError("INVALID_BRANCH_OP", f"Unsupported branch op '{op}'.", "Use 'fork' or 'merge'.")
 
+    def _catalog_view(self, *, query: str = "", branch: str, prefix: bool = False) -> list[str]:
+        cap = self._branch_capabilities[branch]
+        clearance = cap.clearance.intersect(self.substrate_clearance)
+        candidates = [{"name": name, "description": spec.description + " " + " ".join(spec.input_schema.get("properties") or {})}
+                      for name, spec in self.targets.items()
+                      if ("*" in cap.allowed_actions or name in cap.allowed_actions) and clearance.can_access(spec.output_policy)]
+        ordered = sorted(candidates, key=lambda item: item["name"]) if prefix else select_relevant_targets(candidates, query=query, max_tools=8)
+        remaining = self.projector.catalog_budget_chars
+        lines = []
+        for item in ordered:
+            spec = self.targets[item["name"]]
+            line = signature(spec.name, spec.input_schema, spec.effect.value, self._confirmation_required(spec, branch))
+            if len(line) + 1 > remaining:
+                break
+            remaining -= len(line) + 1
+            lines.append(line)
+        return lines
+
+    def project_reference(self, ref: str) -> Dict[str, Any]:
+        """Bounded local model frame. A denied view reveals no field names or values."""
+        cap = self._branch_capabilities[self.active_branch]
+        clearance = cap.clearance.intersect(self.substrate_clearance)
+        handle = self.store.get_handle(ref)
+        if handle is None:
+            raise SXPError("UNKNOWN_REF", "Reference is unavailable.")
+        if not clearance.can_access(handle.policy):
+            return {"ref": handle.short_id, "value": None, "truncated": False, "redacted": True}
+        value, truncated = bounded_value(self.store.get_l2(ref, clearance=clearance), self.projector.preview_budget_chars)
+        return {"ref": handle.short_id, "value": value, "truncated": truncated, "redacted": False}
+
     def project_immutable_prefix(self, *, query: Optional[str] = None, max_tools: int = 6) -> str:
+        if self.projector.mode == "unified":
+            if self._cached_prefix is None:
+                self._cached_prefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + "\n".join(self._catalog_view(branch=self.active_branch, prefix=True))
+            return self._cached_prefix
         if self.projector.mode == "flat":
             eligible = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description} for s in self.targets.values()]
             chosen = select_relevant_targets(eligible, query=query, max_tools=max_tools, router=self.tool_router)
@@ -1436,6 +1606,14 @@ class AgentKernel:
 
     def project_turn(self, *, current_ms: Optional[int] = None, clear_pending: bool = True) -> str:
         branch = self.active_branch
+        if self.projector.mode == "unified":
+            frames = [self.project_reference(handle.short_id) for handle in self._pending_turn_handles
+                      if not handle.is_expired(current_ms) and self.store.get_handle(handle.short_id) is not None]
+            if clear_pending:
+                self._pending_turn_handles.clear()
+                self._pending_warnings.clear()
+                self._pending_previews.clear()
+            return json.dumps({"results": frames}, ensure_ascii=False, separators=(",", ":"))
         cap = self._branch_capabilities[branch]
         inline_fn = (lambda h: self.store.inspect(h.ref_id, view="fields", clearance=cap.clearance)["data"]) if self.projector.inline_max_bytes > 0 else None
         out = self.projector.build_turn_tail(
@@ -1450,4 +1628,5 @@ class AgentKernel:
         if clear_pending:
             self._pending_turn_handles.clear()
             self._pending_warnings.clear()
+            self._pending_previews.clear()
         return out

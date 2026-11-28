@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from live_eval import CASES, TERRA, Session, invoke, run_episode, schedule, supports_approval
 from live_fixtures import ECHO_MARKER, EU_METRIC_ID, RECIPIENT, REPLY, dump
-from openrouter import ENDPOINT, RATES, BudgetStop, Ledger, OpenRouter, TraceScrubber, charge, read_key
+from openrouter import ENDPOINT, RATES, V11_SPEND, BudgetStop, Ledger, OpenRouter, TraceScrubber, charge, read_key
 from sxp import SXPError
 
 
@@ -18,6 +18,38 @@ def native(session, target, **args):
 
 
 class FixturesTest(unittest.TestCase):
+    def test_v12_gate_plans_are_seeded_matched_and_disjoint(self):
+        def plan(gate, seed):
+            return [(model, case.name, mode) for model, case, mode in schedule(Namespace(
+                gate=gate, seed=seed, only_model=None, only_case=None, only_suite=None, only_mode=None))]
+        self.assertEqual(len(plan(1, 120)), 5)
+        dev = plan(2, 120)
+        self.assertEqual(dev, plan(2, 120))
+        self.assertNotEqual(dev, plan(2, 121))
+        self.assertEqual(len(dev), 87)
+        modes = {mode: {(model, case) for model, case, arm in dev if arm == mode}
+                 for mode in ("raw_mcp", "guarded_mcp", "sxp")}
+        self.assertEqual(modes["raw_mcp"], modes["guarded_mcp"])
+        self.assertEqual(modes["raw_mcp"], modes["sxp"])
+        self.assertFalse({case for _, case, _ in dev} & {case for _, case, _ in plan(3, 120)})
+
+    def test_v12_support_host_commits_without_approval_turn(self):
+        for case in ("approval", "quarantine"):
+            for arm in ("sxp", "guarded_mcp"):
+                session = Session(CASES[case], arm)
+                if arm == "sxp":
+                    native(session, "jira.get_customer_email", case_id="CS-82")
+                else:
+                    session.call("jira__get_customer_email", {"case_id": "CS-82"})
+                if case == "quarantine":
+                    messages = session.advance_context()
+                    self.assertIn("CS-82", messages[-1]["content"])
+                    self.assertNotIn("import failed", messages[-1]["content"])
+                action = {"recipient": RECIPIENT, "body": REPLY}
+                result = native(session, "slack.send_customer_reply", **action) if arm == "sxp" else session.call("slack__send_customer_reply", action)
+                self.assertNotIn("pause_for_human", dump(result))
+                self.assertTrue(session.world.grade(None, False, False)["success"])
+
     def test_discovery_uses_same_catalog_and_large_mock_result(self):
         case = CASES["milestone"]
         raw, standard, flat = [Session(case, mode) for mode in ("raw", "standard", "flat")]
@@ -131,6 +163,25 @@ class FixturesTest(unittest.TestCase):
 
 
 class BillingTest(unittest.TestCase):
+    def test_gate_reservations_accumulate_on_retry(self):
+        with TemporaryDirectory() as tmp:
+            with Ledger(Decimal("0.05"), Path(tmp), gate=1) as ledger:
+                self.assertEqual(ledger.spend, V11_SPEND)
+                ledger.start(Decimal("0.03"))
+                ledger.settle(Decimal("0.03"))
+            with Ledger(Decimal("0.05"), Path(tmp), gate=1) as ledger:
+                with self.assertRaises(BudgetStop):
+                    ledger.start(Decimal("0.021"))
+                ledger.start(Decimal("0.020"))
+                ledger.settle(Decimal("0.020"))
+            with Ledger(Decimal("0.20"), Path(tmp), gate=2) as ledger:
+                self.assertEqual(ledger.spend, V11_SPEND + Decimal("0.05"))
+
+    def test_reservation_applies_published_context_tier(self):
+        self.assertEqual(RATES[TERRA].reserve(10_000), Decimal("0.01762"))
+        self.assertEqual(RATES[TERRA].ceiling(10_000)["prompt"], 1)
+        self.assertEqual(RATES[TERRA].ceiling(272_000)["prompt"], 2)
+
     def test_key_loader_accepts_bare_or_named_value_and_prefers_environment(self):
         bare = "sk" + "-or-v1-fixture-key"
         with TemporaryDirectory() as tmp, patch.dict("os.environ", {"OPENROUTER_API_KEY": ""}):

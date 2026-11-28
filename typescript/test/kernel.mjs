@@ -1198,4 +1198,66 @@ function capability(maxEffect, clearance = "internal") {
     globalThis.fetch = savedFetch;
   }
 }
+{
+  const kernel = new AgentKernel({ mode: "unified", autoPreviewOnGate: true, enableBranching: false,
+    catalogBudgetChars: 128, previewBudgetChars: 30, capability: capability("soft_hold"), rails: [] });
+  for (let i = 0; i < 500; i++) kernel.registerTool({ name: `record_${i}`, description: `key${i}`, fn: () => ({ short: "yes", long: "x".repeat(10_000) }) });
+  const sent = [];
+  kernel.registerTool({ name: "send", effect: "soft_hold", requiresHumanApproval: true, fn: (args) => { sent.push(args.body); return { sent: true }; } });
+  assert.deepEqual(kernel.exportActiveTools().map((tool) => tool.name), ["call", "inspect"]);
+  const prefix = kernel.projectImmutablePrefix();
+  assert.ok(prefix.split("\n").slice(1).join("\n").length <= 128);
+  assert.equal((await kernel.dispatchToolCall("inspect", { ref: "catalog", query: "key499" })).targets[0], "record_499() [read]");
+  assert.match((await kernel.dispatchToolCall("inspect", { ref: "catalog", query: "send" })).targets[0], /confirmation_required/);
+  const result = await kernel.dispatchToolCall("call", { target: "record_499", args: "{}" });
+  assert.deepEqual(kernel.projectReference(result.handle.short_id).value, { short: "yes" });
+  assert.equal(kernel.projectReference(result.handle.short_id).truncated, true);
+  await assert.rejects(kernel.dispatchToolCall("call", { target: "record_499", args: "[]" }), /JSON object/);
+  const args = { body: "original" };
+  const preview = await kernel.dispatchToolCall("call", { target: "send", args });
+  assert.equal(preview.pausedForHuman, true);
+  assert.throws(() => kernel.commitApprovedPreview(preview.confirmToken), /must approve/);
+  args.body = "edited";
+  kernel.approvePreview(preview.confirmToken);
+  assert.doesNotMatch(kernel.projectTurn(), /pause_for_human/);
+  const commits = await Promise.allSettled([kernel.commitApprovedPreview(preview.confirmToken), kernel.commitApprovedPreview(preview.confirmToken)]);
+  assert.equal(commits.filter((commit) => commit.status === "fulfilled").length, 1);
+  assert.deepEqual(sent, ["original"]);
+  const workers = await Promise.all(Array.from({ length: 50 }, (_, i) => kernel.store.put({ worker: i })));
+  assert.equal(new Set(workers.map((handle) => handle.short_id)).size, 50);
+}
+
+{
+  const eu = { max_classification: "confidential", allowed_residencies: ["eu"], allowed_purposes: ["*"] };
+  const us = { ...eu, allowed_residencies: ["us"] };
+  const kernel = new AgentKernel({ capability: { ...capability("soft_hold"), clearance: eu }, substrateClearance: us,
+    rails: [{ id: "spend", kind: "max_numeric_arg", description: "Fixture spend cap", params: { max: 5, field: "amount" } },
+      { id: "deny", kind: "deny_domains", description: "Restricted fixture site", params: { domains: ["blocked.invalid"] } }] });
+  const payloads = [];
+  kernel.registerTool({ name: "sink", effect: "idempotent", sinkClearance: eu, fn: ({ payload }) => { payloads.push(payload); return {}; } });
+  kernel.registerTool({ name: "denied", sinkClearance: us, fn: () => assert.fail("Unexpected sink execution") });
+  const put = async (payload) => `$${(await kernel.store.put(payload, { policy: { classification: "confidential", residency: "eu" } })).short_id}`;
+  const ref = await put({ amount: 2 });
+  assert.equal(kernel.projectReference(ref.slice(1)).redacted, true);
+  await assert.rejects(kernel.routeReference("denied", "payload", ref), (err) => err.code === "PRIVACY_VIOLATION");
+  await assert.rejects(kernel.routeReference("sink", "payload", await put({ amount: 20 })), (err) => err.code.startsWith("HARD_RAIL:"));
+  await assert.rejects(kernel.routeReference("sink", "payload", await put({ url: "https://blocked.invalid" })), (err) => err.code.startsWith("HARD_RAIL:"));
+  await kernel.routeReference("sink", "payload", ref);
+  assert.deepEqual(payloads, [{ amount: 2 }]);
+  assert.throws(() => kernel.swapSubstrate("us", us), (err) => err.code === "PRIVACY_VIOLATION");
+  const held = new Set();
+  kernel.registerTool({ name: "hold", effect: "soft_hold", fn: ({ name }) => { held.add(name); return {}; }, undoFactory: ({ name }) => () => held.delete(name) });
+  await kernel.call("hold", { name: "main" });
+  kernel.branch("fork", "sibling");
+  await kernel.call("hold", { name: "sibling" });
+  assert.equal(kernel.teardown().rolled_back.length, 1);
+  assert.deepEqual([...held], ["main"]);
+}
+
+{
+  const readOnly = new AgentKernel({ autoPreviewOnGate: true });
+  readOnly.registerTool({ name: "write", effect: "soft_hold", fn: () => assert.fail("Unexpected write"), stateSnapshot: () => assert.fail("Unexpected preview") });
+  await assert.rejects(readOnly.dispatchToolCall("call", { target: "write", args: {} }), (error) => error.code === "CAPABILITY_ESCALATION");
+}
+
 console.log("Compiled kernel, security and bridge tests passed.");

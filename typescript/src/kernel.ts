@@ -13,6 +13,31 @@ import {
 const GENESIS_AUDIT_HASH = `sha256:${"0".repeat(64)}`;
 const INTERNAL_CLEARANCE: Clearance = { ...DEFAULT_CLEARANCE, max_classification: "internal" };
 
+function modelArguments(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { throw new SXPError("INVALID_ARGUMENTS", "Expected a JSON object for args."); }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SXPError("INVALID_ARGUMENTS", "Expected a JSON object for args.");
+  return value as Record<string, unknown>;
+}
+
+function boundedValue(value: unknown, budget: number): [unknown, boolean] {
+  const size = (item: unknown) => typeof item === "string" && item.length > budget ? budget + 1 : [...JSON.stringify(item)].length;
+  if (!value || typeof value !== "object") return size(value) <= budget ? [value, false] : [null, true];
+  const array = Array.isArray(value);
+  const entries = Object.entries(value);
+  const kept: Array<[string, unknown]> = [];
+  let left = budget - 2;
+  let truncated = false;
+  for (const [key, item] of entries) {
+    if (left <= 0) { truncated = true; break; }
+    const cost = size(item) + (array ? 0 : size(key) + 1) + Number(kept.length > 0);
+    if (cost <= left) { kept.push([key, item]); left -= cost; }
+    else { truncated = true; if (array) break; }
+  }
+  return [array ? kept.map(([, item]) => item) : Object.fromEntries(kept), truncated];
+}
+
 function readCapability(value: CapabilityToken): CapabilityToken {
   const strings = (items: unknown): items is string[] => Array.isArray(items) && items.every((item) => typeof item === "string");
   if (!value || typeof value !== "object" ||
@@ -265,11 +290,16 @@ export class AgentKernel {
   readonly budget: BudgetAccount;
   readonly rails: HardRail[];
   readonly vault: CredentialVault;
-  readonly substrateClearance: Clearance;
+  private modelSubstrateClearance: Clearance;
+  substrate: string;
   readonly mode: ProjectionMode;
   readonly inlineMaxBytes: number;
   readonly includeOrientation: boolean;
   readonly autoCommitWithinRails: boolean;
+  readonly autoPreviewOnGate: boolean;
+  readonly enableBranching: boolean;
+  private readonly catalogBudgetChars: number;
+  private readonly previewBudgetChars: number;
   readonly supportedProfiles = [CORE_PROFILE];
   readonly dag: CausalDAG;
   readonly prompts = new Map<string, { name: string; template: string; description: string; arguments: Array<Record<string, unknown>> }>();
@@ -288,9 +318,9 @@ export class AgentKernel {
   readonly resourceIndex = new Map<string, AppConnector>();
   private resourceLeases = new Map<string, { uri: string; expectedHash: string; active: boolean }>();
   private elicitations = new Map<string, ElicitationRequest>();
-  private leases = new Map<string, { action: string; argsHash: string; stateHash: string; expiresAtMs: number; requiresHuman: boolean; humanApproved: boolean; consumed: boolean; boundSubject: string; boundBranch: string }>();
+  private leases = new Map<string, { action: string; argsHash: string; stateHash: string; expiresAtMs: number; requiresHuman: boolean; humanApproved: boolean; consumed: boolean; boundSubject: string; boundBranch: string; localArgs?: Record<string, unknown>; scope?: string; shortId?: string }>();
   private inFlightLeases = new Set<string>();
-  private compensations: Array<{ handleId: string; undo: () => void; done: boolean }> = [];
+  private compensations: Array<{ handleId: string; undo: () => void; done: boolean; subject: string; branch: string; effect: EffectClass }> = [];
   private pendingHandles: RefHandle[] = [];
   private pendingWarnings: string[] = [];
   private railTotals: Map<string, number>;
@@ -317,6 +347,11 @@ export class AgentKernel {
     inlineMaxBytes?: number;
     includeOrientation?: boolean;
     autoCommitWithinRails?: boolean;
+    autoPreviewOnGate?: boolean;
+    catalogBudgetChars?: number;
+    previewBudgetChars?: number;
+    enableBranching?: boolean;
+    substrate?: string;
     onEvent?: (entry: AuditEntry) => void;
     maxAuditEntries?: number;
   }) {
@@ -325,6 +360,12 @@ export class AgentKernel {
     this.inlineMaxBytes = opts?.inlineMaxBytes ?? (this.mode === "flat" ? 512 : 0);
     this.includeOrientation = opts?.includeOrientation ?? (this.mode === "standard");
     this.autoCommitWithinRails = opts?.autoCommitWithinRails ?? false;
+    this.autoPreviewOnGate = opts?.autoPreviewOnGate ?? false;
+    this.enableBranching = opts?.enableBranching ?? true;
+    this.catalogBudgetChars = opts?.catalogBudgetChars ?? 4096;
+    this.previewBudgetChars = opts?.previewBudgetChars ?? 512;
+    if (!Number.isSafeInteger(this.catalogBudgetChars) || this.catalogBudgetChars < 0 || !Number.isSafeInteger(this.previewBudgetChars) || this.previewBudgetChars < 4) throw new RangeError("Invalid projection budget.");
+    this.substrate = opts?.substrate ?? "local-runtime";
     this.store = opts?.store ?? new HandleStore({ maxBytes: opts?.maxStoreBytes, maxItems: opts?.maxStoreItems });
     this.railTotals = opts?.railTotals ?? new Map<string, number>();
     this.dag = opts?.dag ?? new CausalDAG();
@@ -336,7 +377,7 @@ export class AgentKernel {
       return rail;
     });
     this.vault = opts?.vault ?? new CredentialVault();
-    this.substrateClearance = opts?.substrateClearance ?? opts?.capability?.clearance ?? INTERNAL_CLEARANCE;
+    this.modelSubstrateClearance = opts?.substrateClearance ?? opts?.capability?.clearance ?? INTERNAL_CLEARANCE;
     this.onEvent = opts?.onEvent;
     this.maxAuditEntries = opts?.maxAuditEntries ?? 10_000;
     const rootCap: CapabilityToken = opts?.capability ?? {
@@ -347,6 +388,8 @@ export class AgentKernel {
     this.branchCapabilities.set("main", rootCap);
     this.branchPolicies.set("main", { classification: "public" });
   }
+
+  get substrateClearance(): Clearance { return this.modelSubstrateClearance; }
 
   get capability(): CapabilityToken {
     return this.branchCapabilities.get(this.activeBranch)!;
@@ -519,6 +562,67 @@ export class AgentKernel {
     const lease = this.leases.get(confirmToken);
     if (!lease || lease.consumed || Date.now() > lease.expiresAtMs) throw new SXPError("STATE_DRIFT", "Unknown or consumed confirmToken.");
     lease.humanApproved = true;
+    this.pendingHandles = this.pendingHandles.filter((handle) => handle.short_id !== lease.shortId);
+  }
+
+  rejectPreview(confirmToken: string): void {
+    const lease = this.leases.get(confirmToken);
+    if (!lease || Date.now() > lease.expiresAtMs || this.inFlightLeases.has(confirmToken)) throw new SXPError("STATE_DRIFT", "Preview expired, changed or was already consumed.");
+    this.leases.delete(confirmToken);
+    this.pendingHandles = this.pendingHandles.filter((handle) => handle.short_id !== lease.shortId);
+  }
+
+  commitApprovedPreview(confirmToken: string): Promise<CallResult> {
+    const branch = this.activeBranch;
+    const lease = this.leases.get(confirmToken);
+    if (!lease?.localArgs || lease.boundBranch !== branch || lease.boundSubject !== this.capability.subject || Date.now() > lease.expiresAtMs) {
+      throw new SXPError("STATE_DRIFT", "No live preview for this host context.");
+    }
+    if (lease.requiresHuman && !lease.humanApproved) throw new SXPError("HUMAN_APPROVAL_REQUIRED", "The host must approve this preview before commit.");
+    return this.call(lease.action, lease.localArgs, { confirmToken, branch, scope: lease.scope });
+  }
+
+  teardown(opts?: { cascade?: boolean }): { rolled_back: string[]; errors: Array<{ handle_id: string; error: string }> } {
+    const rolled_back: string[] = [];
+    const errors: Array<{ handle_id: string; error: string }> = [];
+    for (const record of [...this.compensations].reverse()) {
+      if (record.done || record.effect !== "soft_hold" || (!opts?.cascade && (record.subject !== this.capability.subject || record.branch !== this.activeBranch))) continue;
+      try { if (this.rollbackHandle(record.handleId)) rolled_back.push(record.handleId); }
+      catch { errors.push({ handle_id: record.handleId, error: "Compensation failed." }); }
+    }
+    return { rolled_back, errors };
+  }
+
+  swapSubstrate(substrate: string, substrateClearance: Clearance): void {
+    checkClearance(intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, substrateClearance), this.branchPolicy, "new model substrate");
+    this.substrate = substrate;
+    this.modelSubstrateClearance = substrateClearance;
+    this.cachedPrefix = null;
+  }
+
+  async routeReference(target: string, argument: string, pointer: string, args: Record<string, unknown> = {}): Promise<CallResult> {
+    const match = /^\$(REF#[1-9][0-9]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?$(?![\s\S])/.exec(pointer);
+    const spec = this.targets.get(target);
+    if (!match || !spec || Object.hasOwn(args, argument)) throw new SXPError("INVALID_REFERENCE_ROUTE", "Expected an explicit reference and a distinct sink argument.");
+    const branch = this.activeBranch;
+    const cap = this.capability;
+    permitsCall(cap, target, spec.effect ?? "read");
+    const handle = this.store.getHandle(match[1]);
+    if (!handle) throw new SXPError("UNKNOWN_REF", "Reference is unavailable.");
+    if (!spec.sinkClearance) throw new SXPError("PRIVACY_VIOLATION", "A reference sink requires an explicit clearance.");
+    checkClearance(spec.sinkClearance, handle.policy, "reference sink");
+    let value = this.store.inspect(match[1], "raw", { clearance: cap.clearance ?? DEFAULT_CLEARANCE }).data;
+    if (match[2]) {
+      if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, match[2])) throw new SXPError("UNKNOWN_REF", "Reference field is unavailable.");
+      value = (value as Record<string, unknown>)[match[2]];
+    }
+    this.branchPolicy = mergePolicyWatermark(this.branchPolicy, handle.policy);
+    if (handle.taint === "untrusted_data") this.taintBranch(branch);
+    try { return await this.call(target, { ...args, [argument]: value }, { branch }); }
+    catch (error) {
+      if (error instanceof SXPError && error.code.startsWith("HARD_RAIL:")) throw new SXPError(error.code, "A routed value violated a hard rail.");
+      throw new SXPError("REFERENCE_CALL_FAILED", "The reference sink did not complete.");
+    }
   }
 
   rollbackHandle(handleId: string): boolean {
@@ -627,6 +731,7 @@ export class AgentKernel {
   }
 
   branch(op: "fork" | "merge" | "switch", name: string, reason = ""): { op: string; branch?: string; from?: string; into?: string; node_id: string; tainted?: boolean } {
+    if (this.mode === "unified") this.cachedPrefix = null;
     if (op === "switch") {
       if (!this.branchCapabilities.has(name) || name.startsWith("_")) throw new SXPError("UNKNOWN_BRANCH", "Unknown host branch.");
       this.pendingHandles = [];
@@ -850,8 +955,12 @@ export class AgentKernel {
           consumed: false,
           boundSubject: cap.subject,
           boundBranch: namespace,
+          localArgs: opts?.branch ? undefined : args,
+          scope: opts?.scope,
         });
-        const handle = await this.store.put({ preview: true, status: requiresHuman ? "pause_for_human" : "ready_to_commit", action: target, effect, confirm_token: confirmToken }, { label: `preview:${target}`, taint: branchTainted ? "untrusted_data" : "trusted_data", policy: branchPolicy });
+        const handle = await this.store.put({ preview: true, status: requiresHuman ? "pause_for_human" : "ready_to_commit", action: target, effect, confirm_token: confirmToken }, { label: `preview:${target}`, taint: branchTainted ? "untrusted_data" : "trusted_data", policy: branchPolicy, expiresAtMs: now + 30_000, schemaKeys: ["status", "confirm_token", "action", "effect"] });
+        const storedLease = this.leases.get(confirmToken);
+        if (storedLease) storedLease.shortId = handle.short_id;
         if (!opts?.branch && this.activeBranch === branch) this.pendingHandles.push(handle);
         await this.recordAudit("call.preview", { branch, target, effect, status: requiresHuman ? "pause_for_human" : "ready", refId: handle.ref_id, details: { args_hash: argsHash } });
         return { preview: true, pausedForHuman: requiresHuman, handle, confirmToken };
@@ -928,7 +1037,7 @@ export class AgentKernel {
         if (spec.undoFactory) {
           compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
           const undo = spec.undoFactory(args, result);
-          this.compensations.push({ handleId: compensateHandle, done: false, undo: () => {
+          this.compensations.push({ handleId: compensateHandle, done: false, branch, subject: cap.subject, effect, undo: () => {
             undo();
             this.refundRails(pendingRailInc);
           } });
@@ -964,6 +1073,14 @@ export class AgentKernel {
   }
 
   exportActiveTools(opts?: { query?: string; maxTools?: number; flat?: boolean }): Array<Record<string, unknown>> {
+    if (this.mode === "unified" && opts?.flat !== true) {
+      const tools: Array<Record<string, unknown>> = [
+        { name: "call", description: "Call a catalog target with its named arguments. Follow the returned status.", parameters: { type: "object", properties: { target: { type: "string" }, args: { type: "object" }, preview: { type: "boolean" }, confirm_token: { type: "string" } }, required: ["target", "args"] } },
+        { name: "inspect", description: "Search `catalog` by query or inspect a result reference.", parameters: { type: "object", properties: { ref: { type: "string" }, query: { type: "string" }, view: { type: "string", enum: ["fields", "raw"] }, keys: { type: "array", items: { type: "string" } }, offset: { type: "integer" }, limit: { type: "integer" }, subscribe: { type: "boolean" } }, required: ["ref"] } },
+      ];
+      if (this.enableBranching) tools.push({ name: "branch", description: "Fork or merge execution branches for speculative exploration.", parameters: { type: "object", properties: { op: { type: "string", enum: ["fork", "merge"] }, name: { type: "string" }, reason: { type: "string" } }, required: ["op", "name"] } });
+      return tools;
+    }
     const useFlat = opts?.flat ?? (this.mode === "flat");
     if (!useFlat) {
       return [
@@ -994,8 +1111,24 @@ export class AgentKernel {
   }
 
   async dispatchToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {
+    if (this.mode === "unified" && toolName === "inspect" && args.ref === "catalog") return { targets: this.catalogView(typeof args.query === "string" ? args.query : "") };
     if (toolName === "inspect") return this.inspect(String(args.ref), (args.view as "fields" | "raw") ?? "fields", Array.isArray(args.keys) ? (args.keys as string[]) : undefined);
-    if (toolName === "call") return this.call(String(args.target), (args.args as Record<string, unknown>) ?? {}, { preview: Boolean(args.preview), confirmToken: typeof args.confirm_token === "string" ? args.confirm_token : undefined, idempotencyKey: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined });
+    if (toolName === "call") {
+      const target = String(args.target);
+      const named = modelArguments(args.args === undefined ? {} : args.args);
+      if ((args.preview !== undefined && typeof args.preview !== "boolean") || (args.confirm_token != null && typeof args.confirm_token !== "string")) throw new SXPError("INVALID_ARGUMENTS", "Invalid preview option or confirmation token.");
+      const token = typeof args.confirm_token === "string" ? args.confirm_token : undefined;
+      const spec = this.targets.get(target);
+      let preview = args.preview === true;
+      if (!preview && this.autoPreviewOnGate && token === undefined && spec && this.confirmationRequired(spec)) {
+        const ratified = this.rails.some((rail) => rail.kind === "block_tainted_egress" && rail.params.allow_human_approved === true);
+        const cap = ratified ? this.preTaintCaps.get(this.activeBranch) ?? this.capability : this.capability;
+        permitsCall(cap, target, spec.effect ?? "read");
+        preview = true;
+      }
+      return this.call(target, named, { preview, confirmToken: token, idempotencyKey: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined });
+    }
+    if (toolName === "branch" && !this.enableBranching) throw new SXPError("INVALID_BRANCH_OP", "Model branching is disabled.");
     if (toolName === "branch" && args.op === "switch") throw new SXPError("INVALID_BRANCH_OP", "Only the host can switch contexts.");
     if (toolName === "branch") return this.branch(String(args.op) as "fork" | "merge", String(args.name), typeof args.reason === "string" ? args.reason : "");
     const realTarget = this.targets.has(toolName) ? toolName : this.flatToTarget.get(toolName);
@@ -1193,8 +1326,56 @@ export class AgentKernel {
     }
   }
 
+  private confirmationRequired(spec: TargetConfig): boolean {
+    const effect = spec.effect ?? "read";
+    return !!spec.requiresHumanApproval || this.rails.some((rail) => {
+      if (rail.kind === "block_tainted_egress") return this.branchTainted && (effect !== "read" || !!spec.externalEgress) && rail.params.allow_human_approved === true;
+      if (rail.kind !== "require_preview" && rail.kind !== "require_human_approval") return false;
+      return EFFECT_RANK[effect] >= Number(rail.params.min_effect_rank ?? EFFECT_RANK[rail.kind === "require_preview" ? "soft_hold" : "irreversible"]);
+    });
+  }
+
+  private catalogView(query = "", prefix = false): string[] {
+    const clearance = intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance);
+    const eligible = [...this.targets.values()].filter((spec) =>
+      (this.capability.allowed_actions.includes("*") || this.capability.allowed_actions.includes(spec.name)) && canAccessPolicy(clearance, spec.outputPolicy ?? DEFAULT_POLICY));
+    const attrs = (spec: TargetConfig) => Object.entries((spec.inputSchema?.properties ?? {}) as Record<string, { type?: unknown }>);
+    const ordered = prefix ? eligible.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+      : selectRelevantTargets(eligible.map((spec) => ({ ...spec, description: `${spec.description ?? ""} ${attrs(spec).map(([name]) => name).join(" ")}` })), query, 8);
+    const lines: string[] = [];
+    let left = this.catalogBudgetChars;
+    for (const spec of ordered) {
+      const required = Array.isArray(spec.inputSchema?.required) ? spec.inputSchema.required : [];
+      const args = attrs(spec).map(([name, def]) => {
+        const key = /^[A-Za-z0-9_]+$/.test(name) ? name : JSON.stringify(name);
+        const type = typeof def?.type === "string" && ["string", "integer", "number", "boolean", "array", "object", "null"].includes(def.type) ? def.type : "json";
+        return `${key}${required.includes(name) ? "" : "?"}:${type}`;
+      });
+      const line = `${spec.name}(${args.join(", ")}) [${spec.effect ?? "read"}]${this.confirmationRequired(spec) ? " [confirmation_required]" : ""}`;
+      const size = [...line].length + 1;
+      if (size > left) break;
+      lines.push(line);
+      left -= size;
+    }
+    return lines;
+  }
+
+  projectReference(ref: string): { ref: string; value: unknown; truncated: boolean; redacted: boolean } {
+    const cap = this.capability.clearance ?? DEFAULT_CLEARANCE;
+    const clearance = intersectClearance(cap, this.substrateClearance);
+    const handle = this.store.getHandle(ref);
+    if (!handle) throw new SXPError("UNKNOWN_REF", "Reference is unavailable.");
+    if (!canAccessPolicy(clearance, handle.policy)) return { ref: handle.short_id, value: null, truncated: false, redacted: true };
+    const [value, truncated] = boundedValue(this.store.inspect(ref, "raw", { clearance }).data, this.previewBudgetChars);
+    return { ref: handle.short_id, value, truncated, redacted: false };
+  }
+
   projectImmutablePrefix(): string {
     if (this.cachedPrefix !== null) return this.cachedPrefix;
+    if (this.mode === "unified") {
+      this.cachedPrefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + this.catalogView("", true).join("\n");
+      return this.cachedPrefix;
+    }
     const lines: string[] = [];
     if (this.includeOrientation && (this.targets.size > 0 || this.appCatalogs.size > 0)) {
       lines.push("[EXECUTION MODEL]");
@@ -1222,6 +1403,13 @@ export class AgentKernel {
   }
 
   projectTurn(): string {
+    if (this.mode === "unified") {
+      const results = this.pendingHandles.filter((handle) => this.store.getHandle(handle.short_id) && (handle.expires_at_ms == null || handle.expires_at_ms >= Date.now()))
+        .map((handle) => this.projectReference(handle.short_id));
+      this.pendingHandles = [];
+      this.pendingWarnings = [];
+      return JSON.stringify({ results });
+    }
     const lines = [`[BUDGET] active${this.branchTainted ? (this.mode === "standard" ? " | BRANCH TAINTED" : " | TAINTED") : ""}`];
     for (const h of this.pendingHandles) {
       if (!this.store.getHandle(h.ref_id)) continue;

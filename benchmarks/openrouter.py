@@ -19,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "benchmarks" / "results"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 MAX_COMPLETION = 1024
-HARD_CAP = Decimal("0.95")
+V11_SPEND = Decimal("0.2528941974174")
+V12_CAP = Decimal("0.70")
+HARD_CAP = V11_SPEND + V12_CAP
 INITIAL_CAP = Decimal("0.85")
 MILLION = Decimal(1_000_000)
 ZERO = Decimal(0)
@@ -36,17 +38,22 @@ class Rate:
     high_cache_read: str | None = None
     high_cache_write: str | None = None
 
-    def ceiling(self):
-        return {"prompt": float(self.high_prompt or self.prompt),
-                "completion": float(self.high_completion or self.completion), "request": 0}
+    def high_tier(self, prompt):
+        return bool(self.high_prompt and (prompt >= 272_000 or self.cache_write == "0"))
+
+    def ceiling(self, prompt):
+        high = self.high_tier(prompt)
+        return {"prompt": float(self.high_prompt if high else self.prompt),
+                "completion": float(self.high_completion if high else self.completion), "request": 0}
 
     def reserve(self, prompt):
-        p = max(Decimal(self.high_prompt or self.prompt), Decimal(self.high_cache_write or self.cache_write))
-        c = Decimal(self.high_completion or self.completion)
+        high = self.high_tier(prompt)
+        p = max(Decimal(self.high_prompt if high else self.prompt), Decimal(self.high_cache_write or self.cache_write if high else self.cache_write))
+        c = Decimal(self.high_completion if high else self.completion)
         return (p * prompt + c * MAX_COMPLETION) / MILLION
 
     def fallback(self, prompt, cached, written, completion):
-        high = self.high_prompt and (prompt >= 272_000 or self.cache_write == "0")
+        high = self.high_tier(prompt)
         p = Decimal(self.high_prompt if high else self.prompt)
         c = Decimal(self.high_completion if high else self.completion)
         r = Decimal(self.high_cache_read if high else self.cache_read)
@@ -103,8 +110,9 @@ def atomic_json(path, data):
 
 
 class Ledger:
-    def __init__(self, cap, directory=RESULTS):
+    def __init__(self, cap, directory=RESULTS, *, gate=None):
         self.cap = cap
+        self.gate = gate
         self.directory = directory
         self.lock = directory / ".spend.lock"
         self.path = directory / "spend.json"
@@ -119,8 +127,13 @@ class Ledger:
             old = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
             self.spend = Decimal(old.get("spend_usd", "0"))
             self.pending = Decimal(old.get("pending_reservation_usd", "0"))
+            self.gates = old.get("v12_gates", {})
             if self.pending:
                 raise BudgetStop(f"A prior request has an unsettled reservation of ${self.pending}.")
+            if self.gate is not None:
+                self.spend = max(self.spend, V11_SPEND)
+                previous = Decimal(self.gates.get(str(self.gate), "0"))
+                self.cap = min(HARD_CAP, self.spend + max(ZERO, self.cap - previous))
         except BaseException:
             self.lock.rmdir()
             raise
@@ -130,7 +143,7 @@ class Ledger:
         self.lock.rmdir()
 
     def save(self):
-        atomic_json(self.path, {"spend_usd": str(self.spend), "pending_reservation_usd": str(self.pending)})
+        atomic_json(self.path, {"spend_usd": str(self.spend), "pending_reservation_usd": str(self.pending), "v12_gates": self.gates})
 
     def start(self, reserve):
         if self.spend >= self.cap or self.spend + reserve > self.cap:
@@ -140,6 +153,9 @@ class Ledger:
 
     def settle(self, cost):
         self.spend += cost
+        if self.gate is not None:
+            gate = str(self.gate)
+            self.gates[gate] = str(Decimal(self.gates.get(gate, "0")) + cost)
         self.pending = ZERO
         self.save()
 
@@ -183,7 +199,7 @@ def charge(body, model, rejected):
 
 
 KEY_PATTERN = re.compile(r"(?i)\b(?:sk(?:-or-[a-z0-9_-]+|-[a-z0-9_-]{16,})|gh[pousr]_[a-z0-9_]{16,}|bearer\s+[^\s\"\\]+)")
-LEASE_PATTERN = re.compile(r"\b(?:cfm_[a-f0-9]{24}|undo_[a-f0-9]{16})\b")
+LEASE_PATTERN = re.compile(r"\b(?:cfm_(?:ram_)?[a-f0-9]{24}|undo_[a-f0-9]{16})\b")
 HEADER_PATTERN = re.compile(r"(?i)\b(?:proxy-)?authorization\s*[:=]")
 
 
@@ -222,7 +238,8 @@ class OpenRouter:
 
     def complete(self, model, messages, tools, requests):
         payload = {"model": model, "messages": messages, "tools": tools, "usage": {"include": True},
-                   "max_tokens": MAX_COMPLETION, "temperature": 0, "provider": {"max_price": RATES[model].ceiling()}}
+                   "max_tokens": MAX_COMPLETION, "temperature": 0,
+                   "provider": {"max_price": RATES[model].ceiling(token_bound(messages, tools))}}
         if model not in self.reasoning_unsupported:
             payload["reasoning"] = {"effort": "low"}
         while True:
