@@ -14,6 +14,7 @@ from .budget import Budget, BudgetAccount
 from .canonical import canonical_bytes, content_hash
 from .dag import CausalDAG
 from .effects import EffectCoordinator
+from .pending import CANCELLED, COMPLETED, FAILED, RUNNING, PendingCall, start_task, start_thread
 from .policy import ResultProjection
 from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule, Reducer, VerifiedSpan
 from .projection import (
@@ -52,6 +53,9 @@ from .types import (
 
 _RETRY_TTL_MS = 300_000
 _MAX_RETRY_KEYS = 4096
+_MAX_PENDING_RUNNING = 64
+_MAX_PENDING_RECORDS = 1024
+_ERROR_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _GENESIS_AUDIT_HASH = f"sha256:{'0' * 64}"
 _INTERNAL_CLEARANCE = Clearance(max_classification=DataClassification.INTERNAL)
 
@@ -84,13 +88,17 @@ class TargetSpec:
     auto_reducer_text_selector: Optional[Callable[[Any], str]] = None
     result_projection: Optional[ResultProjection] = None
     preview_requires_effect: bool = False
+    long_running: bool = False
     _accepts_credential: bool = False
+    _accepts_progress: bool = False
 
     def __post_init__(self) -> None:
         try:
-            self._accepts_credential = "credential" in py_inspect.signature(self.fn).parameters
+            params = py_inspect.signature(self.fn).parameters
         except (TypeError, ValueError):
-            self._accepts_credential = False
+            params = {}
+        self._accepts_credential = "credential" in params
+        self._accepts_progress = "progress" in params
 
     @property
     def supports_preview(self) -> bool:
@@ -233,6 +241,8 @@ class AgentKernel:
         self._idempotency_cache: Dict[Tuple[str, str, str], Tuple[int, str, Optional[Dict[str, Any]]]] = {}
         self._idempotency_lock = threading.Lock()
         self._idempotency_inflight: Set[Tuple[str, str, str]] = set()
+        self._pending: Dict[str, PendingCall] = {}
+        self._has_long_running = False
 
     def _invalidate_prefix_cache(self) -> None:
         self._cached_prefix = None
@@ -312,9 +322,13 @@ class AgentKernel:
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             sig = py_inspect.signature(fn)
             has_cred = "credential" in sig.parameters
-            non_cred = [p for p in sig.parameters if p != "credential"]
+            has_progress = "progress" in sig.parameters
+            non_cred = [p for p in sig.parameters if p not in ("credential", "progress")]
             if non_cred == ["args"]:
                 wrapped = fn
+            elif has_progress:
+                def wrapped(args: Dict[str, Any], credential: Any = None, progress: Any = None) -> Any:
+                    return fn(**args, credential=credential, progress=progress) if has_cred else fn(**args, progress=progress)
             else:
                 def wrapped(args: Dict[str, Any], credential: Any = None) -> Any:
                     return fn(**args, credential=credential) if has_cred else fn(**args)
@@ -354,6 +368,7 @@ class AgentKernel:
         auto_reducer_text_selector: Optional[Callable[[Any], str]] = None,
         result_projection: Optional[ResultProjection] = None,
         preview_requires_effect: bool = False,
+        long_running: bool = False,
     ) -> None:
         if isinstance(name_or_spec, dict):
             s = name_or_spec
@@ -381,6 +396,9 @@ class AgentKernel:
             raise TypeError("Expected a compiled ResultProjection.")
         if result_projection is not None and (effect != EffectClass.READ or auto_reducer is not None or auto_reducer_extractor is not None):
             raise ValueError("Result projections require a read tool without an auto reducer.")
+        if long_running and effect not in (EffectClass.READ, EffectClass.IDEMPOTENT):
+            # A started mutation cannot be proven undone by cancelling it, so only reads may run in the background.
+            raise ValueError("Only read and idempotent tools can be long_running.")
 
         spec = TargetSpec(
             name=name_or_spec,
@@ -409,8 +427,10 @@ class AgentKernel:
             auto_reducer_text_selector=auto_reducer_text_selector,
             result_projection=result_projection,
             preview_requires_effect=preview_requires_effect,
+            long_running=long_running,
         )
         self.targets[name_or_spec] = spec
+        self._has_long_running = self._has_long_running or long_running
         self._flat_to_target[flatten_tool_name(name_or_spec)] = name_or_spec
         self._invalidate_prefix_cache()
 
@@ -561,7 +581,13 @@ class AgentKernel:
         """Release active temporary holds for this subject and branch."""
         branch = self.active_branch
         owner = None if cascade else (self._branch_capabilities[branch].subject, branch)
-        return self.effects.rollback_all_lifo(owner=owner, soft_holds_only=True)
+        released = self.effects.rollback_all_lifo(owner=owner, soft_holds_only=True)
+        # Unsettled background calls are dropped even if their worker already finished; only this owner's.
+        cancelled = [
+            rec.short_id for rec in list(self._pending.values())
+            if rec.status == RUNNING and (owner is None or (rec.subject, rec.branch) == owner) and self._cancel_record(rec)
+        ]
+        return {**released, "cancelled_pending": cancelled}
 
     def rollback_compensation(self, handle_id: str) -> Dict[str, Any]:
         """Release one registered hold and refund its reservation in this context."""
@@ -1015,6 +1041,7 @@ class AgentKernel:
         args_hash: str,
         publish: bool,
         reservations: Dict,
+        short_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         explicit_prov: Optional[Provenance] = None
         if isinstance(raw_result, WrappedResult):
@@ -1067,6 +1094,7 @@ class AgentKernel:
             provenance=explicit_prov,
             sender_l0_hint=sender_l0_hint,
             schema_keys=spec.schema_keys,
+            short_id=short_id,
         )
         if explicit_prov is None:
             origin = f"app://{spec.app_id}/{spec.name}" if spec.app_id else f"local://{self.agent_id}/{spec.name}"
@@ -1161,7 +1189,10 @@ class AgentKernel:
                 _, previous_hash, result = cached
                 if previous_hash != args_hash:
                     raise SXPError("IDEMPOTENCY_CONFLICT", "Idempotency key reused with different arguments.")
-                handle = self.store.get_handle(result["handle"].ref_id) if result else None
+                if result and result.get("pending"):
+                    handle = result["handle"] if result["handle"].short_id in self._pending else None
+                else:
+                    handle = self.store.get_handle(result["handle"].ref_id) if result else None
                 if handle is None or handle.is_expired():
                     raise SXPError("IDEMPOTENCY_RESULT_UNAVAILABLE", "The original result is unavailable.")
                 return {**deepcopy(result), "idempotent_replay": True}
@@ -1297,6 +1328,151 @@ class AgentKernel:
         if ctx.idem_key is not None:
             self._finish_idempotency(ctx.idem_key, ctx.args_hash, ctx.handler_returned, ctx.cached)
 
+    # ------------------------------------------------------------------
+    # Pending handles: a long-running read returns `REF#N` now and settles later, on this thread.
+    # ------------------------------------------------------------------
+
+    def _guard_pending(self, ctx: _CallContext) -> None:
+        """Refuse background execution where it cannot be owned, before anything is charged or reserved."""
+        if not self._has_long_running or ctx.preview:
+            return
+        spec = self.targets.get(ctx.target)
+        if spec is None or not spec.long_running:
+            return
+        if ctx.internal or ctx.inbound_taint is not None:
+            code, message = "PENDING_UNSUPPORTED", "Long-running targets run only for direct calls on the local branch."
+        elif sum(1 for rec in self._pending.values() if rec.status == RUNNING) >= _MAX_PENDING_RUNNING:
+            code, message = "PENDING_CAPACITY", "Too many calls are still running."
+        else:
+            return
+        self._record_audit("call.blocked", branch=ctx.branch, target=ctx.target, status=code)
+        raise SXPError(code, message)
+
+    def _launch_pending(self, ctx: _CallContext, *, in_loop: bool) -> Dict[str, Any]:
+        """Start the handler in the background and hand back a `REF#N` that has no result yet."""
+        spec, cap = ctx.spec, ctx.cap
+        short_id = self.store.reserve_short_id()
+        policy = ctx.branch_policy.merge_watermark(spec.output_policy)
+        rec = PendingCall(short_id, spec.name, cap.subject, ctx.branch, policy, ctx)
+        kwargs: Dict[str, Any] = {}
+        if ctx.credential is not None and spec._accepts_credential:
+            kwargs["credential"] = ctx.credential
+        if spec._accepts_progress:
+            kwargs["progress"] = rec.report_progress
+        try:
+            if in_loop and py_inspect.iscoroutinefunction(spec.fn):
+                start_task(rec, spec.fn(deepcopy(ctx.args), **kwargs))
+            else:
+                start_thread(rec, spec.fn, deepcopy(ctx.args), kwargs)
+        except BaseException:
+            self.store.release_short_id(short_id)
+            self._refund_rails(ctx.reservations)
+            raise
+        self._pending[short_id] = rec
+        self._trim_pending()
+        tainted = spec.untrusted or self.dag.branch_taint.get(ctx.branch, False)
+        handle = RefHandle(
+            ref_id=f"pending:{short_id[4:]}", short_id=short_id, label=spec.name,
+            taint=TaintLevel.UNTRUSTED_DATA if tainted else TaintLevel.TRUSTED_DATA,
+            byte_size=0, l0_summary=f"pending:{spec.name}", policy=policy,
+        )
+        self._record_audit("call.pending", branch=ctx.branch, target=spec.name, effect=spec.effect.value, status="running", details={"ref": short_id, "args_hash": ctx.args_hash})
+        ctx.handler_returned = True
+        out: Dict[str, Any] = {"preview": False, "paused_for_elicitation": False, "pending": True, "handle": handle, "node": None, "compensate_handle": None, "envelope": None}
+        if ctx.idem_key is not None:
+            ctx.cached = deepcopy(out)
+        return out
+
+    def _trim_pending(self) -> None:
+        excess = len(self._pending) - _MAX_PENDING_RECORDS
+        for rec in list(self._pending.values()):
+            if excess <= 0:
+                break
+            if rec.status != RUNNING:
+                del self._pending[rec.short_id]
+                self.store.release_short_id(rec.short_id)
+                excess -= 1
+
+    @staticmethod
+    def _failure_code(exc: BaseException) -> str:
+        """A tool controls its own error text, so only a well-formed code ever reaches a model-visible view."""
+        if isinstance(exc, ElicitationNeeded):
+            return "ELICITATION_UNSUPPORTED"
+        code = getattr(exc, "code", None)
+        return code if isinstance(exc, SXPError) and isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code) else "TOOL_ERROR"
+
+    def _settle_record(self, rec: PendingCall) -> None:
+        """Apply a finished background outcome on the owner's thread. Idempotent and a no-op while running."""
+        if rec.status != RUNNING:
+            return
+        outcome = rec.outcome
+        if outcome is None:
+            return
+        ctx = rec.ctx
+        spec, branch = ctx.spec, rec.branch
+        effect = spec.effect.value
+        ok, value = outcome
+        if branch not in self._branch_capabilities:
+            self._cancel_record(rec)
+            return
+        if not ok:
+            code = self._failure_code(value)
+            self._refund_rails(ctx.reservations)
+            self._record_audit("call.failed", branch=branch, target=spec.name, effect=effect, status=code, details={"ref": rec.short_id})
+            rec.end(FAILED, code)
+            return
+        try:
+            if ctx.credential is not None:
+                value = self._scrub_result(value, ctx.credential)
+            self._postflight(
+                spec, ctx.args, value, branch=branch, cap=ctx.cap, branch_policy=ctx.branch_policy,
+                sender_l0_hint=ctx.sender_l0_hint, args_hash=ctx.args_hash, publish=True,
+                reservations=ctx.reservations, short_id=rec.short_id,
+            )
+        except Exception as exc:
+            code = self._failure_code(exc)
+            self._record_audit("call.failed", branch=branch, target=spec.name, effect=effect, status=code, details={"ref": rec.short_id})
+            rec.end(FAILED, code)
+            return
+        rec.end(COMPLETED)
+
+    def _cancel_record(self, rec: PendingCall) -> bool:
+        """Drop a running call. Its reservation stays held: a started read cannot be proven to have cost nothing."""
+        if rec.status != RUNNING:
+            return False
+        spec = rec.ctx.spec
+        rec.request_cancel()
+        self._record_audit("call.cancelled", branch=rec.branch, target=spec.name, effect=spec.effect.value, status="cancelled", details={"ref": rec.short_id})
+        rec.end(CANCELLED)
+        return True
+
+    def settle_pending(self) -> List[Dict[str, str]]:
+        """Settle every finished background call. Run it on the thread that owns this kernel."""
+        changed: List[Dict[str, str]] = []
+        for rec in list(self._pending.values()):
+            before = rec.status
+            self._settle_record(rec)
+            if rec.status != before:
+                changed.append({"ref": rec.short_id, "status": rec.status})
+        return changed
+
+    def cancel_pending(self, ref: str) -> bool:
+        """Host-side cancel of one running call. Returns False when it is unknown or already finished."""
+        rec = self._pending.get(ref)
+        return rec is not None and self._cancel_record(rec)
+
+    def pending_status(self, ref: str, *, clearance: Optional[Clearance] = None) -> Optional[Dict[str, Any]]:
+        """Status view for a call with no result. None means the ref is not pending (or has completed)."""
+        rec = self._pending.get(ref)
+        if rec is None:
+            return None
+        self._settle_record(rec)
+        if rec.status == COMPLETED:
+            return None
+        if clearance is not None:
+            clearance.permits(rec.policy, context_label=f"inspect({ref})")
+        return rec.view()
+
     def call(
         self,
         target: str,
@@ -1328,6 +1504,7 @@ class AgentKernel:
         if replay is not None:
             return replay
         try:
+            self._guard_pending(ctx)
             if self._wants_auto_preview(ctx):
                 ctx.confirm_token = self.call(
                     target, ctx.args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint,
@@ -1339,6 +1516,8 @@ class AgentKernel:
             if ctx.spec.required_scopes:
                 ctx.credential = self.vault.resolve_for_call(ctx.cap, **self._credential_kwargs(ctx))
             self._reserve_call(ctx)
+            if ctx.spec.long_running:
+                return self._launch_pending(ctx, in_loop=False)
             try:
                 raw_result = self._invoke_handler(ctx)
             except BaseException as exc:
@@ -1379,6 +1558,7 @@ class AgentKernel:
         if replay is not None:
             return replay
         try:
+            self._guard_pending(ctx)
             if self._wants_auto_preview(ctx):
                 ctx.confirm_token = (await self.acall(
                     target, ctx.args, preview=True, scope=scope, teardown=teardown, inbound_taint=inbound_taint,
@@ -1390,6 +1570,8 @@ class AgentKernel:
             if ctx.spec.required_scopes:
                 ctx.credential = await self.vault.aresolve_for_call(ctx.cap, **self._credential_kwargs(ctx))
             self._reserve_call(ctx)
+            if ctx.spec.long_running:
+                return self._launch_pending(ctx, in_loop=True)
             try:
                 result = self._invoke_handler(ctx)
                 raw_result = await result if py_inspect.isawaitable(result) else result
@@ -1547,7 +1729,12 @@ class AgentKernel:
         branch = self.active_branch
         cap = self._branch_capabilities[branch]
         clearance = cap.clearance.intersect(self.substrate_clearance) if for_model else cap.clearance
+        was_pending = ref_or_uri in self._pending
         try:
+            if was_pending:
+                status_view = self.pending_status(ref_or_uri, clearance=clearance)
+                if status_view is not None:
+                    return status_view  # carries no tool output, so it moves neither taint nor watermark
             inspected = self.store.inspect(ref_or_uri, view=view, clearance=clearance, keys=keys, offset=offset, limit=limit)
         except PrivacyViolationError:
             if not for_model or self.projector.mode != "unified":
@@ -1563,7 +1750,7 @@ class AgentKernel:
                 self.dag.branch_taint[branch] = True
                 self._shed_branch_taint(branch)
 
-        return inspected
+        return {**inspected, "status": COMPLETED} if was_pending else inspected
 
     def export_active_tools(self, *, query: Optional[str] = None, max_tools: int = 6, flat: Optional[bool] = None, include_inspect: bool = True) -> List[Dict[str, Any]]:
         if self.projector.mode == "unified":
@@ -1749,6 +1936,8 @@ class AgentKernel:
         return self._cached_prefix
 
     def project_turn(self, *, current_ms: Optional[int] = None, clear_pending: bool = True) -> str:
+        if self._pending:
+            self.settle_pending()  # a finished background call appears as a new handle this turn
         branch = self.active_branch
         if self.projector.mode == "unified":
             frames = [self.project_reference(handle.short_id) for handle in self._pending_turn_handles

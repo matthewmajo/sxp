@@ -642,7 +642,9 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
                 ref_arg = arguments["ref"]
                 if ref_arg in kernel._resource_index:
                     ref_arg = kernel.read_resource(ref_arg, caller_clearance=clearance)["handle"].ref_id
-                inspected = kernel.store.inspect(ref_arg, view=arguments.get("view", "fields"), clearance=clearance, keys=arguments.get("keys"))
+                inspected = kernel.pending_status(ref_arg, clearance=clearance)
+                if inspected is None:
+                    inspected = kernel.store.inspect(ref_arg, view=arguments.get("view", "fields"), clearance=clearance, keys=arguments.get("keys"))
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(inspected)}]}}
 
             if progressive_facade and name == "sxp_call":
