@@ -91,6 +91,33 @@ Choose `cursor`, `vscode`, or `claude-desktop`. The command prints a gateway ent
 
 </details>
 
+<details>
+<summary><strong>Any MCP client · put SXP rails in front of the servers you already run</strong></summary>
+
+```sh
+# stdio: the client launches this instead of the upstream servers
+python3 -m sxp proxy --config .mcp.json
+
+# Streamable HTTP on loopback, with a bearer token read from the environment
+export SXP_PROXY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python3 -m sxp proxy --config .mcp.json --http 8765 --token-env SXP_PROXY_TOKEN
+```
+
+The proxy is MCP in, SXP rails, MCP out. Callers start **untrusted and read-only**: they can list, read and preview, and no write runs until you raise `--max-effect` and say you vouch for the arguments with `--trusted-input`. Rails still apply after that, and the command line has no approval channel, so irreversible tools stay out of reach. To allow them, embed the proxy and wire `kernel.approve_preview` to your own UI:
+
+```python
+from sxp import EffectClass, HardRail
+from sxp.bridges import McpGuardProxy
+
+proxy = McpGuardProxy.from_config(".mcp.json", max_effect=EffectClass.IDEMPOTENT, trusted_input=True,
+                                  rails=[HardRail.require_preview_for_writes(), HardRail.max_spend(5000, "amount")])
+server = proxy.serve_http(port=8765, bearer_token="a-long-random-secret")  # or proxy.serve_stdio()
+```
+
+In TypeScript, `createMcpGuardHandler(kernel, { bearerToken })` from `@sxp/core/bridges` returns a fetch-style `(Request) => Promise<Response>` you mount in any server. HTTP always needs a token, because loopback is not a credential, and one proxy is one security domain. [Threat model](SECURITY.md#mcp-guard-proxy-and-inbound-mcp)
+
+</details>
+
 ## Architecture
 
 ```mermaid
@@ -172,7 +199,7 @@ On November 28, 2026, four OpenRouter models completed 88 live evaluation episod
 
 **The v1 native wire is a signed, read-only data-exchange channel.** It exchanges policy-bound references across trust boundaries. Local hosts own tool execution, business authorization, approval UI, and any conditional write at the target. Cross-organization remote mutating delegation is planned as an opt-in v2 profile.
 
-The MCP bridge supports July discovery, standard routing-header checks, and form elicitation on inbound tool calls alongside the legacy June 2025 handshake. The HTTP clients expose upstream multi-round results to their caller. Hosting applications supply authentication and stable caller identities when serving multiple principals. A host switching from a tainted branch must also switch the model’s conversation context. [MCP specification](https://modelcontextprotocol.io/specification/2026-07-28) · [Security model](SECURITY.md)
+The MCP bridge supports July discovery, standard routing-header checks, and form elicitation on inbound tool calls alongside the legacy June 2025 handshake. The HTTP clients expose upstream multi-round results to their caller. Hosting applications supply authentication and stable caller identities when serving multiple principals. A host switching from a tainted branch must also switch the model’s conversation context. A long-running read can return a pending `REF#` handle, and a host can supply tokens at call time instead of storing them. [MCP specification](https://modelcontextprotocol.io/specification/2026-07-28) · [Security model](SECURITY.md)
 
 [Five runnable examples](examples) · [Portable field policy](examples/ticket-projection.json) · [Shared conformance vectors](conformance) · [Contributor guide](CONTRIBUTING.md)
 
