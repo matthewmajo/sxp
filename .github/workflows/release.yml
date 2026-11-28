@@ -18,7 +18,7 @@ jobs:
           python-version: "3.11"
       - uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
       - name: Run Python tests & benchmarks
         run: |
           PYTHONPATH=python python3 -m unittest discover -s python/tests -v
