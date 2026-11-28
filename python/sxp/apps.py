@@ -112,8 +112,11 @@ class AppConnector:
         cross_boundary: bool = True,
         sink_clearance: Optional[Clearance] = None,
         default_data_policy: Optional[DataPolicy] = None,
+        taint_on_catalog_read: bool = False,
     ) -> None:
         self.app_id = app_id
+        # Opt in for a server whose tool descriptions must be treated as untrusted data when the model reads them.
+        self.taint_on_catalog_read = bool(taint_on_catalog_read)
         self.summary = summary or f"SXP app '{app_id}'"
         self.version = version
         self.untrusted = untrusted

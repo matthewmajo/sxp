@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 from contextlib import ExitStack
-from typing import Any, Callable, Dict, IO, Iterable, List, Optional
+from typing import Any, Callable, Dict, IO, Iterable, List, Mapping, Optional
 import urllib.parse
 import urllib.request
 from .. import __version__
@@ -19,8 +19,9 @@ from ..apps import AppConnector, ElicitationNeeded
 from ..canonical import content_hash
 from ..policy import ResultProjection
 from ..privacy import Clearance, DataPolicy
+from ..projection import single_line
 from ..transport import MAX_FRAME_BYTES
-from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, WrappedResult
+from ..types import DataClassification, EffectClass, PrivacyViolationError, Provenance, ProvenanceRoot, WrappedResult
 
 _MCP_VERSION = "2025-06-18"
 
@@ -32,6 +33,36 @@ def _limit(value: int) -> int:
     if type(value) is not int or not 1 <= value <= MAX_FRAME_BYTES:
         raise ValueError("Invalid MCP frame byte limit.")
     return value
+
+
+_MAX_UNTRUSTED_TEXT = 1024
+_MAX_IDENTIFIER = 256
+_MAX_SCHEMA_DEPTH = 32
+
+
+def _untrusted_text(value: Any, limit: int = _MAX_UNTRUSTED_TEXT) -> str:
+    """Upstream prose is shown to downstream models: keep it on one line and bounded, so it cannot open its own section."""
+    text = single_line(value) if isinstance(value, str) else ""
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
+
+
+def _safe_identifier(value: Any) -> bool:
+    """A tool name or resource URI that is nonempty, bounded and free of line breaks and control characters."""
+    return isinstance(value, str) and 0 < len(value) <= _MAX_IDENTIFIER and single_line(value) == value
+
+
+def _clean_schema(node: Any, depth: int = 0) -> Any:
+    """Flatten the prose (`description`, `title`) inside an upstream JSON Schema; the structure is left as declared."""
+    if depth > _MAX_SCHEMA_DEPTH:
+        return {}
+    if isinstance(node, dict):
+        return {
+            key: _untrusted_text(value) if key in ("description", "title") and isinstance(value, str) else _clean_schema(value, depth + 1)
+            for key, value in node.items()
+        }
+    if isinstance(node, list):
+        return [_clean_schema(item, depth + 1) for item in node]
+    return node
 
 def _modern_request(request: Dict[str, Any]) -> Dict[str, Any]:
     params = dict(request.get("params") or {})
@@ -120,6 +151,42 @@ def map_mcp_annotations_to_effect(
     return EffectClass.UNVERIFIED_WRITE if default_mutating else EffectClass.READ
 
 
+def _host_effects(tool_effects: Optional[Mapping[str, Any]]) -> Dict[str, EffectClass]:
+    """Validate the host's own tool -> effect map. It is the one input here that is trusted, so a typo is an error."""
+    pins: Dict[str, EffectClass] = {}
+    for name, effect in (tool_effects or {}).items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("tool_effects must be keyed by tool name.")
+        try:
+            pins[name] = effect if isinstance(effect, EffectClass) else EffectClass(effect)
+        except ValueError:
+            raise ValueError(f"tool_effects has an unknown effect class for tool {ascii(name)[:80]}.") from None
+    return pins
+
+
+def _classify_upstream_tool(tool: Dict[str, Any], *, trust_upstream_annotations: bool, host_effect: Optional[EffectClass]) -> EffectClass:
+    """The effect an imported tool runs at. A server describes itself, so what it says can raise a tool's risk but never lower it.
+
+    The starting point is what the host decided (`host_effect`), else the fail-closed default `unverified_write`, else,
+    only when the host opted in with `trust_upstream_annotations`, what the server's annotations map to. Then anything the
+    server says that makes the tool more dangerous is believed: `destructiveHint: true` is `irreversible`, and
+    `readOnlyHint: false` is at least `unverified_write`. `readOnlyHint: true` and `idempotentHint: true` never lower it.
+    """
+    annotations = tool.get("annotations")
+    annotations = annotations if isinstance(annotations, dict) else {}
+    if host_effect is not None:
+        effect = host_effect
+    elif trust_upstream_annotations:
+        effect = map_mcp_annotations_to_effect(annotations, default_mutating=True)
+    else:
+        effect = EffectClass.UNVERIFIED_WRITE
+    if annotations.get("readOnlyHint") is False and effect.rank < EffectClass.UNVERIFIED_WRITE.rank:
+        effect = EffectClass.UNVERIFIED_WRITE
+    if annotations.get("destructiveHint") is True and effect.rank < EffectClass.IRREVERSIBLE.rank:
+        effect = EffectClass.IRREVERSIBLE
+    return effect
+
+
 def effect_to_mcp_annotations(effect: EffectClass) -> Dict[str, bool]:
     """Emit MCP 2025-06-18 ToolAnnotations from an SXP EffectClass."""
     if effect == EffectClass.READ:
@@ -197,16 +264,36 @@ def wrap_mcp_server(
     result_projections: Optional[Dict[str, ResultProjection]] = None,
     summary: str = "",
     sink_clearance: Optional[Clearance] = None,
+    trust_upstream_annotations: bool = False,
+    tool_effects: Optional[Mapping[str, Any]] = None,
+    taint_on_catalog_read: bool = False,
 ) -> AppConnector:
-    """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector."""
+    """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector.
+
+    Everything the server says about itself is untrusted text: descriptions and schema prose are flattened to one
+    bounded line, and a tool or resource whose name has line breaks or control characters is not exposed (it is listed
+    in `connector.rejected`).
+
+    Effects fail closed. A tool runs as `unverified_write` unless the host says otherwise: name it in `tool_effects`
+    (tool -> effect class) or `read_only_tools`, or opt in with `trust_upstream_annotations=True` to believe the server's
+    own annotations. Either way a server can only make a tool more dangerous (`destructiveHint: true` is `irreversible`,
+    `readOnlyHint: false` is at least `unverified_write`); its `readOnlyHint: true` and `idempotentHint: true` never
+    lower a tool. A host pin is a floor, not a ceiling, for the same reason.
+
+    With `taint_on_catalog_read=True`, inspecting this server's catalog handle (its tool descriptions) taints the reading
+    branch as untrusted data. It is off by default, which keeps ordinary MCP ergonomics. It covers that handle only: not
+    descriptions mounted into tool schemas, and not an MCP proxy, whose per-call branches discard taint.
+    """
     mut_set = set(mutating_tools or ())
     read_only_set = set(read_only_tools or ())
+    host_effects = {**{name: EffectClass.READ for name in read_only_set}, **_host_effects(tool_effects)}
     connector = _McpConnector(
         app_id,
-        summary=summary or f"Bridged MCP server at {server_origin}",
+        summary=_untrusted_text(summary or f"Bridged MCP server at {server_origin}"),
         untrusted=True,
         cross_boundary=True,
         sink_clearance=sink_clearance or Clearance(max_classification=DataClassification.INTERNAL),
+        taint_on_catalog_read=taint_on_catalog_read,
     )
 
     projections = result_projections or {}
@@ -214,8 +301,12 @@ def wrap_mcp_server(
         if not isinstance(projection, ResultProjection):
             raise TypeError("Expected a compiled ResultProjection.")
     unseen_projections = set(projections)
+    connector.rejected = []
     for t in _list_mcp(rpc_fn, "tools", optional=False):
-        tname = t["name"]
+        tname = t.get("name") if isinstance(t, dict) else None
+        if not _safe_identifier(tname):
+            connector.rejected.append("tool " + ascii(tname)[:80])
+            continue
         unseen_projections.discard(tname)
         is_mut = tname in mut_set
 
@@ -238,26 +329,27 @@ def wrap_mcp_server(
                 return WrappedResult(data=raw, provenance=prov)
             return _run
 
-        eff = map_mcp_annotations_to_effect(t.get("annotations"), default_mutating=tname not in read_only_set)
+        eff = _classify_upstream_tool(t, trust_upstream_annotations=trust_upstream_annotations, host_effect=host_effects.get(tname))
         if is_mut and eff.rank < EffectClass.UNVERIFIED_WRITE.rank:
             eff = EffectClass.UNVERIFIED_WRITE
-        declared = (t.get("_meta") or {}).get("io.sxp/effect")
+        meta = t.get("_meta") if isinstance(t.get("_meta"), dict) else {}
+        declared = meta.get("io.sxp/effect")
         if isinstance(declared, str) and declared in EffectClass._value2member_map_ and EffectClass(declared).rank > eff.rank:
             eff = EffectClass(declared)
-        upstream_policy = (t.get("_meta") or {}).get("io.sxp/policy")
+        upstream_policy = meta.get("io.sxp/policy")
         output_policy = connector.default_data_policy
         if upstream_policy is not None:
             if not isinstance(upstream_policy, dict):
                 raise ValueError("Invalid MCP output policy.")
             output_policy = output_policy.merge_watermark(DataPolicy.from_dict(upstream_policy))
         if tname in projections and eff != EffectClass.READ:
-            raise ValueError("MCP result projections require a read tool.")
+            raise ValueError("MCP result projections require a read tool: pin it in read_only_tools or tool_effects, or opt in to trust_upstream_annotations.")
         connector.action(
             tname,
             _make_action(tname, tname in projections),
-            description=t.get("description", ""),
+            description=_untrusted_text(t.get("description", "")),
             effect=eff,
-            input_schema=t.get("inputSchema") or {"type": "object"},
+            input_schema=_clean_schema(t["inputSchema"]) if isinstance(t.get("inputSchema"), dict) and t["inputSchema"] else {"type": "object"},
             untrusted=True,
             external_egress=(eff != EffectClass.READ),
             result_projection=projections.get(tname),
@@ -268,7 +360,10 @@ def wrap_mcp_server(
         raise ValueError("Result projections must name tools advertised by the MCP server.")
 
     for r in _list_mcp(rpc_fn, "resources", optional=True):
-        uri = r["uri"]
+        uri = r.get("uri") if isinstance(r, dict) else None
+        if not _safe_identifier(uri):
+            connector.rejected.append("resource " + ascii(uri)[:80])
+            continue
 
         def _make_reader(resource_uri: str):
             def _read() -> Any:
@@ -278,12 +373,17 @@ def wrap_mcp_server(
                 return resp.get("result")
             return _read
 
-        connector.resource(uri, _make_reader(uri), description=r.get("description", ""), mime_type=r.get("mimeType", "application/json"), untrusted=True)
+        connector.resource(
+            uri, _make_reader(uri), description=_untrusted_text(r.get("description", "")),
+            mime_type=_untrusted_text(r.get("mimeType"), 128) or "application/json", untrusted=True,
+        )
     return connector
 
 
 class _McpConnector(AppConnector):
     """An upstream connector whose results already use MCP response shapes."""
+
+    rejected: List[str]  # tools and resources that were not exposed because their names were unsafe
 
 
 def _list_mcp(rpc_fn: Callable[[Dict[str, Any]], Dict[str, Any]], kind: str, *, optional: bool) -> Iterable[Dict[str, Any]]:
@@ -500,12 +600,15 @@ def connect_mcp_config(
     sink_clearance: Optional[Clearance] = None,
     rpc_factory: Optional[Callable[[str, Dict[str, Any]], Callable[[Dict[str, Any]], Dict[str, Any]]]] = None,
     env_source: Optional[Dict[str, str]] = None,
+    trust_upstream_annotations: bool = False,
+    taint_on_catalog_read: bool = False,
 ) -> Dict[str, Any]:
     raw_cfg = json.loads(pathlib.Path(config_or_path).read_text(encoding="utf-8")) if isinstance(config_or_path, (str, os.PathLike)) else config_or_path
     cfg = _expand_env_vars(raw_cfg, env_source=env_source)
     servers: Dict[str, Dict[str, Any]] = cfg.get("mcpServers") or cfg.get("servers") or {}
     mut_map = mutating_tools or {}
     connected: Dict[str, Any] = {}
+    rejected: Dict[str, List[str]] = {}
     clients: List[Any] = []
 
     with ExitStack() as stack:
@@ -518,6 +621,9 @@ def connect_mcp_config(
             read_only_tools = sxp_options.get("readOnlyTools", [])
             if not isinstance(read_only_tools, list) or any(not isinstance(name, str) for name in read_only_tools):
                 raise ValueError(f"MCP config entry '{server_id}' requires a list of tool names for 'sxp.readOnlyTools'.")
+            tool_effects = sxp_options.get("toolEffects", {})
+            if not isinstance(tool_effects, dict):
+                raise ValueError(f"MCP config entry '{server_id}' requires an object for 'sxp.toolEffects'.")
             result_projections = sxp_options.get("resultProjections", {})
             if not isinstance(result_projections, dict):
                 raise ValueError("MCP resultProjections must be an object keyed by tool name.")
@@ -541,11 +647,14 @@ def connect_mcp_config(
                 server_id, server_origin=str(origin), rpc_fn=rpc_fn,
                 mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
                 summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
-                result_projections=projections,
+                result_projections=projections, trust_upstream_annotations=trust_upstream_annotations, tool_effects=tool_effects,
+                taint_on_catalog_read=taint_on_catalog_read,
             )
             connected[server_id] = kernel.connect_app(app)
+            if app.rejected:
+                rejected[server_id] = list(app.rejected)
         stack.pop_all()
-    return {"connected": connected, "clients": clients}
+    return {"connected": connected, "clients": clients, "rejected": rejected}
 
 
 def handle_inbound_mcp_jsonrpc(
@@ -584,8 +693,38 @@ def handle_inbound_mcp_jsonrpc(
         result.setdefault("resultType", "complete")
         result.setdefault("_meta", {})[_META + "serverInfo"] = {"name": kernel.agent_id, "version": __version__}
         if method.endswith("/list") or method in ("server/discover", "resources/read"):
-            result.update(ttlMs=0, cacheScope="private")
+            # Only catalogs may be cached, and only when the host opted in; always per caller, never shared.
+            catalog = method != "resources/read"
+            result.update(ttlMs=(kernel.catalog_ttl_ms or 0) if catalog else 0, cacheScope="private")
     return response
+
+
+def _catalog_visible(kernel: Any, app_id: str, clearance: Clearance) -> bool:
+    """A catalog snapshot is stored as PUBLIC, yet it names every action and resource of its app. It is shown only to a
+    caller cleared for all of them, so it can never reveal what `tools/list` hides from the same caller."""
+    app = kernel.apps.get(app_id)
+    return app is None or (
+        clearance.can_access(app.default_data_policy)
+        and all(clearance.can_access(action.output_policy) for action in app.actions.values())
+        and all(clearance.can_access(resource.data_policy) for resource in app.resources.values())
+    )
+
+
+def _hidden_catalog_ids(kernel: Any, clearance: Clearance) -> frozenset:
+    return frozenset(
+        catalog.ref_id for app_id, catalog in kernel._app_catalog_refs.items()
+        if not _catalog_visible(kernel, app_id, clearance)
+    )
+
+
+def _check_catalog_access(kernel: Any, ref: Any, clearance: Clearance) -> None:
+    """Refuse to read a catalog snapshot (by short id or full id) the caller may not see. The reply says nothing about it."""
+    if not isinstance(ref, str):
+        return
+    ref_id = kernel.store.resolve_id(ref)
+    for app_id, catalog in kernel._app_catalog_refs.items():
+        if catalog.ref_id == ref_id and not _catalog_visible(kernel, app_id, clearance):
+            raise PrivacyViolationError("That catalog is above the caller's clearance.", "Use a caller cleared for every target in it.")
 
 
 def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_facade, trusted_input, caller_id, modern):
@@ -614,7 +753,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             app_lines = [
                 f"[{ref.short_id}] {ref.l0_summary}"
                 for app_id, ref in sorted(kernel._app_catalog_refs.items())
-                if (app_id not in kernel.apps or clearance.can_access(kernel.apps[app_id].default_data_policy))
+                if _catalog_visible(kernel, app_id, clearance)
             ]
             flat_targets = [
                 name for name, spec in sorted(kernel.targets.items())
@@ -642,7 +781,10 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
                 ref_arg = arguments["ref"]
                 if ref_arg in kernel._resource_index:
                     ref_arg = kernel.read_resource(ref_arg, caller_clearance=clearance)["handle"].ref_id
-                inspected = kernel.store.inspect(ref_arg, view=arguments.get("view", "fields"), clearance=clearance, keys=arguments.get("keys"))
+                _check_catalog_access(kernel, ref_arg, clearance)
+                inspected = kernel.pending_status(ref_arg, clearance=clearance)
+                if inspected is None:
+                    inspected = kernel.store.inspect(ref_arg, view=arguments.get("view", "fields"), clearance=clearance, keys=arguments.get("keys"))
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(inspected)}]}}
 
             if progressive_facade and name == "sxp_call":
@@ -716,9 +858,13 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text_out}], "structuredContent": structured, "_meta": meta}}
         except Exception as exc:
             message = exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else "Tool execution failed."
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": message}], "isError": True}}
+            failure: Dict[str, Any] = {"content": [{"type": "text", "text": message}], "isError": True}
+            if hasattr(exc, "required_scopes"):  # AUTH_REQUIRED / INSUFFICIENT_SCOPE: tell the client which consent to request
+                failure["_meta"] = {"io.sxp/error": exc.to_dict()}
+            return {"jsonrpc": "2.0", "id": req_id, "result": failure}
 
     if method == "resources/list":
+        hidden_catalogs = _hidden_catalog_ids(kernel, clearance)
         resources = [
             {"uri": uri, "name": uri, "description": conn.resources[uri].description, "mimeType": conn.resources[uri].mime_type}
             for uri, conn in sorted(kernel._resource_index.items())
@@ -726,7 +872,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
         ] + [
             {"uri": f"sxp://ref/{h.short_id}", "name": h.label, "description": h.l0_summary, "mimeType": "application/json"}
             for h in kernel.store.all_handles()
-            if clearance.can_access(h.policy) and not h.is_expired()
+            if clearance.can_access(h.policy) and not h.is_expired() and h.ref_id not in hidden_catalogs
         ]
         return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": resources}}
 
@@ -735,6 +881,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
         try:
             if uri.startswith("sxp://ref/"):
                 ref_key = uri[len("sxp://ref/"):]
+                _check_catalog_access(kernel, ref_key, clearance)
             else:
                 conn = kernel._resource_index.get(uri)
                 if conn is not None:

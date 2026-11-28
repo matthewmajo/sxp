@@ -8,6 +8,7 @@ import {
   ElicitationNeeded,
   encodeNdjsonFrame,
   HandleStore,
+  NotCommittedError,
   Reducer,
   ReplayGuard,
   signEnvelope,
@@ -1246,7 +1247,8 @@ function capability(maxEffect, clearance = "internal") {
   await assert.rejects(k.call("hold", { amount: 1, stage: "prod" }), (e) => e.code === "HARD_RAIL:stage");
   assert.equal(k.rollbackAllLifo().length, 1);
   assert.deepEqual(held, []);
-  k.registerTool({ name: "failure", effect: "soft_hold", fn: () => { throw new Error("fixture failure"); } });
+  // The two proofs of a non-commit refund the reservation: a typed NotCommittedError and a typed elicitation pause.
+  k.registerTool({ name: "failure", effect: "soft_hold", fn: () => { throw new NotCommittedError("fixture failure"); } });
   k.registerTool({ name: "form", effect: "soft_hold", fn: () => { throw new ElicitationNeeded("Input"); } });
   await assert.rejects(k.call("failure", { amount: 4 }), /fixture failure/);
   assert.ok((await k.call("form", { amount: 4 })).pausedForElicitation);

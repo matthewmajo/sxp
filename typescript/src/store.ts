@@ -1,5 +1,6 @@
 import { canonicalJson, sha256Hex } from "./canonical.js";
 import { policyRegions, checkClearance, DEFAULT_POLICY, maskPii } from "./privacy.js";
+import { SXPError } from "./types.js";
 import type { Clearance, DataPolicy, Provenance, RefHandle, TaintLevel } from "./types.js";
 
 const MAX_L0_FIELDS = 5;
@@ -67,6 +68,23 @@ export class HandleStore {
   private byShort = new Map<string, RefHandle>();
   private refShorts = new Map<string, Set<string>>();
   private counter = 0;
+  private reservedShorts = new Set<string>();
+
+  /** Allocate a `REF#N` alias that stays unreadable until `put({ shortId })` binds it to a real result. */
+  reserveShortId(): string {
+    const shortId = `REF#${++this.counter}`;
+    this.reservedShorts.add(shortId);
+    return shortId;
+  }
+
+  /** Forget a reservation that will never be bound. The alias becomes an ordinary unknown reference. */
+  releaseShortId(shortId: string): void {
+    this.reservedShorts.delete(shortId);
+  }
+
+  private refusePending(refOrShort: string): void {
+    if (this.reservedShorts.has(refOrShort)) throw new SXPError("REF_PENDING", "This reference has no result yet.", "Inspect it for status and retry once it completes.");
+  }
 
   private dropAlias(alias: string): void {
     this.byShort.delete(alias);
@@ -94,8 +112,11 @@ export class HandleStore {
 
   async put(
     payload: unknown,
-    opts?: { label?: string; taint?: TaintLevel; policy?: DataPolicy; provenance?: Provenance | null; senderL0Hint?: string; expiresAtMs?: number | null; schemaKeys?: string[]; l1Override?: Record<string, unknown> }
+    opts?: { label?: string; taint?: TaintLevel; policy?: DataPolicy; provenance?: Provenance | null; senderL0Hint?: string; expiresAtMs?: number | null; schemaKeys?: string[]; l1Override?: Record<string, unknown>; shortId?: string }
   ): Promise<RefHandle> {
+    if (opts?.shortId !== undefined && !this.reservedShorts.has(opts.shortId)) {
+      throw new Error("shortId must be an alias reserved by reserveShortId().");
+    }
     const taint = opts?.taint ?? "trusted_data";
     const policy: DataPolicy = structuredClone({ ...DEFAULT_POLICY, ...(opts?.policy ?? {}) });
     const regions = policyRegions(policy);
@@ -144,7 +165,14 @@ export class HandleStore {
     if (unprojectedFields.length > 0 && !(l1Override && trustHint)) anomalies.push(`${unprojectedFields.length} unprojected field(s) in L1 (${unprojectedFields.slice(0, 4).join(", ")})`);
     if (senderHint && !trustHint) anomalies.push("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.");
 
-    const shortId = `REF#${++this.counter}`;
+    // `put` awaits above, so re-check: another caller may have bound the reservation in the meantime.
+    let shortId: string;
+    if (opts?.shortId !== undefined) {
+      if (!this.reservedShorts.delete(opts.shortId)) throw new Error("shortId must be an alias reserved by reserveShortId().");
+      shortId = opts.shortId;
+    } else {
+      shortId = `REF#${++this.counter}`;
+    }
 
     const handle: RefHandle = {
       ref_id: refId, short_id: shortId, label: opts?.label ?? "artifact", taint, policy, byte_size: byteSize,
@@ -176,6 +204,7 @@ export class HandleStore {
   }
 
   inspect(refOrShort: string, view: "l0" | "fields" | "raw" = "fields", opts?: { clearance?: Clearance; keys?: string[]; offset?: number; limit?: number }): Record<string, unknown> {
+    this.refusePending(refOrShort);
     const refId = this.shortToFull.get(refOrShort) ?? refOrShort;
     const handle = this.byShort.get(refOrShort) ?? this.handles.get(refId);
     if (handle?.expires_at_ms != null && Date.now() > handle.expires_at_ms) throw new Error(`REF has expired: ${refId}`);

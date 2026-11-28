@@ -1,14 +1,16 @@
 """Transport-agnostic NDJSON & bounded zlib-compressed wire framing, stdio pipes, ReplayGuard, HMAC auth, and HTTP."""
 from __future__ import annotations
+import base64
 from collections import OrderedDict
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import re
 import sys
 import threading
-from typing import Any, Callable, Dict, IO, Iterator, List, Optional
+from typing import Any, Callable, Dict, IO, Iterator, List, Mapping, Optional
 import urllib.parse
 import urllib.request
 import zlib
@@ -20,6 +22,8 @@ from .types import CoreEnvelope, ProfileDescriptor, SXPError, WireError, now_ms
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap prevents decompression / line OOM bombs
 MAX_RAILS_CACHE_ENTRIES = 256
+# Every other wire error is the sender's fault (400). A full replay window is the receiver's: retry later.
+_WIRE_STATUS = {"FRAME_TOO_LARGE": 413, "REPLAY_CAPACITY_EXCEEDED": 503}
 _MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -28,9 +32,15 @@ class ReplayGuard:
 
     In memory by default, bounded by `max_entries`. Pass a `StateStore` to survive restarts and to
     share the window between workers (for example `SQLiteStateStore`).
+
+    It never forgets an ID that is still inside `ttl_ms`. Expired IDs are dropped first; if the window is
+    still full of live IDs it raises `REPLAY_CAPACITY_EXCEEDED` and records nothing, because evicting a live
+    ID would let a captured envelope be replayed. The sender retries with a new envelope.
     """
 
-    def __init__(self, *, max_entries: int = 4096, ttl_ms: int = 300_000, state_store: Optional[StateStore] = None) -> None:
+    def __init__(self, *, max_entries: int = 65_536, ttl_ms: int = 300_000, state_store: Optional[StateStore] = None) -> None:
+        if type(max_entries) is not int or max_entries < 1:
+            raise ValueError("max_entries must be a positive integer.")
         self.max_entries = max_entries
         self.ttl_ms = ttl_ms
         self._store = state_store
@@ -50,9 +60,61 @@ class ReplayGuard:
             self._seen.popitem(last=False)
         if envelope_id in self._seen:
             raise WireError("REPLAY_DETECTED", f"REPLAY_DETECTED: Duplicate envelope id {envelope_id}")
+        if len(self._seen) >= self.max_entries:
+            raise WireError(
+                "REPLAY_CAPACITY_EXCEEDED", "The replay window is full of unexpired envelope IDs.",
+                "Retry later with a new envelope, or raise max_entries or use a shared StateStore.",
+            )
         self._seen[envelope_id] = t
-        while len(self._seen) > self.max_entries:
-            self._seen.popitem(last=False)
+
+
+WIRE_HINT_TARGET = "SXP-Target"
+WIRE_HINT_EFFECT = "SXP-Effect"
+_MAX_WIRE_HINT_BYTES = 512
+_ENCODED_HINT_PREFIX, _ENCODED_HINT_SUFFIX = "=?base64?", "?="
+
+
+def encode_wire_hint(value: str) -> Optional[str]:
+    """Header-safe form of a routing hint (`SXP-Target`, `SXP-Effect`), or None if it is too long to be useful.
+
+    Visible ASCII is sent as is; anything else, including a value that merely looks encoded, is base64
+    wrapped so a hostile target name can never inject a header line.
+    """
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(raw) > _MAX_WIRE_HINT_BYTES:
+        return None
+    looks_encoded = value.startswith(_ENCODED_HINT_PREFIX) and value.endswith(_ENCODED_HINT_SUFFIX)
+    if not looks_encoded and re.fullmatch(r"[\x21-\x7e]+", value):
+        return value
+    return _ENCODED_HINT_PREFIX + base64.b64encode(raw).decode("ascii") + _ENCODED_HINT_SUFFIX
+
+
+def decode_wire_hint(header: str) -> str:
+    # The encoder only ever emits visible ASCII, so anything else (spaces included) is malformed or a merged duplicate.
+    if len(header) > 4 * _MAX_WIRE_HINT_BYTES or not re.fullmatch(r"[\x21-\x7e]+", header):
+        raise WireError("INVALID_FRAME", "Malformed routing hint.")
+    if header.startswith(_ENCODED_HINT_PREFIX) and header.endswith(_ENCODED_HINT_SUFFIX):
+        try:
+            return base64.b64decode(header[len(_ENCODED_HINT_PREFIX):-len(_ENCODED_HINT_SUFFIX)], validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            raise WireError("INVALID_FRAME", "Malformed routing hint.") from None
+    return header
+
+
+def check_wire_hints(envelope: CoreEnvelope, hints: Mapping[str, str]) -> None:
+    """Reject a request whose advisory routing headers disagree with its (already authenticated) envelope.
+
+    The headers sit outside the HMAC, so they are never trusted: they let a gateway route or rate-limit
+    on target and effect without parsing the body, and this check keeps the body from saying something else.
+    """
+    expected = {WIRE_HINT_TARGET: envelope.payload.get("target"), WIRE_HINT_EFFECT: envelope.effect.value}
+    for name, actual in expected.items():
+        hint = hints.get(name)
+        if hint is not None and hint != actual:
+            raise WireError("WIRE_HINT_MISMATCH", f"{name} header does not match the request.")
 
 
 def check_freshness(payload: Dict[str, Any], window_ms: int, *, current_ms: Optional[int] = None) -> None:
@@ -251,6 +313,11 @@ class HttpTransport:
         }
         if self.signing_secret is not None:
             headers["X-SXP-Signature"] = sign_envelope(envelope, self.signing_secret)
+        target = envelope.payload.get("target")
+        for name, value in ((WIRE_HINT_TARGET, target if isinstance(target, str) else None), (WIRE_HINT_EFFECT, envelope.effect.value)):
+            hint = encode_wire_hint(value) if value else None
+            if hint is not None:
+                headers[name] = hint
         body = raw
         if self.compress and len(raw) >= 192:
             z = zlib.compress(raw, level=6)
@@ -331,6 +398,13 @@ class SXPHttpServer:
                         raise ValueError("Unsupported content encoding.")
                     if encoding == "deflate":
                         raw = _decompress_bounded(raw, max_bytes=parent.max_frame_bytes)
+                    hints: Dict[str, str] = {}
+                    for name in (WIRE_HINT_TARGET, WIRE_HINT_EFFECT):
+                        values = self.headers.get_all(name) or []
+                        if len(values) > 1:
+                            raise WireError("INVALID_FRAME", f"Duplicate {name} header.")
+                        if values:
+                            hints[name] = decode_wire_hint(values[0])
                     with parent._lock:
                         reply = parent.kernel.handle_envelope(
                             raw,
@@ -339,6 +413,7 @@ class SXPHttpServer:
                             caller_clearance=parent.caller_clearance,
                             rails_cache=parent._rails_cache,
                             freshness_window_ms=parent.freshness_window_ms,
+                            wire_hints=hints,
                         )
                         out_raw = encode_ndjson_frame(reply, signing_secret=parent.signing_secret)
                     if len(out_raw) > parent.max_frame_bytes:
@@ -357,7 +432,7 @@ class SXPHttpServer:
                     self.end_headers()
                     self.wfile.write(out_raw)
                 except SXPError as exc:
-                    self.wire_error(413 if exc.code == "FRAME_TOO_LARGE" else 400, exc.code)
+                    self.wire_error(_WIRE_STATUS.get(exc.code, 400), exc.code)
                 except (ValueError, TypeError, KeyError):
                     self.wire_error(400, "INVALID_FRAME")
                 except Exception:

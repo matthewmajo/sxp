@@ -41,7 +41,7 @@
     "./bridges": { "types": "./dist/bridges/index.d.ts", "import": "./dist/bridges/index.js" },
     "./policy": { "types": "./dist/policy.d.ts", "import": "./dist/policy.js" }
   },
-  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "tsc --noEmit && npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs" },
+  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "tsc --noEmit && npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs && node test/features.mjs && node test/boundaries.mjs" },
   "dependencies": {},
   "devDependencies": { "typescript": "5.9.3" }
 }

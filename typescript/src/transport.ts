@@ -1,23 +1,45 @@
 import { canonicalJson, contentHash } from "./canonical.js";
 import { SXPError } from "./types.js";
+import { DEFAULT_MAX_NONCES, replayCapacityExceeded } from "./state.js";
+import type { StateStore } from "./state.js";
 import type { Clearance, CoreEnvelope, HardRail, ProfileDescriptor } from "./types.js";
 
 export const CORE_PROFILE = "sxp:core/0.1";
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 export const MAX_RAILS_CACHE_ENTRIES = 256;
 
-/** Remembers envelope IDs for `ttlMs` in memory. Durable, shared replay memory is Python-only (`StateStore`). */
+/**
+ * Remembers envelope IDs for `ttlMs`: in memory by default (bounded by `maxEntries`), or in a `StateStore` to
+ * survive restarts and share the window between workers (for example `FileStateStore`).
+ *
+ * With the default memory a check is synchronous. With a store it returns whatever the store returns, so await it.
+ *
+ * It never forgets an ID that is still inside `ttlMs`. Expired IDs are dropped first; if the window is still full of
+ * live IDs it throws `REPLAY_CAPACITY_EXCEEDED` and records nothing, because evicting a live ID would let a captured
+ * envelope be replayed. The sender retries with a new envelope.
+ */
 export class ReplayGuard {
   private readonly maxEntries: number;
   readonly ttlMs: number;
+  private readonly store?: StateStore;
   private seen = new Map<string, number>();
 
-  constructor(opts?: { maxEntries?: number; ttlMs?: number }) {
-    this.maxEntries = opts?.maxEntries ?? 4096;
+  constructor(opts?: { maxEntries?: number; ttlMs?: number; store?: StateStore }) {
+    this.maxEntries = opts?.maxEntries ?? DEFAULT_MAX_NONCES;
+    if (!Number.isSafeInteger(this.maxEntries) || this.maxEntries < 1) throw new RangeError("maxEntries must be a positive integer.");
     this.ttlMs = opts?.ttlMs ?? 300_000;
+    this.store = opts?.store;
   }
 
-  checkAndRecord(envelopeId: string, nowMs = Date.now()): void {
+  checkAndRecord(envelopeId: string, nowMs = Date.now()): void | Promise<void> {
+    if (this.store) {
+      const reject = (): never => {
+        throw new SXPError("REPLAY_DETECTED", `REPLAY_DETECTED: Duplicate envelope id ${envelopeId}`);
+      };
+      const marked = this.store.checkAndMarkNonce(envelopeId, { ttlMs: this.ttlMs, nowMs });
+      if (typeof marked === "boolean") return marked ? undefined : reject();
+      return marked.then((isNew) => (isNew ? undefined : reject()));
+    }
     const cutoff = nowMs - this.ttlMs;
     for (const [id, ts] of this.seen) {
       if (ts >= cutoff) break;
@@ -26,12 +48,60 @@ export class ReplayGuard {
     if (this.seen.has(envelopeId)) {
       throw new SXPError("REPLAY_DETECTED", `REPLAY_DETECTED: Duplicate envelope id ${envelopeId}`);
     }
+    if (this.seen.size >= this.maxEntries) throw replayCapacityExceeded();
     this.seen.set(envelopeId, nowMs);
-    while (this.seen.size > this.maxEntries) {
-      const oldest = this.seen.keys().next().value;
-      if (oldest === undefined) break;
-      this.seen.delete(oldest);
-    }
+  }
+}
+
+export const WIRE_HINT_TARGET = "SXP-Target";
+export const WIRE_HINT_EFFECT = "SXP-Effect";
+const MAX_WIRE_HINT_BYTES = 512;
+const ENCODED_HINT_PREFIX = "=?base64?";
+const ENCODED_HINT_SUFFIX = "?=";
+const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
+
+/**
+ * Header-safe form of a routing hint (`SXP-Target`, `SXP-Effect`), or `undefined` if it is too long to be useful.
+ * Visible ASCII is sent as is; anything else, including a value that merely looks encoded, is base64 wrapped so a
+ * hostile target name can never inject a header line.
+ */
+export function encodeWireHint(value: string): string | undefined {
+  try {
+    encodeURIComponent(value); // throws on a lone surrogate, which UTF-8 cannot carry faithfully
+  } catch {
+    return undefined;
+  }
+  const bytes = new TextEncoder().encode(value);
+  if (bytes.byteLength > MAX_WIRE_HINT_BYTES) return undefined;
+  const looksEncoded = value.startsWith(ENCODED_HINT_PREFIX) && value.endsWith(ENCODED_HINT_SUFFIX);
+  if (!looksEncoded && VISIBLE_ASCII.test(value)) return value;
+  return ENCODED_HINT_PREFIX + btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join("")) + ENCODED_HINT_SUFFIX;
+}
+
+export function decodeWireHint(header: string): string {
+  // The encoder only ever emits visible ASCII, so anything else (spaces included) is malformed or a merged duplicate.
+  if (header.length > 4 * MAX_WIRE_HINT_BYTES || !VISIBLE_ASCII.test(header)) throw new SXPError("INVALID_FRAME", "Malformed routing hint.");
+  if (!header.startsWith(ENCODED_HINT_PREFIX) || !header.endsWith(ENCODED_HINT_SUFFIX)) return header;
+  try {
+    const encoded = header.slice(ENCODED_HINT_PREFIX.length, header.length - ENCODED_HINT_SUFFIX.length);
+    const binary = atob(encoded);
+    if (btoa(binary) !== encoded) throw new Error("non-canonical base64");
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+  } catch {
+    throw new SXPError("INVALID_FRAME", "Malformed routing hint.");
+  }
+}
+
+/**
+ * Reject a request whose advisory routing headers disagree with its (already authenticated) envelope.
+ * The headers sit outside the HMAC, so they are never trusted: they let a gateway route or rate-limit on target
+ * and effect without parsing the body, and this check keeps the body from saying something else.
+ */
+export function checkWireHints(envelope: CoreEnvelope, hints: Record<string, string | undefined>): void {
+  const expected: Array<[string, unknown]> = [[WIRE_HINT_TARGET, envelope.payload?.target], [WIRE_HINT_EFFECT, envelope.effect]];
+  for (const [name, actual] of expected) {
+    const hint = hints[name];
+    if (hint !== undefined && hint !== actual) throw new SXPError("WIRE_HINT_MISMATCH", `${name} header does not match the request.`);
   }
 }
 
@@ -245,6 +315,7 @@ export interface EnvelopeKernelLike {
       callerClearance?: Clearance;
       railsCache?: Map<string, HardRail[]>;
       freshnessWindowMs?: number;
+      wireHints?: Record<string, string>;
     }
   ): Promise<CoreEnvelope>;
 }
@@ -279,12 +350,18 @@ export function createSxpFetchHandler(
   return async (req: FetchLikeRequest): Promise<Response> => {
     try {
       const line = await readFrame(req, limit, true);
+      const wireHints: Record<string, string> = {};
+      for (const name of [WIRE_HINT_TARGET, WIRE_HINT_EFFECT]) {
+        const value = req.headers.get(name);
+        if (value !== null) wireHints[name] = decodeWireHint(value);
+      }
       const reply = await kernel.handleEnvelope(line, {
         signingSecret: opts?.signingSecret,
         replayGuard: guard,
         callerClearance: opts?.callerClearance,
         railsCache,
         freshnessWindowMs: windowMs,
+        wireHints,
       });
       // Independent HTTP clients do not share the receiver's rails cache.
       const body = await encodeNdjsonFrame(reply, undefined, opts?.signingSecret);
@@ -295,7 +372,8 @@ export function createSxpFetchHandler(
       } });
     } catch (err) {
       const code = err instanceof SXPError ? err.code : "INVALID_FRAME";
-      return Response.json({ error: { code } }, { status: code === "FRAME_TOO_LARGE" ? 413 : 400 });
+      // Every other wire error is the sender's fault (400). A full replay window is the receiver's: retry later.
+      return Response.json({ error: { code } }, { status: code === "FRAME_TOO_LARGE" ? 413 : code === "REPLAY_CAPACITY_EXCEEDED" ? 503 : 400 });
     }
   };
 }
@@ -338,6 +416,12 @@ export class SxpHttpClient {
     };
     if (this.signingSecret !== undefined) {
       headers["X-SXP-Signature"] = await signEnvelope(envelope, this.signingSecret);
+    }
+    const target = envelope.payload?.target;
+    const hints: Array<[string, unknown]> = [[WIRE_HINT_TARGET, typeof target === "string" ? target : undefined], [WIRE_HINT_EFFECT, envelope.effect]];
+    for (const [name, value] of hints) {
+      const hint = typeof value === "string" && value ? encodeWireHint(value) : undefined;
+      if (hint !== undefined) headers[name] = hint;
     }
     const resp = await this.fetchFn(this.endpointUrl, { method: "POST", headers, body });
     const text = await readFrame(resp, MAX_FRAME_BYTES);

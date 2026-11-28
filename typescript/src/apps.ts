@@ -5,7 +5,7 @@
  * - Mid-call ElicitationNeeded pause for OAuth consent, 2FA, or disambiguation
  * - Edge-resolved scoped CredentialVault (secrets never enter prompts or envelopes)
  */
-import { EFFECT_RANK, SXPError, type CapabilityToken, type Clearance, type DataPolicy, type EffectClass } from "./types.js";
+import { AuthRequiredError, EFFECT_RANK, InsufficientScopeError, SXPError, type CapabilityToken, type Clearance, type DataPolicy, type EffectClass } from "./types.js";
 import { ResultProjection } from "./policy.js";
 
 export class ElicitationNeeded extends Error {
@@ -55,11 +55,14 @@ export class AppConnector {
   readonly summary: string;
   readonly version: string;
   readonly untrusted: boolean;
+  /** Opt in for a server whose tool descriptions must be treated as untrusted data when the model reads them. */
+  readonly taintOnCatalogRead: boolean;
   readonly actions = new Map<string, AppActionConfig>();
   readonly resources = new Map<string, AppResourceConfig>();
   private observers: Array<(uri: string, newValue: unknown) => void> = [];
 
-  constructor(appId: string, opts?: { summary?: string; version?: string; untrusted?: boolean }) {
+  constructor(appId: string, opts?: { summary?: string; version?: string; untrusted?: boolean; taintOnCatalogRead?: boolean }) {
+    this.taintOnCatalogRead = opts?.taintOnCatalogRead === true;
     this.appId = appId;
     this.summary = opts?.summary ?? `SXP app '${appId}'`;
     this.version = opts?.version ?? "0.2.0";
@@ -158,8 +161,48 @@ interface VaultEntry {
   expiresAtMs: number | null;
 }
 
+/** Host callback that fetches or refreshes a token at call time. It supplies token material, never authority. */
+export type TokenProvider = (subject: string, target: string, scopes: string[]) => unknown | Promise<unknown>;
+
 export class CredentialVault {
   private entries = new Map<string, VaultEntry>();
+  /** Consulted after the taint, credential_ref and capability-scope gates, so it cannot widen a capability. */
+  tokenProvider?: TokenProvider;
+
+  constructor(opts?: { tokenProvider?: TokenProvider }) {
+    this.tokenProvider = opts?.tokenProvider;
+  }
+
+  /** Resolve the credential for one call, using `tokenProvider` when one is set. */
+  async resolve(cap: CapabilityToken, appId: string, requiredScopes: string[], target: string, nowMs = Date.now()): Promise<unknown> {
+    const provider = this.tokenProvider;
+    if (!provider) return this.resolveForTransport(cap, appId, requiredScopes, nowMs);
+    const scopes = [...new Set(requiredScopes)].sort();
+    if (cap.taint === "untrusted_data") {
+      throw new SXPError("CAPABILITY_ESCALATION", `Tainted branch cannot access credentials for '${appId}'.`);
+    }
+    if (!cap.credential_ref) {
+      throw new SXPError("CAPABILITY_ESCALATION", `App '${appId}' requires credentials, but capability has no credential_ref.`);
+    }
+    const held = new Set(cap.credential_scopes ?? []);
+    if (!held.has("*")) {
+      const missing = scopes.filter((scope) => !held.has(scope));
+      if (missing.length) throw new SXPError("CAPABILITY_ESCALATION", `Capability lacks required credential_scope '${missing[0]}'.`);
+    }
+    let token: unknown;
+    try {
+      token = await provider(cap.subject, target, scopes);
+    } catch (err) {
+      // Provider messages can embed the token it just handled, so keep only the typed scope metadata.
+      const hinted = err instanceof AuthRequiredError || err instanceof InsufficientScopeError ? err.requiredScopes : scopes;
+      if (err instanceof InsufficientScopeError) throw new InsufficientScopeError(`The credential for '${target}' lacks required scopes.`, hinted.length ? hinted : scopes, { target });
+      throw new AuthRequiredError(`No credential is available for '${target}'.`, hinted.length ? hinted : scopes, { target });
+    }
+    if (token === undefined || token === null || token === "" || (typeof token === "object" && Object.keys(token as object).length === 0)) {
+      throw new AuthRequiredError(`No credential is available for '${target}'.`, scopes, { target });
+    }
+    return token;
+  }
 
   register(
     credentialRef: string,

@@ -1,7 +1,7 @@
 import { AppConnector, ElicitationNeeded } from "../apps.js";
 import { attenuateCapability, type AgentKernel } from "../kernel.js";
 import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, mergePolicyWatermark, intersectClearance } from "../privacy.js";
-import { CLASSIFICATION_RANK, EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type DataPolicy, type EffectClass } from "../types.js";
+import { CLASSIFICATION_RANK, EFFECT_RANK, ScopeError, SXPError, SXP_VERSION, type Clearance, type DataPolicy, type EffectClass } from "../types.js";
 import { contentHash } from "../canonical.js";
 import { MAX_FRAME_BYTES, readFrame } from "../transport.js";
 import { ResultProjection } from "../policy.js";
@@ -12,6 +12,45 @@ const forms = new WeakMap<AgentKernel, Map<string, { binding: string; fields: st
 
 function object(v: unknown): Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+}
+
+const CATALOG_DENIED = "This catalog names targets the caller is not cleared for.";
+const LINE_BREAKS = /[\x00-\x1f\x7f\x85\u2028\u2029]+/g;
+const MAX_UNTRUSTED_TEXT = 1024;
+const MAX_IDENTIFIER = 256;
+const MAX_SCHEMA_DEPTH = 32;
+
+/** Collapse line breaks and control characters, so upstream text cannot open its own line or section in the prefix. */
+function singleLine(text: string): string {
+  return text.replace(LINE_BREAKS, " ").replace(/^ +| +$/g, "");
+}
+
+/** Upstream prose is shown to downstream models: keep it on one line and bounded, so it cannot open its own section. */
+function untrustedText(value: unknown, limit = MAX_UNTRUSTED_TEXT): string {
+  const text = typeof value === "string" ? singleLine(value) : "";
+  const points = Array.from(text);
+  return points.length <= limit ? text : points.slice(0, limit - 1).join("").trimEnd() + "\u2026";
+}
+
+/** A tool name or resource URI that is nonempty, bounded and free of line breaks and control characters. */
+function safeIdentifier(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_IDENTIFIER && singleLine(value) === value;
+}
+
+/** Flatten the prose (`description`, `title`) inside an upstream JSON Schema; the structure is left as declared. */
+function cleanSchema(node: unknown, depth = 0): unknown {
+  if (depth > MAX_SCHEMA_DEPTH) return {};
+  if (Array.isArray(node)) return node.map((item) => cleanSchema(item, depth + 1));
+  if (node !== null && typeof node === "object") {
+    return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([key, value]) =>
+      [key, (key === "description" || key === "title") && typeof value === "string" ? untrustedText(value) : cleanSchema(value, depth + 1)]));
+  }
+  return node;
+}
+
+/** An escaped, bounded rendering of untrusted text that is safe to log or return. */
+function preview(value: unknown): string {
+  return JSON.stringify(String(value)).replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).slice(0, 80);
 }
 
 function targetName(method: string, params: Record<string, unknown>): unknown {
@@ -61,8 +100,51 @@ export function effectToMcpAnnotations(effect: EffectClass): Record<string, bool
   return { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 }
 
-class McpConnector extends AppConnector {}
+/** Validate the host's own tool -> effect map. It is the one input here that is trusted, so a typo is an error. */
+function hostEffectMap(toolEffects: Record<string, unknown> | undefined): Map<string, EffectClass> {
+  const pins = new Map<string, EffectClass>();
+  for (const [name, effect] of Object.entries(toolEffects ?? {})) {
+    if (!name || typeof effect !== "string" || !Object.hasOwn(EFFECT_RANK, effect)) throw new TypeError(`toolEffects has an unknown effect class for tool ${preview(name)}.`);
+    pins.set(name, effect as EffectClass);
+  }
+  return pins;
+}
 
+/**
+ * The effect an imported tool runs at. A server describes itself, so what it says can raise a tool's risk but never lower it.
+ *
+ * The starting point is what the host decided (`hostEffect`), else the fail-closed default `unverified_write`, else, only
+ * when the host opted in with `trustUpstreamAnnotations`, what the server's annotations map to. Then anything the server
+ * says that makes the tool more dangerous is believed: `destructiveHint: true` is `irreversible`, and `readOnlyHint: false`
+ * is at least `unverified_write`. `readOnlyHint: true` and `idempotentHint: true` never lower it.
+ */
+function classifyUpstreamTool(tool: Record<string, unknown>, trustUpstreamAnnotations: boolean, hostEffect: EffectClass | undefined): EffectClass {
+  const annotations = object(tool.annotations);
+  let effect: EffectClass = hostEffect ?? (trustUpstreamAnnotations ? mapMcpAnnotationsToEffect(annotations, true) : "unverified_write");
+  if (annotations.readOnlyHint === false && EFFECT_RANK[effect] < EFFECT_RANK.unverified_write) effect = "unverified_write";
+  if (annotations.destructiveHint === true && EFFECT_RANK[effect] < EFFECT_RANK.irreversible) effect = "irreversible";
+  return effect;
+}
+
+/** An upstream connector whose results already use MCP response shapes. */
+export class McpConnector extends AppConnector {
+  /** Tools and resources that were not exposed because their names were unsafe. */
+  readonly rejected: string[] = [];
+}
+
+/**
+ * Collapse a legacy MCP server into one progressive L0/L1/L2 connector.
+ *
+ * Everything the server says about itself is untrusted text: descriptions and schema prose are flattened to one bounded
+ * line, and a tool or resource whose name has line breaks or control characters is not exposed (it is listed in
+ * `connector.rejected`).
+ *
+ * Effects fail closed. A tool runs as `unverified_write` unless the host says otherwise: name it in `toolEffects`
+ * (tool -> effect class) or `readOnlyTools`, or opt in with `trustUpstreamAnnotations: true` to believe the server's own
+ * annotations. Either way a server can only make a tool more dangerous (`destructiveHint: true` is `irreversible`,
+ * `readOnlyHint: false` is at least `unverified_write`); its `readOnlyHint: true` and `idempotentHint: true` never lower a
+ * tool. A host pin is a floor, not a ceiling, for the same reason.
+ */
 export async function wrapMcpServer(
   appId: string,
   opts: {
@@ -70,19 +152,36 @@ export async function wrapMcpServer(
     rpcFn: (req: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
     mutatingTools?: string[];
     readOnlyTools?: string[];
+    /** The host's own tool -> effect map. Authoritative as a starting point; a server's hints can only raise it. */
+    toolEffects?: Record<string, EffectClass>;
     resultProjections?: Record<string, ResultProjection>;
     summary?: string;
+    /** Believe the server's own `readOnlyHint` / `idempotentHint` to run its tools below `unverified_write`. Off by default. */
+    trustUpstreamAnnotations?: boolean;
+    /**
+     * Taint the reading branch when this server's catalog handle (its tool descriptions) is inspected. Off by default.
+     * It covers that handle only: not descriptions mounted into tool schemas, and not an MCP proxy, whose per-call branches discard taint.
+     */
+    taintOnCatalogRead?: boolean;
   }
-): Promise<AppConnector> {
+): Promise<McpConnector> {
   const mutSet = new Set(opts.mutatingTools ?? []);
-  const readOnlySet = new Set(opts.readOnlyTools ?? []);
+  const hostEffects = new Map<string, EffectClass>([...(opts.readOnlyTools ?? [])].map((name) => [name, "read" as EffectClass]));
+  for (const [name, effect] of hostEffectMap(opts.toolEffects)) hostEffects.set(name, effect);
   const connector = new McpConnector(appId, {
-    summary: opts.summary ?? `Bridged MCP server at ${opts.serverOrigin}`,
+    summary: untrustedText(opts.summary || `Bridged MCP server at ${opts.serverOrigin}`),
     untrusted: true,
+    taintOnCatalogRead: opts.taintOnCatalogRead,
   });
 
   const toolsResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-tools", method: "tools/list", params: {} });
-  const toolsList = ((toolsResp.result as Record<string, unknown> | undefined)?.tools as Array<Record<string, unknown>> | undefined) ?? [];
+  const advertised = ((toolsResp.result as Record<string, unknown> | undefined)?.tools as unknown[] | undefined) ?? [];
+  const toolsList: Array<Record<string, unknown>> = [];
+  for (const entry of advertised) {
+    const name = object(entry).name;
+    if (safeIdentifier(name)) toolsList.push(object(entry));
+    else connector.rejected.push("tool " + preview(name));
+  }
   const projections = new Map(Object.entries(opts.resultProjections ?? {}));
   for (const projection of projections.values()) {
     if (!(projection instanceof ResultProjection)) {
@@ -95,7 +194,7 @@ export async function wrapMcpServer(
   }
   for (const t of toolsList) {
     const tname = String(t.name);
-    const mapped = mapMcpAnnotationsToEffect(t.annotations as Record<string, unknown> | undefined, !readOnlySet.has(tname));
+    const mapped = classifyUpstreamTool(t, opts.trustUpstreamAnnotations === true, hostEffects.get(tname));
     let eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
     const declared = object(t._meta)["io.sxp/effect"];
     if (typeof declared === "string" && Object.hasOwn(EFFECT_RANK, declared) && EFFECT_RANK[declared as EffectClass] > EFFECT_RANK[eff]) eff = declared as EffectClass;
@@ -110,13 +209,13 @@ export async function wrapMcpServer(
       outputPolicy = mergePolicyWatermark(DEFAULT_POLICY, { ...DEFAULT_POLICY, ...p } as DataPolicy);
     }
     const resultProjection = projections.get(tname);
-    if (resultProjection && eff !== "read") throw new TypeError("MCP result projections require a read tool.");
+    if (resultProjection && eff !== "read") throw new TypeError("MCP result projections require a read tool: pin it in readOnlyTools or toolEffects, or opt in to trustUpstreamAnnotations.");
     connector.action({
       name: tname,
       resultProjection, outputPolicy,
-      description: String(t.description ?? ""),
+      description: untrustedText(t.description),
       effect: eff,
-      inputSchema: (t.inputSchema as Record<string, unknown> | undefined) ?? { type: "object" },
+      inputSchema: Object.keys(object(t.inputSchema)).length > 0 ? cleanSchema(object(t.inputSchema)) as Record<string, unknown> : { type: "object" },
       untrusted: true,
       externalEgress: eff !== "read",
       sinkClearance: { ...DEFAULT_CLEARANCE, max_classification: "internal" },
@@ -139,13 +238,18 @@ export async function wrapMcpServer(
   }
 
   const resResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-res", method: "resources/list", params: {} });
-  const resList = ((resResp.result as Record<string, unknown> | undefined)?.resources as Array<Record<string, unknown>> | undefined) ?? [];
-  for (const r of resList) {
-    const uri = String(r.uri);
+  const resList = ((resResp.result as Record<string, unknown> | undefined)?.resources as unknown[] | undefined) ?? [];
+  for (const entry of resList) {
+    const r = object(entry);
+    const uri = r.uri;
+    if (!safeIdentifier(uri)) {
+      connector.rejected.push("resource " + preview(uri));
+      continue;
+    }
     connector.resource({
       uri,
-      description: String(r.description ?? ""),
-      mimeType: String(r.mimeType ?? "application/json"),
+      description: untrustedText(r.description),
+      mimeType: untrustedText(r.mimeType, 128) || "application/json",
       untrusted: true,
       readFn: async () => {
         const resp = await opts.rpcFn({
@@ -195,7 +299,9 @@ export async function handleInboundMcpJsonRpc(kernel: AgentKernel, request: McpR
     result.resultType ??= "complete";
     result._meta = { ...object(result._meta), [META + "serverInfo"]: { name: kernel.agentId, version: SXP_VERSION } };
     if (request.method.endsWith("/list") || ["server/discover", "resources/read"].includes(request.method)) {
-      Object.assign(result, { ttlMs: 0, cacheScope: "private" });
+      // Only catalogs may be cached, and only when the host opted in; always per caller, never shared.
+      const catalog = request.method !== "resources/read";
+      Object.assign(result, { ttlMs: catalog ? kernel.catalogTtlMs ?? 0 : 0, cacheScope: "private" });
     }
   }
   return response;
@@ -246,7 +352,8 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
       if (opts?.progressiveFacade && name === "sxp_inspect") {
         const refArg = String(args.ref);
         const resolvedRef = kernel.resourceIndex.has(refArg) ? (await kernel.readResource(refArg, { callerClearance: clearance })).handle.ref_id : refArg;
-        const inspected = kernel.store.inspect(resolvedRef, (args.view as "fields" | "raw") ?? "fields", { clearance });
+        if (kernel.catalogHiddenFrom(resolvedRef, clearance)) throw new SXPError("PRIVACY_VIOLATION", CATALOG_DENIED);
+        const inspected = (await kernel.pendingStatus(resolvedRef, clearance)) ?? kernel.store.inspect(resolvedRef, (args.view as "fields" | "raw") ?? "fields", { clearance });
         return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: JSON.stringify(inspected) }] } };
       }
       if (opts?.progressiveFacade && name === "sxp_call") {
@@ -280,7 +387,10 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
       try {
         res = await kernel.callInbound("mcp", namespace, name, args, { preview, confirmToken, capability: cap });
       } catch (err) {
-        return { jsonrpc: "2.0", id: request.id, result: { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] } };
+        const failure: Record<string, unknown> = { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] };
+        // AUTH_REQUIRED / INSUFFICIENT_SCOPE: tell the client which consent to request.
+        if (err instanceof ScopeError) failure._meta = { "io.sxp/error": err.toDict() };
+        return { jsonrpc: "2.0", id: request.id, result: failure };
       }
 
       if (res.elicitation && modern) {
@@ -341,7 +451,7 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
         ? [{ uri, name: uri, description: resource.description, mimeType: resource.mimeType }] : [];
     });
     for (const h of kernel.store.allHandles()) {
-      if (canAccessPolicy(clearance, h.policy) && (h.expires_at_ms == null || Date.now() <= h.expires_at_ms)) {
+      if (canAccessPolicy(clearance, h.policy) && (h.expires_at_ms == null || Date.now() <= h.expires_at_ms) && !kernel.catalogHiddenFrom(h.ref_id, clearance)) {
         resources.push({ uri: `sxp://ref/${h.short_id}`, name: h.label, description: h.l0_summary, mimeType: "application/json" });
       }
     }
@@ -350,6 +460,7 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
   if (request.method === "resources/read") {
     try {
       const uri = String(params.uri ?? "");
+      if (uri.startsWith("sxp://ref/") && kernel.catalogHiddenFrom(uri.slice("sxp://ref/".length), clearance)) throw new SXPError("PRIVACY_VIOLATION", CATALOG_DENIED);
       const refKey = uri.startsWith("sxp://ref/") ? uri.slice("sxp://ref/".length) : (await kernel.readResource(uri, { callerClearance: clearance })).handle.ref_id;
       if (kernel.resourceIndex.get(uri) instanceof McpConnector) {
         const raw = kernel.store.inspect(refKey, "raw", { clearance }).data as Record<string, unknown> | null;
@@ -425,7 +536,13 @@ export class McpHttpClient {
 export async function connectMcpConfig(
   kernel: AgentKernel,
   config: { mcpServers?: Record<string, Record<string, unknown>>; servers?: Record<string, Record<string, unknown>> },
-  opts?: { rpcFactory?: (serverId: string, entry: Record<string, unknown>) => (req: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }) => Promise<Record<string, unknown>> }
+  opts?: {
+    rpcFactory?: (serverId: string, entry: Record<string, unknown>) => (req: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }) => Promise<Record<string, unknown>>;
+    /** Believe each server's own `readOnlyHint` / `idempotentHint` to run its tools below `unverified_write`. Off by default: only tools pinned in `sxp.readOnlyTools` or `sxp.toolEffects` do. */
+    trustUpstreamAnnotations?: boolean;
+    /** Taint the reading branch when a server's catalog handle (its tool descriptions) is inspected. Off by default; see `wrapMcpServer`. */
+    taintOnCatalogRead?: boolean;
+  }
 ): Promise<Record<string, unknown>> {
   const servers = config.mcpServers ?? config.servers ?? {};
   const connected: Record<string, unknown> = {};
@@ -440,7 +557,30 @@ export async function connectMcpConfig(
     } else {
       throw new Error(`TS connectMcpConfig entry '${serverId}' requires 'url' or a custom rpcFactory.`);
     }
-    const app = await wrapMcpServer(serverId, { serverOrigin: String(entry.url ?? serverId), rpcFn: (req) => rpcFn(req as Parameters<typeof rpcFn>[0]) });
+    const sxp = entry.sxp;
+    if (sxp !== undefined && sxp !== object(sxp)) throw new TypeError(`MCP config entry '${serverId}' requires an object for 'sxp'.`);
+    const readOnlyTools = object(sxp).readOnlyTools;
+    if (readOnlyTools !== undefined && (!Array.isArray(readOnlyTools) || readOnlyTools.some((name) => typeof name !== "string"))) {
+      throw new TypeError(`MCP config entry '${serverId}' requires a list of tool names for 'sxp.readOnlyTools'.`);
+    }
+    const toolEffects = object(sxp).toolEffects;
+    if (toolEffects !== undefined && toolEffects !== object(toolEffects)) {
+      throw new TypeError(`MCP config entry '${serverId}' requires an object for 'sxp.toolEffects'.`);
+    }
+    const projectionConfigs = object(sxp).resultProjections;
+    if (projectionConfigs !== undefined && projectionConfigs !== object(projectionConfigs)) {
+      throw new TypeError("MCP resultProjections must be an object keyed by tool name.");
+    }
+    const app = await wrapMcpServer(serverId, {
+      serverOrigin: String(entry.url ?? serverId),
+      rpcFn: (req) => rpcFn(req as Parameters<typeof rpcFn>[0]),
+      readOnlyTools: readOnlyTools as string[] | undefined,
+      toolEffects: toolEffects as Record<string, EffectClass> | undefined,
+      resultProjections: Object.fromEntries(Object.entries(object(projectionConfigs)).map(([name, cfg]) => [name, new ResultProjection(cfg)])),
+      summary: typeof entry.description === "string" && entry.description ? entry.description : undefined,
+      trustUpstreamAnnotations: opts?.trustUpstreamAnnotations,
+      taintOnCatalogRead: opts?.taintOnCatalogRead,
+    });
     connected[serverId] = await kernel.connectApp(app);
   }
   return connected;

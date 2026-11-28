@@ -148,8 +148,9 @@ class TestV111CounterintuitiveSecurityAndUnlocks(unittest.TestCase):
 
     def test_failed_or_paused_handler_refunds_each_reservation(self):
         from sxp import ElicitationNeeded
+        from sxp.types import NotCommittedError
 
-        for exc in (ValueError("fixture error"), ElicitationNeeded("Which item?")):
+        for exc in (NotCommittedError("fixture error"), ElicitationNeeded("Which item?")):  # the two proofs of a non-commit
             with self.subTest(error=type(exc).__name__):
                 k = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT),
                                rails=[HardRail.max_spend(4), HardRail.max_spend(2, "units")])
@@ -163,7 +164,7 @@ class TestV111CounterintuitiveSecurityAndUnlocks(unittest.TestCase):
                 if isinstance(exc, ElicitationNeeded):
                     self.assertTrue(k.call("first", args)["paused_for_elicitation"])
                 else:
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(NotCommittedError):
                         k.call("first", args)
                 self.assertTrue(k.call("retry", args)["handle"])
 

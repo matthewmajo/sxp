@@ -6,13 +6,12 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional
 from .apps import AppConnector
-from .bridges.mcp import connect_mcp_config, serve_mcp_stdio
+from .bridges.mcp import serve_mcp_stdio
+from .bridges.mcp_proxy import serve_cli
 from .canonical import canonical_bytes
 from .kernel import AgentKernel
 from .policy import ResultProjection
-from .privacy import Clearance
-from .security import Capability
-from .types import DataClassification, EffectClass, SXPError
+from .types import EffectClass, SXPError
 
 
 def build_host_config(
@@ -95,13 +94,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_srv.add_argument("target")
     p_srv.add_argument("--progressive", action="store_true")
 
-    p_prx = sub.add_parser("proxy", help="Proxy all servers in an existing .mcp.json behind one SXP stdio gateway")
+    p_prx = sub.add_parser("proxy", help="Proxy all servers in an existing .mcp.json behind one SXP gateway (stdio, or Streamable HTTP with --http)")
     p_prx.add_argument("--config", required=True)
     p_prx.add_argument("--progressive", action="store_true", default=True)
     p_prx.add_argument("--flat", action="store_true")
+    p_prx.add_argument("--http", metavar="[HOST:]PORT", help="Serve Streamable HTTP instead of stdio (loopback by default)")
+    p_prx.add_argument("--path", default="/mcp", help="HTTP endpoint path (default: /mcp)")
+    p_prx.add_argument("--token-env", metavar="NAME", help="Environment variable holding the bearer token HTTP clients must send")
+    p_prx.add_argument("--allow-unauthenticated", action="store_true", help="Serve HTTP without a token (any local process can then use this proxy)")
+    p_prx.add_argument("--allowed-origin", action="append", metavar="ORIGIN", help="Browser origin allowed to call the HTTP endpoint (repeatable)")
+    p_prx.add_argument("--allowed-host", action="append", metavar="HOST[:PORT]", help="Extra Host header value to accept (repeatable)")
+    p_prx.add_argument("--trust-upstream-annotations", action="store_true", help="Believe each server's own readOnlyHint/idempotentHint to run its tools below unverified_write. Off by default: only tools pinned in sxp.readOnlyTools or sxp.toolEffects do")
 
     for command in (p_cfg, p_srv, p_prx):
-        command.add_argument("--trusted-input", action="store_true", help="Trust arguments from this locally controlled stdio client")
+        command.add_argument("--trusted-input", action="store_true", help="Vouch for the arguments callers send. Rails still apply, but taint is not tracked across calls")
         command.add_argument("--max-effect", type=EffectClass, choices=list(EffectClass), metavar="EFFECT",
                              help="Maximum effect for an AppConnector or proxy kernel (default: read)")
 
@@ -131,17 +137,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         raise TypeError(f"{args.target} must be an AppConnector or AgentKernel.")
     if args.cmd == "proxy":
-        kernel = AgentKernel(agent_id="sxp-proxy", capability=Capability(
-            subject="sxp-proxy", max_effect=args.max_effect or EffectClass.READ, clearance=Clearance(max_classification=DataClassification.INTERNAL),
-        ))
-        res = connect_mcp_config(kernel, args.config)
-        try:
-            serve_mcp_stdio(kernel, progressive_facade=(not args.flat), trusted_input=args.trusted_input)
-        finally:
-            for c in res["clients"]:
-                if hasattr(c, "close"):
-                    c.close()
-        return 0
+        if args.http is None and (args.token_env or args.allow_unauthenticated or args.allowed_origin or args.allowed_host):
+            p_prx.error("The token, origin and host options apply only with --http.")
+        return serve_cli(args)
     return 1
 
 

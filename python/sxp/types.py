@@ -2,8 +2,9 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from .canonical import content_hash
 
 
@@ -84,9 +85,69 @@ class WireError(SXPError, ValueError):
     """
 
 
+class NotCommittedError(SXPError):
+    """Raise from a tool handler only when it can PROVE nothing was committed (it refused before any remote effect).
+
+    It is the one failure that lets the kernel refund the call's spend reservation. Anything else a handler raises
+    (a timeout, a broken connection, an unexpected exception) does not prove the effect did not happen, so the
+    reservation stays counted against the cap as `uncertain` until the host reconciles it.
+    """
+
+    def __init__(self, message: str = "The call was rejected before anything was committed.", recovery_hint: Optional[str] = None):
+        super().__init__("NOT_COMMITTED", message, recovery_hint)
+
+
+class OutcomeUncertainError(SXPError):
+    """A call with spend at stake failed in a way that does not prove the effect did not happen.
+
+    The reservation stays counted against the cap. `receipt` identifies it: once the host has checked the external
+    system, `AgentKernel.reconcile_spend(receipt, committed=...)` confirms the charge or releases it.
+    """
+
+    def __init__(self, message: str, recovery_hint: Optional[str] = None, *, receipt: Optional[str] = None):
+        super().__init__("OUTCOME_UNCERTAIN", message, recovery_hint)
+        self.receipt = receipt
+
+
 class CapabilityEscalationError(SXPError):
     def __init__(self, message: str, recovery_hint: Optional[str] = None):
         super().__init__("CAPABILITY_ESCALATION", message, recovery_hint)
+
+
+_MAX_SCOPES = 32
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+
+
+def _clean_scopes(scopes: Iterable[Any]) -> tuple[str, ...]:
+    """Bound and flatten scope names; they come from hosts and upstream servers, not from the model."""
+    return tuple(sorted({_CONTROL_RE.sub(" ", str(s)).strip()[:256] for s in list(scopes)[:_MAX_SCOPES]} - {""}))
+
+
+class _ScopeError(CapabilityEscalationError):
+    """A credential problem a host can fix by obtaining consent, with the scopes it must ask for."""
+    _code = "AUTH_REQUIRED"
+
+    def __init__(self, message: str, required_scopes: Iterable[Any] = (), *, target: Optional[str] = None, recovery_hint: Optional[str] = None):
+        super().__init__(message, recovery_hint or "Ask the user to consent to the listed scopes, then retry the call.")
+        self.code = self._code
+        self.required_scopes = _clean_scopes(required_scopes)
+        self.target = None if target is None else _CONTROL_RE.sub(" ", str(target))[:256]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"code": self.code, "required_scopes": list(self.required_scopes), "target": self.target}
+
+    def scrubbed(self, scrub: Callable[[Any], Any]) -> "_ScopeError":
+        return type(self)(scrub(self.message), [scrub(s) for s in self.required_scopes], target=scrub(self.target), recovery_hint=scrub(self.recovery_hint))
+
+
+class AuthRequiredError(_ScopeError):
+    """No usable credential for the target. The host should run its own consent flow, then retry."""
+    _code = "AUTH_REQUIRED"
+
+
+class InsufficientScopeError(_ScopeError):
+    """A credential exists but lacks scopes. The host should request incremental consent, then retry."""
+    _code = "INSUFFICIENT_SCOPE"
 
 
 class PrivacyViolationError(SXPError):

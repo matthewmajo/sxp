@@ -15,10 +15,10 @@ import secrets
 import sqlite3
 import tempfile
 from threading import RLock
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 from .canonical import canonical_bytes, raw_bytes_hash
 from .privacy import DEFAULT_POLICY, Clearance, DataPolicy, _mask_pii
-from .types import PrivacyViolationError, Provenance, TaintLevel, now_ms
+from .types import PrivacyViolationError, Provenance, SXPError, TaintLevel, now_ms
 
 MAX_L0_PREVIEW_FIELDS = 5
 MAX_L0_TEXT_CHARS = 180
@@ -349,8 +349,26 @@ class HandleStore:
         self._l1_cache: Dict[str, Dict[str, Any]] = {}
         self._by_short: Dict[str, RefHandle] = {}
         self._ref_shorts: Dict[str, Dict[str, None]] = {}
+        self._reserved_shorts: Set[str] = set()
         self._counter = 0
         self._lock = RLock()
+
+    @_store_locked
+    def reserve_short_id(self) -> str:
+        """Allocate a `REF#N` alias that stays unreadable until `put(short_id=...)` binds it to a real result."""
+        self._counter += 1
+        short_id = f"REF#{self._counter}"
+        self._reserved_shorts.add(short_id)
+        return short_id
+
+    @_store_locked
+    def release_short_id(self, short_id: str) -> None:
+        """Forget a reservation that will never be bound. The alias becomes an ordinary unknown reference."""
+        self._reserved_shorts.discard(short_id)
+
+    def _refuse_pending(self, ref_or_short: str) -> None:
+        if ref_or_short in self._reserved_shorts:
+            raise SXPError("REF_PENDING", "This reference has no result yet.", "Inspect it for status and retry once it completes.")
 
     def _drop_index_entry(self, ref_id: str) -> None:
         self._handles.pop(ref_id, None)
@@ -379,6 +397,7 @@ class HandleStore:
         sender_l0_hint: Optional[str] = None,
         schema_keys: Optional[List[str]] = None,
         l1_override: Optional[Dict[str, Any]] = None,
+        short_id: Optional[str] = None,
     ) -> RefHandle:
         eff_policy = DataPolicy.from_dict((DEFAULT_POLICY if policy is None else policy).to_dict())
         self._check_write_policy(eff_policy)
@@ -425,6 +444,8 @@ class HandleStore:
         byte_size = len(canonical_bytes(payload))
         cached_view = deepcopy(l1_override) if l1_override is not None and trust_hint else None
         with self._lock:
+            if short_id is not None and short_id not in self._reserved_shorts:
+                raise ValueError("short_id must be an alias reserved by reserve_short_id().")
             if eff_policy.ephemeral:
                 self._ephemeral_ram.put_object(ref_id, payload, raw)
             elif isinstance(self.backend, MemoryBackend):
@@ -432,8 +453,11 @@ class HandleStore:
             else:
                 self.backend.put_raw(ref_id, raw)
 
-            self._counter += 1
-            short_id = f"REF#{self._counter}"
+            if short_id is None:
+                self._counter += 1
+                short_id = f"REF#{self._counter}"
+            else:
+                self._reserved_shorts.discard(short_id)
 
             handle = RefHandle(
                 ref_id=ref_id,
@@ -536,6 +560,7 @@ class HandleStore:
         offset: int = 0,
         limit: Optional[int] = None,
     ) -> Dict[str, Any]:
+        self._refuse_pending(ref_or_short)
         ref_id = self.resolve_id(ref_or_short)
         handle = self._check_acl(ref_or_short, clearance, context_label=f"inspect({ref_or_short})")
         norm_view = view.lower()
@@ -594,6 +619,7 @@ class HandleStore:
 
     @_store_locked
     def get_l2(self, ref_or_short: str, *, clearance: Optional[Clearance] = None) -> Any:
+        self._refuse_pending(ref_or_short)
         ref_id = self.resolve_id(ref_or_short)
         self._check_acl(ref_id, clearance, context_label=f"read({ref_or_short})")
         if self._ephemeral_ram.has(ref_id):

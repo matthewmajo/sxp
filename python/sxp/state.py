@@ -1,15 +1,25 @@
 """Minimal pluggable StateStore for durable cumulative HardRails, leases, and replay nonces."""
 from __future__ import annotations
+from collections import OrderedDict
 import json
 import math
 import os
 import sqlite3
 import threading
 from typing import Any, Dict, Optional, Protocol, Tuple
-from .types import now_ms
+from .types import WireError, now_ms
+
+# Sized so the default 300 s replay window holds about 218 envelopes a second before it fails closed.
+DEFAULT_MAX_NONCES = 65_536
 
 
 class StateStore(Protocol):
+    """Pluggable state.
+
+    `check_and_mark_nonce` may raise `WireError("REPLAY_CAPACITY_EXCEEDED")` when it cannot remember another live
+    ID. A store must never forget a live ID to make room: failing closed is the contract.
+    """
+
     def get(self, key: str) -> Optional[Any]: ...
     def set(self, key: str, value: Any, *, ttl_ms: Optional[int] = None) -> None: ...
     def delete(self, key: str) -> bool: ...
@@ -20,10 +30,19 @@ class StateStore(Protocol):
 
 
 class MemoryStateStore:
-    """Zero-overhead thread-safe in-memory StateStore (default)."""
+    """Zero-overhead thread-safe in-memory StateStore (default).
 
-    def __init__(self) -> None:
+    Replay nonces are bounded by `max_nonces`. When the store is full of IDs that are still inside their TTL it
+    raises `REPLAY_CAPACITY_EXCEEDED` instead of forgetting one, because a forgotten ID can be replayed.
+    """
+
+    def __init__(self, *, max_nonces: int = DEFAULT_MAX_NONCES) -> None:
+        if type(max_nonces) is not int or max_nonces < 1:
+            raise ValueError("max_nonces must be a positive integer.")
+        self.max_nonces = max_nonces
         self._data: Dict[str, tuple[Any, Optional[int]]] = {}
+        self._nonces: OrderedDict[str, int] = OrderedDict()  # envelope ID -> expiry
+        self._earliest_nonce_expiry = math.inf  # a lower bound, so a full store is not rescanned while nothing can have expired
         self._lock = threading.Lock()
 
     def _make_room(self, key: str, t: int) -> None:
@@ -96,13 +115,22 @@ class MemoryStateStore:
 
     def check_and_mark_nonce(self, nonce: str, *, ttl_ms: int = 300_000, current_ms: Optional[int] = None) -> bool:
         t = now_ms() if current_ms is None else current_ms
-        k = f"nonce:{nonce}"
         with self._lock:
-            entry = self._data.get(k)
-            if entry is not None and (entry[1] is None or t <= entry[1]):
+            expiry = self._nonces.get(nonce)
+            if expiry is not None and t <= expiry:
                 return False
-            self._make_room(k, t)
-            self._data[k] = (1, t + ttl_ms)
+            self._nonces.pop(nonce, None)  # an expired record is replaced by a young one
+            if len(self._nonces) >= self.max_nonces:
+                if t > self._earliest_nonce_expiry:  # something may have expired: drop every expired ID first
+                    self._nonces = OrderedDict((k, e) for k, e in self._nonces.items() if e >= t)
+                    self._earliest_nonce_expiry = min(self._nonces.values(), default=math.inf)
+                if len(self._nonces) >= self.max_nonces:
+                    raise WireError(
+                        "REPLAY_CAPACITY_EXCEEDED", "The replay window is full of unexpired envelope IDs.",
+                        "Retry later with a new envelope, or raise the capacity or use a shared StateStore.",
+                    )
+            self._nonces[nonce] = t + ttl_ms
+            self._earliest_nonce_expiry = min(self._earliest_nonce_expiry, t + ttl_ms)
             return True
 
 
