@@ -584,7 +584,9 @@ def handle_inbound_mcp_jsonrpc(
         result.setdefault("resultType", "complete")
         result.setdefault("_meta", {})[_META + "serverInfo"] = {"name": kernel.agent_id, "version": __version__}
         if method.endswith("/list") or method in ("server/discover", "resources/read"):
-            result.update(ttlMs=0, cacheScope="private")
+            # Only catalogs may be cached, and only when the host opted in; always per caller, never shared.
+            catalog = method != "resources/read"
+            result.update(ttlMs=(kernel.catalog_ttl_ms or 0) if catalog else 0, cacheScope="private")
     return response
 
 

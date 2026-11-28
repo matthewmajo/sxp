@@ -6,11 +6,24 @@ import {
   CredentialVault,
   DEFAULT_POLICY,
   ElicitationNeeded,
+  FileStateStore,
   InsufficientScopeError,
+  MemoryStateStore,
+  ReplayGuard,
+  SxpHttpClient,
+  contentHash,
+  createSxpFetchHandler,
+  decodeWireHint,
+  encodeNdjsonFrame,
+  encodeWireHint,
+  sha256Hex,
   ScopeError,
   SXPError,
 } from "../dist/index.js";
-import { handleInboundMcpJsonRpc } from "../dist/bridges/index.js";
+import { MCP_PROTOCOL_VERSION, handleInboundMcpJsonRpc } from "../dist/bridges/index.js";
+import { mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const TOKEN = "tok-live-9f8e7d6c5b4a";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -441,4 +454,242 @@ const capability = (over = {}) => ({
   }
 }
 
-console.log("Feature tests passed: auth hook, pending handles.");
+// 3. Advisory SXP-Target / SXP-Effect headers and the optional catalog ttl
+{
+  const secret = "wire-hint-secret";
+  const caller = { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
+  const world = () => {
+    const calls = [];
+    const kernel = new AgentKernel({ rails: [] });
+    kernel.registerTool({ name: "echo", effect: "read", outputPolicy: { classification: "public" }, fn: (args) => { calls.push(args); return args; } });
+    const seen = [];
+    const original = kernel.handleEnvelope.bind(kernel);
+    kernel.handleEnvelope = (line, opts) => { seen.push(opts?.wireHints); return original(line, opts); };
+    const guard = new ReplayGuard();
+    const handler = createSxpFetchHandler(kernel, { signingSecret: secret, callerClearance: caller, replayGuard: guard });
+    return { kernel, calls, seen, handler };
+  };
+  const envelope = async (kernel, { target = "echo", effect = "read" } = {}) => {
+    const body = {
+      causal_parent: null, capability: kernel.capability, budget: kernel.budget.limit, effect, rails: [], provenance: null,
+      profile: { active: "sxp:core/0.1", supported: ["sxp:core/0.1"] }, payload: { target, args: { text: "hi" } },
+    };
+    return { ...body, id: await contentHash(body) };
+  };
+  // The real client always sends honest hints, so tampering is done with raw requests.
+  const post = async (handler, env, headers = [], signWith = secret) => {
+    const body = await encodeNdjsonFrame(env, undefined, signWith);
+    const response = await handler(new Request("https://agent.local/sxp", {
+      method: "POST", headers: [["content-type", "application/x-sxp-ndjson+json"], ...headers], body,
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+
+  // The client sends honest hints, and a hostile target name cannot inject a header or crash the client.
+  {
+    const { kernel, calls, seen, handler } = world();
+    const client = new SxpHttpClient("https://agent.local/sxp", { signingSecret: secret, fetchFn: async (url, init) => handler(new Request(url, init)) });
+    const { reply } = await client.sendAndReceive(await envelope(kernel));
+    assert.equal(reply.payload.data.fields.text, "hi");
+    assert.deepEqual(seen, [{ "SXP-Target": "echo", "SXP-Effect": "read" }]);
+    assert.equal(calls.length, 1);
+    const hostile = "x\r\nX-Evil: 1\u00e9";
+    await assert.rejects(async () => client.sendAndReceive(await envelope(kernel, { target: hostile })), /UNKNOWN_TARGET/);
+    assert.equal(seen.at(-1)["SXP-Target"], hostile);
+  }
+
+  // Requests without hints still work.
+  {
+    const { kernel, calls, handler } = world();
+    assert.equal((await post(handler, await envelope(kernel))).status, 200);
+    assert.equal(calls.length, 1);
+  }
+
+  // A hint that disagrees with the signed body is refused before any work, and cannot poison the genuine request.
+  for (const header of [["SXP-Target", "other.tool"], ["SXP-Effect", "irreversible"]]) {
+    const { kernel, calls, handler } = world();
+    const env = await envelope(kernel);
+    const refused = await post(handler, env, [header]);
+    assert.deepEqual([refused.status, refused.body.error.code], [400, "WIRE_HINT_MISMATCH"]);
+    assert.equal(calls.length, 0);
+    const honest = [["SXP-Target", "echo"], ["SXP-Effect", "read"]];
+    assert.equal((await post(handler, env, honest)).status, 200, "an on-path header edit must not burn the envelope id");
+    assert.equal((await post(handler, env, honest)).body.error.code, "REPLAY_DETECTED");
+    assert.equal(calls.length, 1);
+  }
+
+  // Hints are checked only after the signature verifies.
+  {
+    const { kernel, calls, handler } = world();
+    const refused = await post(handler, await envelope(kernel), [["SXP-Target", "other.tool"]], "wrong-key");
+    assert.deepEqual([refused.status, refused.body.error.code], [400, "INVALID_ENVELOPE_SIGNATURE"]);
+    assert.equal(calls.length, 0);
+  }
+
+  // Duplicate (merged by fetch into "a, b") and malformed hints are ambiguous and refused.
+  {
+    const { kernel, calls, handler } = world();
+    for (const headers of [[["SXP-Target", "echo"], ["SXP-Target", "echo"]], [["SXP-Target", "=?base64?not base64!?="]], [["SXP-Effect", "=?base64?//79?="]]]) {
+      const refused = await post(handler, await envelope(kernel), headers);
+      assert.deepEqual([refused.status, refused.body.error.code], [400, "INVALID_FRAME"]);
+    }
+    assert.equal(calls.length, 0);
+  }
+
+  // Codec: visible ASCII passes, anything else is wrapped; oversized or unencodable hints are dropped, not truncated.
+  assert.equal(encodeWireHint("tickets.lookup"), "tickets.lookup");
+  for (const hostile of ["with space", "a\r\nX-Evil: 1", "caf\u00e9", "\u0000", "=?base64?AAAA?=", " padded"]) {
+    const encoded = encodeWireHint(hostile);
+    assert.match(encoded, /^=\?base64\?[A-Za-z0-9+/=]+\?=$/);
+    assert.equal(decodeWireHint(encoded), hostile);
+  }
+  assert.equal(encodeWireHint("t".repeat(513)), undefined);
+  assert.equal(encodeWireHint("lone surrogate \ud800"), undefined);
+  for (const bad of ["=?base64?not base64!?=", "=?base64?//79?=", "=?base64?YQ?=", "x".repeat(2049), "echo, echo", "", "has space"]) {
+    assert.throws(() => decodeWireHint(bad), (e) => e instanceof SXPError && e.code === "INVALID_FRAME", bad.slice(0, 16));
+  }
+
+  // Catalog ttl: opt-in, bounded, advisory, and never part of the immutable prefix.
+  {
+    const unified = (options = {}) => {
+      const kernel = new AgentKernel({ mode: "unified", rails: [], ...options });
+      kernel.registerTool({ name: "echo", effect: "read", description: "Echo", outputPolicy: { classification: "public" }, fn: (args) => args });
+      return kernel;
+    };
+    assert.equal("ttl_ms" in await unified().dispatchToolCall("inspect", { ref: "catalog" }), false);
+    assert.equal((await unified({ catalogTtlMs: 30_000 }).dispatchToolCall("inspect", { ref: "catalog" })).ttl_ms, 30_000);
+    assert.equal((await unified({ catalogTtlMs: 0 }).dispatchToolCall("inspect", { query: "echo" })).ttl_ms, 0);
+    unified({ catalogTtlMs: 86_400_000 });
+    for (const invalid of [-1, 86_400_001, 1.5, true, "5", Number.POSITIVE_INFINITY, Number.NaN]) {
+      assert.throws(() => new AgentKernel({ catalogTtlMs: invalid }), RangeError, String(invalid));
+    }
+    assert.equal(unified().projectImmutablePrefix(), unified({ catalogTtlMs: 30_000 }).projectImmutablePrefix());
+
+    const meta = { "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION };
+    const rpc = (kernel, method, params = {}) => handleInboundMcpJsonRpc(kernel, { jsonrpc: "2.0", id: 1, method, params });
+    const opted = unified({ catalogTtlMs: 45_000 });
+    for (const method of ["tools/list", "prompts/list", "resources/list", "server/discover"]) {
+      const { result } = await rpc(opted, method, { _meta: meta });
+      assert.deepEqual([result.ttlMs, result.cacheScope], [45_000, "private"], method);
+    }
+    const zero = (await rpc(unified(), "tools/list", { _meta: meta })).result;
+    assert.deepEqual([zero.ttlMs, zero.cacheScope], [0, "private"]);
+    assert.equal("ttlMs" in (await rpc(opted, "tools/list")).result, false, "legacy clients see no cache fields");
+    const handle = (await opted.call("echo", { text: "hi" })).handle;
+    const read = (await rpc(opted, "resources/read", { uri: `sxp://ref/${handle.short_id}`, _meta: meta })).result;
+    assert.deepEqual([read.ttlMs, read.cacheScope], [0, "private"], "resource contents are never cacheable");
+  }
+}
+
+// 4. StateStore-backed ReplayGuard: shared windows, restarts, atomic claims
+{
+  const code = (e) => e instanceof SXPError && e.code === "REPLAY_DETECTED";
+  const withDir = async (run) => {
+    const dir = await mkdtemp(join(tmpdir(), "sxp-state-"));
+    try { await run(dir); } finally { await rm(dir, { recursive: true, force: true }); }
+  };
+
+  // The default guard and a memory store stay synchronous, so existing callers behave exactly as before.
+  assert.equal(new ReplayGuard().checkAndRecord("a", 1_000), undefined);
+  const memory = new MemoryStateStore();
+  const first = new ReplayGuard({ store: memory });
+  const second = new ReplayGuard({ store: memory });
+  assert.equal(first.checkAndRecord("env-1", 1_000), undefined);
+  assert.throws(() => second.checkAndRecord("env-1", 1_001), code);
+  assert.equal(second.checkAndRecord("env-2", 1_001), undefined);
+  const shortLived = new ReplayGuard({ ttlMs: 60_000, store: new MemoryStateStore() });
+  shortLived.checkAndRecord("env-1", 1_000);
+  assert.throws(() => shortLived.checkAndRecord("env-1", 30_000), code);
+  shortLived.checkAndRecord("env-1", 61_001); // remembered for ttlMs, then forgotten
+  const bounded = new MemoryStateStore(2);
+  for (const id of ["a", "b", "c"]) bounded.checkAndMarkNonce(id, { ttlMs: 60_000, nowMs: 1_000 });
+  assert.equal(bounded.checkAndMarkNonce("a", { ttlMs: 60_000, nowMs: 1_001 }), true, "the oldest id is evicted at the bound");
+  assert.equal(bounded.checkAndMarkNonce("c", { ttlMs: 60_000, nowMs: 1_001 }), false);
+  assert.throws(() => new MemoryStateStore(0), RangeError);
+
+  // A file store survives a restart, expires on schedule, and is shared by every worker on the host.
+  await withDir(async (dir) => {
+    const before = new ReplayGuard({ ttlMs: 60_000, store: new FileStateStore(dir) });
+    await before.checkAndRecord("env-1", 1_000);
+    const after = new ReplayGuard({ ttlMs: 60_000, store: new FileStateStore(dir) }); // a "restarted" process
+    await assert.rejects(async () => after.checkAndRecord("env-1", 30_000), code);
+    await after.checkAndRecord("env-1", 61_001);
+    await assert.rejects(async () => before.checkAndRecord("env-1", 61_002), code);
+  });
+
+  // Twenty workers racing for one id: exactly one wins.
+  await withDir(async (dir) => {
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 20 }, () => new ReplayGuard({ store: new FileStateStore(dir) }).checkAndRecord("contested", 5_000)),
+    );
+    assert.equal(outcomes.filter((o) => o.status === "fulfilled").length, 1);
+    assert.ok(outcomes.filter((o) => o.status === "rejected").every((o) => code(o.reason)));
+  });
+
+  // A caller-chosen nonce can never become a path, and nothing but records is left behind.
+  await withDir(async (dir) => {
+    const store = new FileStateStore(dir);
+    for (const nonce of ["../../escape", "a/b\\c", "con", "x".repeat(5000)]) assert.equal(await store.checkAndMarkNonce(nonce, { ttlMs: 60_000, nowMs: 1_000 }), true);
+    assert.ok((await readdir(dir)).every((name) => /^[0-9a-f]{64}\.nonce$/.test(name)), "only hashed record names");
+    assert.equal((await readdir(dir)).length, 4);
+  });
+
+  // An unreadable record fails closed; sweeping removes only expired records and abandoned staging files.
+  await withDir(async (dir) => {
+    const store = new FileStateStore(dir);
+    const now = Date.now();
+    const garbled = `${await sha256Hex("garbled")}.nonce`;
+    await writeFile(join(dir, garbled), "not a number");
+    assert.equal(await store.checkAndMarkNonce("garbled", { ttlMs: 60_000, nowMs: now }), false);
+    await store.checkAndMarkNonce("old", { ttlMs: 1_000, nowMs: now - 10_000 }); // expired nine seconds ago
+    await store.checkAndMarkNonce("fresh", { ttlMs: 600_000, nowMs: now });
+    const stale = `${"a".repeat(64)}.dead.tmp`;
+    const young = `${"b".repeat(64)}.live.tmp`;
+    await writeFile(join(dir, stale), "1");
+    await writeFile(join(dir, young), "1");
+    await utimes(join(dir, stale), new Date(now - 3_600_000), new Date(now - 3_600_000));
+    assert.equal(await store.sweep(Date.now()), 2, "the expired record and the abandoned staging file go, a live staging file stays");
+    const names = await readdir(dir);
+    assert.ok(names.includes(garbled) && names.includes(young) && !names.includes(stale), "unreadable and young files are left alone");
+    assert.equal(names.length, 3); // the garbled record, the fresh record and the young staging file
+    assert.equal(await store.checkAndMarkNonce("old", { ttlMs: 1_000, nowMs: now }), true, "a swept id is new again");
+    assert.equal(await store.checkAndMarkNonce("fresh", { ttlMs: 1_000, nowMs: now }), false, "an unexpired id is still remembered");
+  });
+
+  // End to end: durable replay protection survives a server restart, and a failing store never lets a request through.
+  await withDir(async (dir) => {
+    const secret = "durable-secret";
+    const caller = { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
+    const boot = () => {
+      const calls = [];
+      const kernel = new AgentKernel({ rails: [] });
+      kernel.registerTool({ name: "echo", effect: "read", outputPolicy: { classification: "public" }, fn: (args) => { calls.push(args); return args; } });
+      const handler = createSxpFetchHandler(kernel, { signingSecret: secret, callerClearance: caller, replayGuard: new ReplayGuard({ store: new FileStateStore(dir) }) });
+      const client = new SxpHttpClient("https://agent.local/sxp", { signingSecret: secret, fetchFn: async (url, init) => handler(new Request(url, init)) });
+      return { kernel, calls, client };
+    };
+    const body = (kernel) => ({
+      causal_parent: null, capability: kernel.capability, budget: kernel.budget.limit, effect: "read", rails: [], provenance: null,
+      profile: { active: "sxp:core/0.1", supported: ["sxp:core/0.1"] }, payload: { target: "echo", args: { text: "hi" } },
+    });
+    const one = boot();
+    const envelope = { ...body(one.kernel), id: await contentHash(body(one.kernel)) };
+    assert.equal((await one.client.sendAndReceive(envelope)).reply.payload.data.fields.text, "hi");
+    const two = boot(); // same directory, brand new kernel, handler, guard and store
+    await assert.rejects(() => two.client.sendAndReceive(envelope), /REPLAY_DETECTED/);
+    assert.equal(two.calls.length, 0);
+    assert.equal((await readdir(dir)).length, 1, "one durable record, no leftover staging files");
+
+    const broken = new ReplayGuard({ store: { checkAndMarkNonce: async () => { throw new Error("disk on fire"); } } });
+    const kernel = new AgentKernel({ rails: [] });
+    let ran = false;
+    kernel.registerTool({ name: "echo", effect: "read", outputPolicy: { classification: "public" }, fn: () => { ran = true; return {}; } });
+    const handler = createSxpFetchHandler(kernel, { signingSecret: secret, callerClearance: caller, replayGuard: broken });
+    const client = new SxpHttpClient("https://agent.local/sxp", { signingSecret: secret, fetchFn: async (url, init) => handler(new Request(url, init)) });
+    const unverified = { ...body(kernel), id: await contentHash(body(kernel)) };
+    await assert.rejects(() => client.sendAndReceive(unverified), /SXP HTTP error 400/);
+    assert.equal(ran, false);
+  });
+}
+
+console.log("Feature tests passed: auth hook, pending handles, wire hints, catalog ttl, durable replay.");

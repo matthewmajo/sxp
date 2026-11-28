@@ -195,7 +195,9 @@ export async function handleInboundMcpJsonRpc(kernel: AgentKernel, request: McpR
     result.resultType ??= "complete";
     result._meta = { ...object(result._meta), [META + "serverInfo"]: { name: kernel.agentId, version: SXP_VERSION } };
     if (request.method.endsWith("/list") || ["server/discover", "resources/read"].includes(request.method)) {
-      Object.assign(result, { ttlMs: 0, cacheScope: "private" });
+      // Only catalogs may be cached, and only when the host opted in; always per caller, never shared.
+      const catalog = request.method !== "resources/read";
+      Object.assign(result, { ttlMs: catalog ? kernel.catalogTtlMs ?? 0 : 0, cacheScope: "private" });
     }
   }
   return response;

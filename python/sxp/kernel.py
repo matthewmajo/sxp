@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 import threading
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 from .apps import AppConnector, ElicitationNeeded, _schema_from_callable
 from .budget import Budget, BudgetAccount
 from .canonical import canonical_bytes, content_hash
@@ -31,7 +31,7 @@ from .realtime import CORE_PROFILE, ElicitationRequest, RealtimeControlPlane, en
 from .security import Capability, CredentialVault, HardRail, evaluate_hard_rails
 from .state import MemoryStateStore, StateStore
 from .store import BlobBackend, HandleStore, RefHandle
-from .transport import ReplayGuard, check_freshness, decode_ndjson_frame
+from .transport import ReplayGuard, check_freshness, check_wire_hints, decode_ndjson_frame
 from .types import (
     AuthRequiredError,
     HardRailViolationError,
@@ -56,6 +56,7 @@ _MAX_RETRY_KEYS = 4096
 _MAX_PENDING_RUNNING = 64
 _MAX_PENDING_RECORDS = 1024
 _ERROR_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+MAX_CATALOG_TTL_MS = 86_400_000  # an advisory cache hint above a day is a stale catalog waiting to happen
 _GENESIS_AUDIT_HASH = f"sha256:{'0' * 64}"
 _INTERNAL_CLEARANCE = Clearance(max_classification=DataClassification.INTERNAL)
 
@@ -173,6 +174,7 @@ class AgentKernel:
         catalog_budget_chars: int = 4096,
         preview_budget_chars: int = 512,
         enable_branching: bool = True,
+        catalog_ttl_ms: Optional[int] = None,
     ) -> None:
         self.agent_id = agent_id
         self.substrate = substrate
@@ -204,6 +206,9 @@ class AgentKernel:
         if type(schema_budget_bytes) is not int or schema_budget_bytes < 0:
             raise ValueError("Invalid native schema budget.")
         self.schema_budget_bytes = schema_budget_bytes
+        if catalog_ttl_ms is not None and (type(catalog_ttl_ms) is not int or not 0 <= catalog_ttl_ms <= MAX_CATALOG_TTL_MS):
+            raise ValueError(f"catalog_ttl_ms must be an integer from 0 to {MAX_CATALOG_TTL_MS}.")
+        self.catalog_ttl_ms = catalog_ttl_ms
         self.enable_branching = enable_branching
         self._pre_taint_capabilities: Dict[str, Capability] = {}
         self.dag = CausalDAG(max_nodes=max_dag_nodes)
@@ -1591,10 +1596,13 @@ class AgentKernel:
         caller_clearance: Optional[Clearance] = None,
         rails_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         freshness_window_ms: Optional[int] = None,
+        wire_hints: Optional[Mapping[str, str]] = None,
     ) -> CoreEnvelope:
         """Verify and dispatch an inbound native SXP CoreEnvelope, returning a linked reply CoreEnvelope.
 
         With `freshness_window_ms`, the request must carry `payload.iat_ms` within that window of now.
+        `wire_hints` carries the advisory `SXP-Target` / `SXP-Effect` headers; they are never acted on, only
+        required to agree with the authenticated envelope (and are checked before the replay guard records it).
         """
         if isinstance(envelope_or_frame, CoreEnvelope) and (signing_secret is not None or verify_fn is not None):
             raise ValueError("Wire authentication requires a signed frame.")
@@ -1612,6 +1620,8 @@ class AgentKernel:
         )
         if env.id != env.compute_id():
             raise WireError("INVALID_FRAME", "Envelope integrity mismatch.")
+        if wire_hints:
+            check_wire_hints(env, wire_hints)
         if freshness_window_ms is not None:
             check_freshness(env.payload, freshness_window_ms)
         if replay_guard is not None:
@@ -1780,7 +1790,10 @@ class AgentKernel:
                 ref = arguments.get("ref")
                 query = arguments.get("query")
                 if ref == "catalog" or (ref is None and isinstance(query, str)):
-                    return {"targets": self._catalog_view(query=query if isinstance(query, str) else "", branch=self.active_branch)}
+                    view: Dict[str, Any] = {"targets": self._catalog_view(query=query if isinstance(query, str) else "", branch=self.active_branch)}
+                    if self.catalog_ttl_ms is not None:
+                        view["ttl_ms"] = self.catalog_ttl_ms
+                    return view
                 if not isinstance(ref, str):
                     raise SXPError("INVALID_ARGUMENTS", "Provide a reference or catalog query.")
             return self.inspect(arguments["ref"], view=arguments.get("view", "fields"), keys=arguments.get("keys"), offset=int(arguments.get("offset", 0)), limit=arguments.get("limit"), subscribe=bool(arguments.get("subscribe", False)), for_model=True)

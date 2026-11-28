@@ -5,13 +5,14 @@ import { MAX_PENDING_RECORDS, MAX_PENDING_RUNNING, PendingCall, failureCode } fr
 import type { ToolContext } from "./pending.js";
 import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
-import { CORE_PROFILE, checkFreshness, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
+import { CORE_PROFILE, checkFreshness, checkWireHints, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
   CLASSIFICATION_RANK, EFFECT_RANK, ScopeError, SXPError, TAINT_RANK,
   type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
   type EffectClass, type ElicitationRequest, type HardRail, type ProjectionMode, type RefHandle,
 } from "./types.js";
 
+const MAX_CATALOG_TTL_MS = 86_400_000; // an advisory cache hint above a day is a stale catalog waiting to happen
 const GENESIS_AUDIT_HASH = `sha256:${"0".repeat(64)}`;
 const INTERNAL_CLEARANCE: Clearance = { ...DEFAULT_CLEARANCE, max_classification: "internal" };
 
@@ -310,6 +311,8 @@ export class AgentKernel {
   readonly autoCommitWithinRails: boolean;
   readonly autoPreviewOnGate: boolean;
   readonly enableBranching: boolean;
+  /** Advisory cache lifetime for catalog views (`inspect` catalog and the MCP list methods); undefined means no hint. */
+  readonly catalogTtlMs: number | undefined;
   private readonly schemaBudgetBytes: number;
   private readonly catalogBudgetChars: number;
   private readonly previewBudgetChars: number;
@@ -366,6 +369,7 @@ export class AgentKernel {
     catalogBudgetChars?: number;
     previewBudgetChars?: number;
     enableBranching?: boolean;
+    catalogTtlMs?: number;
     substrate?: string;
     onEvent?: (entry: AuditEntry) => void;
     maxAuditEntries?: number;
@@ -379,6 +383,11 @@ export class AgentKernel {
     this.schemaBudgetBytes = opts?.schemaBudgetBytes ?? 4096;
     if (!Number.isSafeInteger(this.schemaBudgetBytes) || this.schemaBudgetBytes < 0) throw new RangeError("Invalid native schema budget.");
     this.enableBranching = opts?.enableBranching ?? true;
+    const ttl = opts?.catalogTtlMs;
+    if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl < 0 || ttl > MAX_CATALOG_TTL_MS)) {
+      throw new RangeError(`catalogTtlMs must be an integer from 0 to ${MAX_CATALOG_TTL_MS}.`);
+    }
+    this.catalogTtlMs = ttl;
     this.catalogBudgetChars = opts?.catalogBudgetChars ?? 4096;
     this.previewBudgetChars = opts?.previewBudgetChars ?? 512;
     if (!Number.isSafeInteger(this.catalogBudgetChars) || this.catalogBudgetChars < 0 || !Number.isSafeInteger(this.previewBudgetChars) || this.previewBudgetChars < 4) throw new RangeError("Invalid projection budget.");
@@ -1325,7 +1334,8 @@ export class AgentKernel {
   async dispatchToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {
     if (this.mode === "unified" && toolName === "inspect") {
       if (args.ref === "catalog" || (args.ref == null && typeof args.query === "string")) {
-        return { targets: this.catalogView(typeof args.query === "string" ? args.query : "") };
+        const targets = this.catalogView(typeof args.query === "string" ? args.query : "");
+        return this.catalogTtlMs === undefined ? { targets } : { targets, ttl_ms: this.catalogTtlMs };
       }
       if (typeof args.ref !== "string") throw new SXPError("INVALID_ARGUMENTS", "Provide a reference or catalog query.");
     }
@@ -1445,6 +1455,8 @@ export class AgentKernel {
       railsCache?: Map<string, HardRail[]>;
       /** Require `payload.iat_ms` to be within this many milliseconds of now. */
       freshnessWindowMs?: number;
+      /** The advisory `SXP-Target` / `SXP-Effect` headers: never acted on, only required to agree with the authenticated envelope. */
+      wireHints?: Record<string, string>;
     }
   ): Promise<CoreEnvelope> {
     if (typeof envelopeOrLine !== "string" && opts?.signingSecret !== undefined) {
@@ -1460,8 +1472,9 @@ export class AgentKernel {
     const { id: _declared, ...body } = env;
     const expectedId = await contentHash(body);
     if (env.id !== expectedId) throw new SXPError("INVALID_FRAME", "Envelope integrity mismatch.");
+    if (opts?.wireHints) checkWireHints(env, opts.wireHints); // before the guard records the id: a header edit must not burn it
     if (windowMs !== undefined) checkFreshness(env.payload ?? {}, windowMs);
-    if (opts?.replayGuard) opts.replayGuard.checkAndRecord(env.id);
+    if (opts?.replayGuard) await opts.replayGuard.checkAndRecord(env.id);
 
     const payload = env.payload ?? {};
     const target = payload.target;
