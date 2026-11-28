@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-These changes sit on top of 1.2.1. Versions are not bumped yet, and this section is the release notes for the next 1.x release.
+## 1.3.0
 
 ### Behavior changes to read before upgrading
 
