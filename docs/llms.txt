@@ -10,6 +10,7 @@
   2. Guarded Call Boundary (`call` / `acall` / `handle_envelope`, 7-field `CoreEnvelope`, CAS `PreviewLease`, `idempotency_key`, `HardRail`, `CredentialVault`, `ReplayGuard`, `$sig` HMAC-SHA256 wire auth, `ResultProjection`, `project_handoff`, host-delegated `token_provider` auth, pending `REF#` handles for long-running reads).
   3. 3-Mode Prefix-Cache-Safe Cognitive Projection (`standard`, `compact`, `flat` for 1B-8B System 1 models + zero-copy `spawn_system2_escalation()`).
 - **CLI & Policy Tools:** `sxp host-config`, `sxp serve-mcp`, `sxp proxy --config .mcp.json [--http [HOST:]PORT --token-env NAME]` (guard proxy: MCP in, SXP rails, MCP out; callers are untrusted and read-only by default; HTTP always needs a bearer token), `sxp test <policy.json> <cases.json>`, and `sxp explain <policy.json> <result.json>`.
+- **Fail-Closed Defaults:** Imported MCP tools are `unverified_write` until the host pins them (`sxp.readOnlyTools`, `sxp.toolEffects`) or sets `trust_upstream_annotations=True`, and a server's hints can only raise a tool. A call with an unknown outcome keeps its spend held (`OUTCOME_UNCERTAIN`) until `reconcile_spend()`, and only `NotCommittedError` refunds. A full replay window raises `REPLAY_CAPACITY_EXCEEDED` instead of forgetting an ID. `on_checkpoint(root_hash, seq)` anchors the audit chain. One kernel and store is one tenant.
 - **Measurements:** The runnable benchmark reports synthetic upfront and deferred discovery sizes, compares rails elision at equal compression settings, and times in-process Python calls.
 - **Install (Python):** `python -m pip install "https://github.com/matthewmajo/sxp/releases/download/v1.0.0/scoped_execution_protocol-1.0.0-py3-none-any.whl"` (`import sxp`, `sxp` CLI).
 - **Build & Test (TypeScript):** `cd typescript && npm ci && npm test`
@@ -32,5 +33,5 @@
 ## Agent & Governance Docs
 
 - [Coding Agent Guide (AGENTS.md)](https://github.com/matthewmajo/sxp/blob/main/AGENTS.md): Build/test commands, invariants, and integration snippets for coding agents.
-- [Security Policy](https://github.com/matthewmajo/sxp/blob/main/SECURITY.md): Threat model summary and private advisory reporting.
+- [Security Policy](https://github.com/matthewmajo/sxp/blob/main/SECURITY.md): Threat model summary, fail-closed guarantees and their limits, and private advisory reporting.
 - [Contributing Guide](https://github.com/matthewmajo/sxp/blob/main/CONTRIBUTING.md): SXP Hourglass Rule and PR checklist.
