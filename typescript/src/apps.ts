@@ -97,13 +97,18 @@ export class AppConnector {
       version: this.version,
       summary: this.summary,
       max_effect: this.maxEffect(),
-      actions: [...this.actions.values()].map((a) => ({
-        target: `${this.appId}.${a.name}`,
-        effect: a.effect ?? "read",
-        requires_human_approval: Boolean(a.requiresHumanApproval),
-        required_scopes: a.requiredScopes ?? [],
-        description: a.description ?? "",
-      })),
+      actions: [...this.actions.values()].map((action) => {
+        const required = action.inputSchema?.required;
+        const hasRequiredArgs = Array.isArray(required) && required.length > 0 && required.every((name) => typeof name === "string");
+        return {
+          target: `${this.appId}.${action.name}`,
+          effect: action.effect ?? "read",
+          requires_human_approval: Boolean(action.requiresHumanApproval),
+          required_scopes: action.requiredScopes ?? [],
+          description: action.description ?? "",
+          ...(hasRequiredArgs ? { required_args: [...required] } : {}),
+        };
+      }),
       resources: [...this.resources.values()].map((r) => ({
         uri: r.uri,
         mime_type: r.mimeType ?? "application/json",

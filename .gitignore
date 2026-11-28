@@ -17,3 +17,7 @@ node_modules/
 .env.*
 .venv/
 venv/
+
+/.env.bench
+!/.env.bench.example
+/benchmarks/results/

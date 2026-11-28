@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "github": {"url": "https://github.bench.invalid/mcp", "description": "GitHub repositories, issues and pull requests"},
+    "slack": {"url": "https://slack.bench.invalid/mcp", "description": "Slack channels, support messages and replies"},
+    "stripe": {"url": "https://stripe.bench.invalid/mcp", "description": "Stripe invoices, payments and booking quotes"},
+    "postgres": {"url": "https://postgres.bench.invalid/mcp", "description": "Postgres customer and regional data"},
+    "linear": {"url": "https://linear.bench.invalid/mcp", "description": "Linear issues, teams and project deadlines"},
+    "jira": {"url": "https://jira.bench.invalid/mcp", "description": "Jira service desk and customer email"},
+    "notion": {"url": "https://notion.bench.invalid/mcp", "description": "Notion pages, databases and orders"},
+    "sentry": {"url": "https://sentry.bench.invalid/mcp", "description": "Sentry exceptions, releases and incidents"},
+    "figma": {"url": "https://figma.bench.invalid/mcp", "description": "Figma files, components and comments"},
+    "datadog": {"url": "https://datadog.bench.invalid/mcp", "description": "Datadog monitoring, reports and webhooks"}
+  }
+}

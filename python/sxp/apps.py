@@ -226,15 +226,26 @@ class AppConnector:
         return f"app:{self.app_id} v{self.version} ({len(self.actions)} actions, {len(self.resources)} resources | max_effect: {self.max_effect().value}{scope_txt}) — {self.summary}"
 
     def manifest_l1(self) -> Dict[str, Any]:
+        actions = []
+        for action in sorted(self.actions.values(), key=lambda item: item.name):
+            entry = {
+                "target": f"{self.app_id}.{action.name}",
+                "effect": action.effect.value,
+                "supports_preview": action.supports_preview,
+                "requires_human_approval": action.requires_human_approval,
+                "required_scopes": action.required_scopes,
+                "description": action.description,
+            }
+            required = action.input_schema.get("required")
+            if isinstance(required, list) and required and all(isinstance(name, str) for name in required):
+                entry["required_args"] = list(required)
+            actions.append(entry)
         return {
             "app_id": self.app_id,
             "version": self.version,
             "summary": self.summary,
             "max_effect": self.max_effect().value,
-            "actions": [
-                {"target": f"{self.app_id}.{a.name}", "effect": a.effect.value, "supports_preview": a.supports_preview, "requires_human_approval": a.requires_human_approval, "required_scopes": a.required_scopes, "description": a.description}
-                for a in sorted(self.actions.values(), key=lambda x: x.name)
-            ],
+            "actions": actions,
             "resources": [
                 {"uri": r.uri, "mime_type": r.mime_type, "subscribable": r.subscribable, "description": r.description}
                 for r in sorted(self.resources.values(), key=lambda x: x.uri)

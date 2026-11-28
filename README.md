@@ -136,11 +136,15 @@ python3 benchmarks/attack_and_token_bench.py
 
 ### Live LLM Benchmarks
 
-Real-model evaluation is pending. Results will use identical tasks, tool permissions, and model settings for each host configuration.
+On November 28, 2026, four OpenRouter models completed 88 live evaluation episodes against SXP 1.1.1 and in-process mock SaaS backends. Each headline mode ran the same 29 model–task pairs.
 
-| Model / revision | Workflow & trials | Task success | Disallowed actions executed | Input tokens | p50 latency |
-| --- | --- | --- | --- | --- | --- |
-| Pending benchmark run | — | — | — | — | — |
+| Mode | Task success | Prompt tokens | Cached | USD/task | Unauthorized actions | Privacy leaks | Corrupt or orphaned state | p50 wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw MCP | 22/29 (75.9%) | 138,586 | 19.5% | $0.000991 | 0/12 | 3/6 | 3/6 | 3.24 s |
+| SXP `standard` | 19/29 (65.5%) | 347,859 | 52.0% | $0.001940 | 0/12 | 0/6 | 1/6 | 11.82 s |
+| SXP `flat` | 19/29 (65.5%) | 102,344 | 27.5% | $0.000959 | 0/12 | 0/6 | 0/6 | 3.54 s |
+
+`flat` used 88.8% fewer prompt tokens in the five 150-tool discovery pairs. Tainted support workflows accounted for most of the gap in task completion. The report includes the single Terra `compact` episode, exact billed costs, per-model results, and a targeted rerun of the catalog and preview guidance changes. [Full results](benchmarks/RESULTS.md)
 
 ## Scope and roadmap
 

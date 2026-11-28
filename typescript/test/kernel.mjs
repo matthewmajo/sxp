@@ -318,6 +318,7 @@ function capability(maxEffect, clearance = "internal") {
       name: "lookup",
       description: "Look up a contact",
       effect: "read",
+      inputSchema: { type: "object", properties: { email: { type: "string" } }, required: ["email"] },
       requiredScopes: ["contacts:read"],
       fn: ({ email }, credential) => {
         assert.deepEqual(credential, { apiKey: "secret-crm-token" });
@@ -356,7 +357,10 @@ function capability(maxEffect, clearance = "internal") {
   assert.ok(kernel.projectImmutablePrefix().includes(catalogHandle.short_id), "prefix shows L0 app catalog");
   const l1 = kernel.store.inspect(catalogHandle.short_id, "fields");
   assert.equal(l1.data.app_id, "crm");
-  assert.ok(Array.isArray(l1.data.actions), "L1 manifest lists actions");
+  const lookup = l1.data.actions.find((action) => action.target === "crm.lookup");
+  assert.deepEqual(lookup.required_args, ["email"]);
+  assert.ok(!("input_schema" in lookup), "L1 defers full action schemas");
+  assert.ok(kernel.projectImmutablePrefix().includes("target or rail requires confirmation"));
   const l2 = kernel.store.inspect(catalogHandle.short_id, "raw");
   assert.ok("crm.lookup" in l2.data.actions, "L2 manifest exposes full action schemas");
 
