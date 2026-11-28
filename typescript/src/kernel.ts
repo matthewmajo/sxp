@@ -1,6 +1,8 @@
 import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { canonicalJson, contentHash } from "./canonical.js";
 import { attenuateClearance, canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance, intersectGrants, mergePolicyWatermark, Reducer } from "./privacy.js";
+import { MAX_PENDING_RECORDS, MAX_PENDING_RUNNING, PendingCall, failureCode } from "./pending.js";
+import type { ToolContext } from "./pending.js";
 import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
 import { CORE_PROFILE, checkFreshness, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
@@ -260,8 +262,10 @@ export class BudgetAccount {
 
 export interface TargetConfig {
   name: string;
-  fn: (args: Record<string, unknown>, credential?: unknown) => unknown | Promise<unknown>;
+  fn: (args: Record<string, unknown>, credential?: unknown, context?: ToolContext) => unknown | Promise<unknown>;
   effect?: EffectClass;
+  /** Run in the background and return a pending `REF#N` at once. Read and idempotent tools only. */
+  longRunning?: boolean;
   untrusted?: boolean;
   externalEgress?: boolean;
   description?: string;
@@ -288,6 +292,8 @@ export interface CallResult {
   confirmToken?: string;
   compensateHandle?: string;
   idempotentReplay?: boolean;
+  /** The handle was issued before its result exists. Inspect it for status. */
+  pending?: boolean;
 }
 
 export class AgentKernel {
@@ -337,6 +343,7 @@ export class AgentKernel {
   private auditPrevHash = GENESIS_AUDIT_HASH;
   private idempotencyCache = new Map<string, { expiresAtMs: number; argsHash: string; result?: CallResult }>();
   private idempotencyInFlight = new Set<string>();
+  private pending = new Map<string, PendingCall>();
 
   constructor(opts?: {
     agentId?: string;
@@ -490,6 +497,10 @@ export class AgentKernel {
     if (cfg.resultProjection && (cfg.effect ?? "read") !== "read") {
       throw new TypeError("Result projections require a read tool.");
     }
+    if (cfg.longRunning && (cfg.effect ?? "read") !== "read" && cfg.effect !== "idempotent") {
+      // A started mutation cannot be proven undone by cancelling it, so only reads may run in the background.
+      throw new TypeError("Only read and idempotent tools can be longRunning.");
+    }
     this.targets.set(cfg.name, { effect: "read", untrusted: false, ...cfg });
     this.flatToTarget.set(flattenToolName(cfg.name), cfg.name);
     this.cachedPrefix = null;
@@ -593,7 +604,7 @@ export class AgentKernel {
     return this.call(lease.action, lease.localArgs, { confirmToken, branch, scope: lease.scope });
   }
 
-  teardown(opts?: { cascade?: boolean }): { rolled_back: string[]; errors: Array<{ handle_id: string; error: string }> } {
+  teardown(opts?: { cascade?: boolean }): { rolled_back: string[]; errors: Array<{ handle_id: string; error: string }>; cancelled_pending: string[] } {
     const rolled_back: string[] = [];
     const errors: Array<{ handle_id: string; error: string }> = [];
     for (const record of [...this.compensations].reverse()) {
@@ -601,7 +612,13 @@ export class AgentKernel {
       try { if (this.rollbackHandle(record.handleId)) rolled_back.push(record.handleId); }
       catch { errors.push({ handle_id: record.handleId, error: "Compensation failed." }); }
     }
-    return { rolled_back, errors };
+    // Unsettled background calls are dropped even if their tool already finished; only this owner's.
+    const cancelled_pending: string[] = [];
+    for (const record of [...this.pending.values()]) {
+      const owned = opts?.cascade || (record.subject === this.capability.subject && record.branch === this.activeBranch);
+      if (record.status === "running" && owned && this.cancelRecord(record)) cancelled_pending.push(record.shortId);
+    }
+    return { rolled_back, errors, cancelled_pending };
   }
 
   swapSubstrate(substrate: string, substrateClearance: Clearance): void {
@@ -823,6 +840,7 @@ export class AgentKernel {
     const executionCap = branchTainted && humanRail && ratified ? this.preTaintCaps.get(branch) ?? cap : cap;
 
     try {
+      this.guardPending(spec, opts);
       const requiredEffect = opts?.preview && !spec.previewRequiresEffect ? "read" : effect;
       permitsCall(executionCap, target, requiredEffect, opts?.scope);
       if (spec.sinkClearance || spec.externalEgress) {
@@ -849,7 +867,9 @@ export class AgentKernel {
         const cached = this.idempotencyCache.get(idemKey);
         if (cached) {
           if (cached.argsHash !== argsHash) throw new SXPError("IDEMPOTENCY_CONFLICT", "Idempotency key reused with different arguments.");
-          const handle = cached.result?.handle && this.store.getHandle(cached.result.handle.ref_id);
+          const handle = cached.result?.pending
+            ? (cached.result.handle && this.pending.has(cached.result.handle.short_id) ? cached.result.handle : undefined)
+            : cached.result?.handle && this.store.getHandle(cached.result.handle.ref_id);
           if (!cached.result || !handle || (handle.expires_at_ms != null && now > handle.expires_at_ms)) {
             throw new SXPError("IDEMPOTENCY_RESULT_UNAVAILABLE", "The original result is unavailable.");
           }
@@ -1022,6 +1042,49 @@ export class AgentKernel {
         }
         if (spec.sinkClearance || spec.externalEgress) checkClearance(spec.sinkClearance ?? DEFAULT_CLEARANCE, currentPolicy, target);
         const resolvedCred = spec.requiredScopes?.length ? await this.vault.resolve(ratified ? executionCap : currentCap, spec.appId ?? target, spec.requiredScopes, target) : undefined;
+        // Everything after the handler returns. A synchronous call and a later settlement run this same code.
+        const commitResult = async (raw: unknown, shortId?: string): Promise<{ handle: RefHandle; compensateHandle?: string }> => {
+          let value = raw;
+          if (resolvedCred !== undefined) {
+            value = this.vault.scrubSecrets(value, resolvedCred);
+          }
+
+          let compensateHandle: string | undefined;
+          if (spec.undoFactory) {
+            compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
+            const undo = spec.undoFactory(args, value);
+            this.compensations.push({ handleId: compensateHandle, done: false, branch, subject: cap.subject, effect, undo: () => {
+              undo();
+              this.refundRails(pendingRailInc);
+            } });
+          }
+
+          if (spec.resultProjection) value = spec.resultProjection.project(value);
+          const branchReadUntrusted = branchTainted || this.dag.branchTaint.get(branch);
+          const taint = branchReadUntrusted || (spec.untrusted && !spec.resultProjection?.declassify) ? "untrusted_data" : "trusted_data";
+          if (taint === "untrusted_data") this.taintBranch(branch);
+          this.branchPolicies.set(branch, mergePolicyWatermark(this.branchPolicies.get(branch) ?? branchPolicy, outPolicy));
+          const handle = await this.store.put(value, { label: target, taint, policy: this.branchPolicies.get(branch)!, ...(shortId === undefined ? {} : { shortId }) });
+          if (!opts?.branch && this.activeBranch === branch) this.pendingHandles.push(handle);
+          this.dag.append(branch, "call", `${target} -> ${handle.short_id}`, { tainted: taint === "untrusted_data" });
+          await this.recordAudit("call.commit", { branch, target, effect, status: "ok", refId: handle.ref_id, details: { args_hash: argsHash } });
+          return { handle, compensateHandle };
+        };
+
+        if (spec.longRunning) {
+          const out = await this.launchPending(spec, args, {
+            branch, subject: cap.subject, effect, resolvedCred, argsHash: argsHash!, commitResult,
+            policy: mergePolicyWatermark(currentPolicy, outPolicy),
+            tainted: Boolean(branchTainted || this.dag.branchTaint.get(branch) || spec.untrusted),
+            refund: () => this.refundRails(pendingRailInc),
+          });
+          committed = true; // under way: a started read cannot be proven to have cost nothing
+          if (reservedKey) {
+            this.idempotencyCache.set(reservedKey, { expiresAtMs: Date.now() + 300_000, argsHash, result: structuredClone(out) });
+          }
+          return out;
+        }
+
         let result: unknown;
         try {
           result = await spec.fn(args, resolvedCred);
@@ -1050,30 +1113,7 @@ export class AgentKernel {
           throw err;
         }
         committed = true;
-
-        if (resolvedCred !== undefined) {
-          result = this.vault.scrubSecrets(result, resolvedCred);
-        }
-
-        let compensateHandle: string | undefined;
-        if (spec.undoFactory) {
-          compensateHandle = `undo_${Math.random().toString(16).slice(2, 10)}`;
-          const undo = spec.undoFactory(args, result);
-          this.compensations.push({ handleId: compensateHandle, done: false, branch, subject: cap.subject, effect, undo: () => {
-            undo();
-            this.refundRails(pendingRailInc);
-          } });
-        }
-
-        if (spec.resultProjection) result = spec.resultProjection.project(result);
-        const branchReadUntrusted = branchTainted || this.dag.branchTaint.get(branch);
-        const taint = branchReadUntrusted || (spec.untrusted && !spec.resultProjection?.declassify) ? "untrusted_data" : "trusted_data";
-        if (taint === "untrusted_data") this.taintBranch(branch);
-        this.branchPolicies.set(branch, mergePolicyWatermark(this.branchPolicies.get(branch) ?? branchPolicy, outPolicy));
-        const handle = await this.store.put(result, { label: target, taint, policy: this.branchPolicies.get(branch)! });
-        if (!opts?.branch && this.activeBranch === branch) this.pendingHandles.push(handle);
-        this.dag.append(branch, "call", `${target} -> ${handle.short_id}`, { tainted: taint === "untrusted_data" });
-        await this.recordAudit("call.commit", { branch, target, effect, status: "ok", refId: handle.ref_id, details: { args_hash: argsHash } });
+        const { handle, compensateHandle } = await commitResult(result);
 
         const out: CallResult = { preview: false, pausedForElicitation: false, handle, compensateHandle };
         if (reservedKey) {
@@ -1092,6 +1132,130 @@ export class AgentKernel {
     } finally {
       if (reservedKey) this.idempotencyInFlight.delete(reservedKey);
     }
+  }
+
+  // ------------------------------------------------------------------
+  // Pending handles: a long-running read returns `REF#N` now and settles when the owner pulls it.
+  // ------------------------------------------------------------------
+
+  /** Refuse background execution where it cannot be owned, before anything is charged or reserved. */
+  private guardPending(spec: TargetConfig, opts?: { preview?: boolean; branch?: string; inboundTaint?: string }): void {
+    if (!spec.longRunning || opts?.preview) return;
+    if (opts?.branch || opts?.inboundTaint) throw new SXPError("PENDING_UNSUPPORTED", "Long-running targets run only for direct calls on the local branch.");
+    let running = 0;
+    for (const record of this.pending.values()) if (record.status === "running") running += 1;
+    if (running >= MAX_PENDING_RUNNING) throw new SXPError("PENDING_CAPACITY", "Too many calls are still running.");
+  }
+
+  /** Start the tool in the background and hand back a `REF#N` that has no result yet. A tool must be async: a blocking one blocks the event loop. */
+  private async launchPending(
+    spec: TargetConfig,
+    args: Record<string, unknown>,
+    job: {
+      branch: string; subject: string; effect: EffectClass; resolvedCred: unknown; argsHash: string; policy: DataPolicy; tainted: boolean;
+      commitResult: (raw: unknown, shortId?: string) => Promise<unknown>; refund: () => void;
+    },
+  ): Promise<CallResult> {
+    const isolated = structuredClone(args);
+    const shortId = this.store.reserveShortId();
+    const record = new PendingCall(shortId, spec.name, job.effect, job.subject, job.branch, job.policy);
+    record.commit = (value) => job.commitResult(value, shortId);
+    record.refund = job.refund;
+    const context: ToolContext = { progress: (value) => record.reportProgress(value), signal: record.abort.signal };
+    Promise.resolve()
+      .then(() => spec.fn(isolated, job.resolvedCred, context))
+      .then((value) => record.finish({ ok: true, value }), (error) => record.finish({ ok: false, error }));
+    this.pending.set(shortId, record);
+    this.trimPending();
+    const handle: RefHandle = {
+      ref_id: `pending:${shortId.slice(4)}`, short_id: shortId, label: spec.name,
+      taint: job.tainted ? "untrusted_data" : "trusted_data", policy: job.policy, byte_size: 0,
+      l0_summary: `pending:${spec.name}`, l0_keys: [], unprojected_fields: [], anomalies: [],
+      provenance: null, created_at_ms: record.createdAtMs, expires_at_ms: null,
+    };
+    await this.recordAudit("call.pending", { branch: job.branch, target: spec.name, effect: job.effect, status: "running", details: { ref: shortId, args_hash: job.argsHash } });
+    return { preview: false, pausedForElicitation: false, pending: true, handle };
+  }
+
+  private trimPending(): void {
+    let excess = this.pending.size - MAX_PENDING_RECORDS;
+    for (const record of [...this.pending.values()]) {
+      if (excess <= 0) break;
+      if (record.status !== "running") {
+        this.pending.delete(record.shortId);
+        this.store.releaseShortId(record.shortId);
+        excess -= 1;
+      }
+    }
+  }
+
+  /** Apply a finished outcome. Concurrent pulls share one settlement, so a result is committed exactly once. */
+  private settleRecord(record: PendingCall): Promise<void> {
+    if (record.settlement) return record.settlement;
+    if (record.status !== "running" || record.outcome === null) return Promise.resolve();
+    record.settlement = this.applyOutcome(record);
+    return record.settlement;
+  }
+
+  private async applyOutcome(record: PendingCall): Promise<void> {
+    const outcome = record.outcome!;
+    const audit = { branch: record.branch, target: record.target, effect: record.effect, details: { ref: record.shortId } };
+    if (!this.branchCapabilities.has(record.branch)) {
+      this.cancelRecord(record);
+      return;
+    }
+    if (!outcome.ok) {
+      const code = failureCode(outcome.error, outcome.error instanceof ElicitationNeeded);
+      record.refund?.();
+      record.end("failed", code);
+      await this.recordAudit("call.failed", { ...audit, status: code });
+      return;
+    }
+    try {
+      await record.commit!(outcome.value);
+    } catch (error) {
+      const code = failureCode(error, false);
+      record.end("failed", code);
+      await this.recordAudit("call.failed", { ...audit, status: code });
+      return;
+    }
+    record.end("completed");
+  }
+
+  /** Drop a running call. Its reservation stays held: a started read cannot be proven to have cost nothing. */
+  private cancelRecord(record: PendingCall): boolean {
+    if (record.status !== "running" || record.settlement) return false; // a result that is being applied is not cancellable
+    record.abort.abort();
+    record.end("cancelled");
+    void this.recordAudit("call.cancelled", { branch: record.branch, target: record.target, effect: record.effect, status: "cancelled", details: { ref: record.shortId } });
+    return true;
+  }
+
+  /** Settle every finished background call. */
+  async settlePending(): Promise<Array<{ ref: string; status: string }>> {
+    const changed: Array<{ ref: string; status: string }> = [];
+    for (const record of [...this.pending.values()]) {
+      const before = record.status;
+      await this.settleRecord(record);
+      if (record.status !== before) changed.push({ ref: record.shortId, status: record.status });
+    }
+    return changed;
+  }
+
+  /** Host-side cancel of one running call. Returns false when it is unknown or already finished. */
+  cancelPending(ref: string): boolean {
+    const record = this.pending.get(ref);
+    return record !== undefined && this.cancelRecord(record);
+  }
+
+  /** Status view for a call with no result. `null` means the ref is not pending (or has completed). */
+  async pendingStatus(ref: string, clearance?: Clearance): Promise<Record<string, unknown> | null> {
+    const record = this.pending.get(ref);
+    if (!record) return null;
+    await this.settleRecord(record);
+    if (record.status === "completed") return null;
+    if (clearance) checkClearance(clearance, record.policy, `inspect(${ref})`);
+    return record.view();
   }
 
   exportActiveTools(opts?: { query?: string; maxTools?: number; flat?: boolean }): Array<Record<string, unknown>> {
@@ -1137,8 +1301,13 @@ export class AgentKernel {
     const refId = this.resourceIndex.has(ref) ? (await this.readResource(ref, { callerClearance: this.substrateClearance })).handle.ref_id : ref;
     const branch = this.activeBranch;
     const clearance = intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance);
+    const wasPending = this.pending.has(ref);
     let result: Record<string, unknown>;
     try {
+      if (wasPending) {
+        const status = await this.pendingStatus(ref, clearance);
+        if (status) return status; // carries no tool output, so it moves neither taint nor watermark
+      }
       result = this.store.inspect(refId, view, { clearance, keys });
     } catch (error) {
       if (this.mode !== "unified" || !(error instanceof SXPError) || error.code !== "PRIVACY_VIOLATION") throw error;
@@ -1150,7 +1319,7 @@ export class AgentKernel {
       this.branchPolicy = mergePolicyWatermark(this.branchPolicy, handle.policy);
       if (handle.taint === "untrusted_data") this.taintBranch(branch);
     }
-    return result;
+    return wasPending ? { ...result, status: "completed" } : result;
   }
 
   async dispatchToolCall(toolName: string, args: Record<string, unknown>): Promise<unknown> {

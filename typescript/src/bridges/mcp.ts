@@ -246,7 +246,7 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
       if (opts?.progressiveFacade && name === "sxp_inspect") {
         const refArg = String(args.ref);
         const resolvedRef = kernel.resourceIndex.has(refArg) ? (await kernel.readResource(refArg, { callerClearance: clearance })).handle.ref_id : refArg;
-        const inspected = kernel.store.inspect(resolvedRef, (args.view as "fields" | "raw") ?? "fields", { clearance });
+        const inspected = (await kernel.pendingStatus(resolvedRef, clearance)) ?? kernel.store.inspect(resolvedRef, (args.view as "fields" | "raw") ?? "fields", { clearance });
         return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: JSON.stringify(inspected) }] } };
       }
       if (opts?.progressiveFacade && name === "sxp_call") {

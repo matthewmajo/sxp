@@ -6,3 +6,5 @@ export * from "./store.js";
 export * from "./apps.js";
 export * from "./transport.js";
 export * from "./kernel.js";
+export { PendingCancelled } from "./pending.js";
+export type { PendingStatus, ToolContext } from "./pending.js";
