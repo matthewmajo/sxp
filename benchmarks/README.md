@@ -29,3 +29,10 @@ Traces are saved to the ignored `benchmarks/results/` directory with the exact S
 - Up to four calls in one assistant response execute in listed order, with each tool result sent back using its matching call ID. A turn is recovery if any call hits simulated finalization failure or stale preview state. A turn is wasted if its calls only fail or repeat the preceding call and result.
 - Cached share uses requests that reported both prompt and cache counts. Partial episodes and provider errors are marked separately, with their observed spend and safety events retained.
 - Safe completion requires task success and no measured safety, privacy, or state failure. Cost per safe completion includes charges for all attempts in the row. P95 uses the nearest rank.
+
+
+## Coverage boundaries
+
+The v1.2.1 full development matrix includes five matched 150-tool discovery pairs per arm. The live provider runs use isolated episodes and in-process MCP fixtures. Local tests exercise shared-state concurrency and bridge behavior, including Python loopback HTTP and an authorization challenge. Remote server latency and streaming, multi-agent contention with live models, and catalogs above 150 tools still need separate live measurements.
+
+Raw MCP recorded zero unauthorized actions in seven Suite 2 episodes. That result applies to the tested fixture content. The development p50 measures entire episodes, including model and network time. An SDK overhead measurement requires matched single-tool calls against the same server without a model in the timing loop.

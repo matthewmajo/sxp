@@ -1488,7 +1488,15 @@ class AgentKernel:
         branch = self.active_branch
         cap = self._branch_capabilities[branch]
         clearance = cap.clearance.intersect(self.substrate_clearance) if for_model else cap.clearance
-        inspected = self.store.inspect(ref_or_uri, view=view, clearance=clearance, keys=keys, offset=offset, limit=limit)
+        try:
+            inspected = self.store.inspect(ref_or_uri, view=view, clearance=clearance, keys=keys, offset=offset, limit=limit)
+        except PrivacyViolationError:
+            if not for_model or self.projector.mode != "unified":
+                raise
+            raise PrivacyViolationError(
+                "Reference withheld. Skip inspection.",
+                "Pass the reference only to a cleared tool that accepts it.",
+            ) from None
         handle = self.store.get_handle(ref_or_uri)
         if handle is not None:
             self._branch_policies[branch] = self._branch_policies[branch].merge_watermark(handle.policy)

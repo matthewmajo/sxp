@@ -1282,10 +1282,17 @@ function capability(maxEffect, clearance = "internal") {
   assert.match(search.targets[0], /^overflow\(/);
   assert.doesNotMatch(JSON.stringify(search), /hidden/);
   assert.deepEqual(kernel.exportActiveTools({ query: "overflow" }), tools);
+  const safeRead = await kernel.dispatchToolCall("call", { target: "overflow", args: {} });
+  assert.deepEqual((await kernel.dispatchToolCall("inspect", { ref: safeRead.handle.short_id, view: "raw" })).data, { ok: true });
   const read = await kernel.dispatchToolCall("records__visible", { id: "test" });
   const frame = kernel.projectReference(read.handle.short_id);
   assert.equal(frame.redacted, true);
-  assert.doesNotMatch(JSON.stringify(frame), /private_field/);
+  assert.equal(frame.value, null);
+  await assert.rejects(kernel.dispatchToolCall("inspect", { ref: read.handle.short_id, view: "raw" }), (error) =>
+    error.code === "PRIVACY_VIOLATION" && error.toDiagnostic() ===
+      "Blocked (PRIVACY_VIOLATION): Reference withheld. Skip inspection. Pass the reference only to a cleared tool that accepts it.");
+  assert.deepEqual(kernel.store.inspect(read.handle.short_id, "raw", { clearance: kernel.capability.clearance }).data,
+    { private_field: "fixture value" });
   await assert.rejects(kernel.dispatchToolCall("records__hidden", {}), (error) => error.code === "UNKNOWN_TARGET");
   await assert.rejects(kernel.dispatchToolCall("call", { target: "records.hidden", args: {} }), (error) => error.code === "UNKNOWN_TARGET");
   await assert.rejects(kernel.dispatchToolCall("inspect", { ref: manifest.short_id }), (error) => error.code === "UNKNOWN_REF");

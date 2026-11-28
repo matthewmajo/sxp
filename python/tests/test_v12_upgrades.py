@@ -114,8 +114,21 @@ class TestV12Upgrades(unittest.TestCase):
         self.assertTrue(search["targets"][0].startswith("overflow("))
         self.assertNotIn("hidden", str(search))
         self.assertEqual(tools, export_tools_openai(kernel, query="overflow"))
-        self.assertNotIn("private_field", str(kernel.project_reference(
-            kernel.dispatch_tool_call("records__visible", {"id": "test"})["handle"].short_id)))
+        public_ref = kernel.dispatch_tool_call("call", {"target": "overflow", "args": {}})["handle"].short_id
+        self.assertEqual(kernel.dispatch_tool_call("inspect", {"ref": public_ref, "view": "raw"})["data"], {"ok": True})
+        result_ref = kernel.dispatch_tool_call("records__visible", {"id": "test"})["handle"].short_id
+        frame = kernel.project_reference(result_ref)
+        self.assertTrue(frame["redacted"])
+        self.assertIsNone(frame["value"])
+        with self.assertRaises(PrivacyViolationError) as withheld:
+            kernel.dispatch_tool_call("inspect", {"ref": result_ref, "view": "raw"})
+        self.assertEqual(
+            withheld.exception.to_diagnostic(),
+            "Blocked (PRIVACY_VIOLATION): Reference withheld. Skip inspection. "
+            "Pass the reference only to a cleared tool that accepts it.",
+        )
+        self.assertEqual(kernel.inspect(result_ref, view="raw", for_model=False)["data"],
+                         {"private_field": "fixture value"})
         for name, args in (("records__hidden", {}), ("call", {"target": "records.hidden", "args": {}}),
                            ("inspect", {"ref": manifest.short_id})):
             with self.subTest(name=name), self.assertRaises(SXPError):

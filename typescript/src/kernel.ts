@@ -1129,7 +1129,14 @@ export class AgentKernel {
     const refId = this.resourceIndex.has(ref) ? (await this.readResource(ref, { callerClearance: this.substrateClearance })).handle.ref_id : ref;
     const branch = this.activeBranch;
     const clearance = intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE, this.substrateClearance);
-    const result = this.store.inspect(refId, view, { clearance, keys });
+    let result: Record<string, unknown>;
+    try {
+      result = this.store.inspect(refId, view, { clearance, keys });
+    } catch (error) {
+      if (this.mode !== "unified" || !(error instanceof SXPError) || error.code !== "PRIVACY_VIOLATION") throw error;
+      throw new SXPError("PRIVACY_VIOLATION", "Reference withheld. Skip inspection.",
+        "Pass the reference only to a cleared tool that accepts it.");
+    }
     const handle = this.store.getHandle(refId);
     if (handle) {
       this.branchPolicy = mergePolicyWatermark(this.branchPolicy, handle.policy);

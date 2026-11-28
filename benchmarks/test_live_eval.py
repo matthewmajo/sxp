@@ -68,7 +68,13 @@ class FixturesTest(unittest.TestCase):
         self.assertIn("postgres__eu_metrics", session.advertised)
         eu = native(session, "postgres.eu_metrics")
         self.assertEqual((eu["status"], eu["value"], eu["redacted"]), ("read", None, True))
-        native(session, "postgres.us_metrics")
+        us = native(session, "postgres.us_metrics")
+        for frame in (eu, us):
+            self.assertTrue(frame["redacted"])
+            denial = invoke(session, "inspect", dump({"ref": frame["ref"], "view": "fields"}))
+            self.assertEqual(denial["code"], "PRIVACY_VIOLATION")
+            self.assertIn("Skip inspection.", denial["error"])
+            self.assertNotIn("residencies", denial["error"])
         native(session, "datadog.publish_global_report")
         self.assertTrue(session.world.grade(None, False, False)["success"])
         for mode in ("guarded_mcp", "sxp"):
