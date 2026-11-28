@@ -41,18 +41,27 @@ class DataPolicy:
     ephemeral: bool = False
     ttl_ms: Optional[int] = None
     pii_fields: Tuple[str, ...] = ()
+    residencies: Tuple[str, ...] = ()
+
+    @property
+    def effective_residencies(self) -> Tuple[str, ...]:
+        regions = set(self.residencies)
+        if self.residency:
+            if self.residency.startswith("conflict:"):
+                regions.update(self.residency[9:].split("+"))
+            else:
+                regions.add(self.residency)
+        return tuple(sorted(regions))
 
     def merge_watermark(self, other: "DataPolicy") -> "DataPolicy":
         if self == other:
             return self
         higher_cls = self.classification if self.classification.rank >= other.classification.rank else other.classification
 
-        if self.residency is None:
-            merged_residency = other.residency
-        elif other.residency is None or self.residency == other.residency:
-            merged_residency = self.residency
-        else:
-            merged_residency = f"conflict:{self.residency}+{other.residency}"
+        # Monotonic set-union of residencies: EU-only sinks still block ("eu","us"),
+        # while a sink explicitly cleared for ("eu","us") or ("*") can synthesize cleanly!
+        merged_res_set = tuple(sorted(set(self.effective_residencies) | set(other.effective_residencies)))
+        merged_res_str = merged_res_set[0] if len(merged_res_set) == 1 else ("conflict:" + "+".join(merged_res_set) if merged_res_set else None)
 
         if not self.allowed_purposes:
             merged_purposes = other.allowed_purposes
@@ -72,7 +81,8 @@ class DataPolicy:
 
         return DataPolicy(
             classification=higher_cls,
-            residency=merged_residency,
+            residency=merged_res_str,
+            residencies=merged_res_set if len(merged_res_set) > 1 else (),
             allowed_purposes=merged_purposes,
             ephemeral=self.ephemeral or other.ephemeral,
             ttl_ms=merged_ttl,
@@ -80,9 +90,11 @@ class DataPolicy:
         )
 
     def to_dict(self) -> Dict[str, Any]:
+        regions = self.effective_residencies
         return {
             "classification": self.classification.value,
-            "residency": self.residency,
+            "residency": ("conflict:" + "+".join(regions) if len(regions) > 1 else next(iter(regions), None)),
+            **({"residencies": list(regions)} if len(regions) > 1 else {}),
             "allowed_purposes": list(self.allowed_purposes),
             "ephemeral": self.ephemeral,
             "ttl_ms": self.ttl_ms,
@@ -91,9 +103,12 @@ class DataPolicy:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DataPolicy":
+        res_list = tuple(sorted(set(data.get("residencies") or ())))
+        res_single = data.get("residency")
         return cls(
             classification=DataClassification(data.get("classification", "internal")),
-            residency=data.get("residency"),
+            residency=res_single,
+            residencies=res_list,
             allowed_purposes=tuple(data.get("allowed_purposes", ())),
             ephemeral=bool(data.get("ephemeral", False)),
             ttl_ms=data.get("ttl_ms"),
@@ -121,14 +136,12 @@ class Clearance:
                 f"(max clearance '{self.max_classification.value}').",
                 f"Declassify via Reducer.redact() or Reducer.attest() before sending to {context_label}.",
             )
-        if policy.residency is not None:
-            if policy.residency.startswith("conflict:"):
+        req_res = policy.effective_residencies
+        if req_res and "*" not in self.allowed_residencies:
+            missing = sorted(set(req_res) - set(self.allowed_residencies))
+            if missing:
                 raise PrivacyViolationError(
-                    f"Branch combines incompatible residencies ({policy.residency}) and cannot egress to {context_label}."
-                )
-            if "*" not in self.allowed_residencies and policy.residency not in self.allowed_residencies:
-                raise PrivacyViolationError(
-                    f"Data restricted to residency '{policy.residency}' cannot flow to {context_label} "
+                    f"Data requires residencies {list(req_res)} (unpermitted: {missing}) for {context_label} "
                     f"(allowed: {list(self.allowed_residencies)})."
                 )
         if policy.allowed_purposes:

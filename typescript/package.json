@@ -1,7 +1,7 @@
 {
   "name": "@sxp/core",
-  "version": "1.0.0",
-  "description": "Zero-dependency TypeScript/ESM reference SDK for SXP (Scoped Execution Protocol) v1.0.",
+  "version": "1.1.1",
+  "description": "Zero-dependency TypeScript/ESM reference SDK for SXP (Scoped Execution Protocol).",
   "author": "Matthew Major",
   "type": "module",
   "license": "MIT",
@@ -41,7 +41,7 @@
     "./bridges": { "types": "./dist/bridges/index.d.ts", "import": "./dist/bridges/index.js" },
     "./policy": { "types": "./dist/policy.d.ts", "import": "./dist/policy.js" }
   },
-  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs" },
+  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "tsc --noEmit && npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs" },
   "dependencies": {},
   "devDependencies": { "typescript": "5.9.3" }
 }

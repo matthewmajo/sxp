@@ -103,7 +103,7 @@ for (const c of vectors.extractive_span_grounding) {
 }
 for (const c of vectors.hardrail_anti_evasion) {
   const kernel = new AgentKernel({
-    rails: [{ id: c.name, kind: c.kind, description: c.name, params: { domains: c.domains, field: c.field, max: c.max } }],
+    rails: [{ id: c.name, kind: c.kind, description: c.name, params: { domains: c.domains, field: c.field, max: c.max, min_effect_rank: 0 } }],
   });
   kernel.registerTool({ name: "test", fn: (args) => args });
   const call = () => kernel.call("test", c.args);

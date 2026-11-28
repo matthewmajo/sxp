@@ -49,7 +49,16 @@ def _compile(rule: Any) -> FieldRule:
 class ResultProjection:
     """Compile a version 1 JSON projection for use with a read tool or fixture."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, declassify: bool = False) -> None:
+        if type(declassify) is not bool:
+            raise ValueError("declassify must be a host boolean.")
+        self.declassify = declassify
+        if isinstance(config, dict) and config and all(_name(k) and isinstance(v, FieldRule) for k, v in config.items()):
+            self._source = None
+            self._fields = tuple(sorted(config))
+            self._integers = frozenset(k for k, v in config.items() if v.kind == "int")
+            self._reducer = Reducer(config)
+            return
         if not isinstance(config, dict) or set(config) - {"version", "source", "fields"}:
             raise ValueError("Expected a version 1 projection object.")
         version = config.get("version")

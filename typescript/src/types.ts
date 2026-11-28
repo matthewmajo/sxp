@@ -1,4 +1,4 @@
-export const SXP_VERSION = "1.0.0";
+export const SXP_VERSION = "1.1.1";
 
 export type TaintLevel = "instruction" | "trusted_data" | "untrusted_data";
 export type DataClassification = "public" | "internal" | "confidential" | "restricted";
@@ -18,6 +18,7 @@ export const CLASSIFICATION_RANK: Record<DataClassification, number> = {
 export interface DataPolicy {
   classification: DataClassification;
   residency?: string | null;
+  residencies?: string[];
   allowed_purposes?: string[];
   ephemeral?: boolean;
   ttl_ms?: number | null;
@@ -55,11 +56,22 @@ export interface BudgetLimit {
 
 export interface HardRail {
   id: string;
-  kind: "max_numeric_arg" | "require_preview" | "require_human_approval" | "block_tainted_egress" | "deny_domains";
+  kind: "max_numeric_arg" | "require_preview" | "require_human_approval" | "block_tainted_egress" | "deny_domains" | "custom";
   description: string;
   params: Record<string, unknown>;
   signature?: string | null;
+  validator?: (action: string, args: Record<string, unknown>, effect: EffectClass) => string | null;
 }
+
+export const HardRail = {
+  custom(id: string, description: string, validator: NonNullable<HardRail["validator"]>): HardRail {
+    return { id, description, kind: "custom", params: {}, validator };
+  },
+  blockTaintedEgress(opts?: { allowHumanApproved?: boolean }): HardRail {
+    return { id: "block_tainted_egress", description: "Block actions after untrusted reads", kind: "block_tainted_egress",
+      params: { allow_human_approved: opts?.allowHumanApproved === true } };
+  },
+};
 
 export interface ProvenanceRoot {
   hash: string;

@@ -214,24 +214,18 @@ export class CredentialVault {
     return out;
   }
 
-  scrubSecrets(value: unknown, secretsList?: string[]): unknown {
-    const slist = secretsList ?? this.activeSecretStrings();
-    if (slist.length === 0) return value;
-    if (typeof value === "string") {
-      let out = value;
-      for (const s of slist) {
-        if (out.includes(s)) out = out.split(s).join("[REDACTED_SECRET]");
-      }
-      return out;
-    }
-    if (Array.isArray(value)) return value.map((v) => this.scrubSecrets(v, slist));
-    if (value !== null && typeof value === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = this.scrubSecrets(v, slist);
-      }
-      return out;
-    }
-    return value;
+  scrubSecrets(value: unknown, credential?: unknown): unknown {
+    const literals = (v: unknown): string[] => {
+      if (typeof v === "string") return v ? [v] : [];
+      return v && typeof v === "object" ? Object.values(v).flatMap(literals) : [];
+    };
+    const secrets = [...new Set(literals(credential))].sort((a, b) => b.length - a.length);
+    const scrub = (v: unknown): unknown => {
+      if (typeof v === "string") return secrets.reduce((s, token) => s.split(token).join("[REDACTED_SECRET]"), v);
+      if (Array.isArray(v)) return v.map(scrub);
+      if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, item]) => [scrub(k), scrub(item)]));
+      return v;
+    };
+    return secrets.length ? scrub(value) : value;
   }
 }

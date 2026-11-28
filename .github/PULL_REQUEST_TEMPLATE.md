@@ -1,9 +1,8 @@
 ## Summary
-Describe the changes and link any relevant issue.
+- What problem does this PR solve?
 
-## Checklist
-- [ ] Core packages (`sxp` and `@sxp/core`) remain strictly zero-dependency.
-- [ ] All conformance vectors (`conformance/vectors.json`) pass in both Python and Node.js without altering expected hashes (unless bumping spec version).
-- [ ] Python tests, examples, and TypeScript strict typecheck/build/tests pass locally.
-- [ ] Prefix-cache immutability is preserved (no dynamic timestamps or counters in the immutable prefix).
-- [ ] Security/privacy invariants include regression tests where applicable.
+## Thin-Waist & Security Checklist
+- [ ] Zero new external runtime dependencies
+- [ ] Root exports in `python/sxp/__init__.py` remain minimal
+- [ ] Python & TypeScript tests pass (`unittest` + `conformance.mjs` + `tsc --noEmit`)
+- [ ] Naming check: uses **SXP** (never redundant phrasing)

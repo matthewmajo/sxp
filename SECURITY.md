@@ -22,3 +22,11 @@ No wire protocol can solve:
 Please open a private security advisory on GitHub at [matthewmajo/sxp/security/advisories/new](https://github.com/matthewmajo/sxp/security/advisories/new) with reproduction steps and the affected component (`core`, `membrane`, or `profile`). Do not disclose zero-day exploits publicly before a patch is available.
 
 Repository: https://github.com/matthewmajo/sxp
+
+## Scoped projections and approvals
+
+An untrusted result sheds the branch’s write authority and credential references. Field validation preserves source taint unless the host explicitly configures declassification. A host-approved handoff carries only selected fields and a policy-bound source reference.
+
+With human-ratified egress enabled, the original capability can authorize one exact approved commit. Approval belongs to the host. Credential resolution occurs after lease validation. A model that read raw data must get a separate conversation when its host switches to a clean branch.
+
+Use a separate kernel/store per mutually private tenant. Per-request branches isolate execution watermarks. Reference visibility is clearance-based, and two principals with identical clearance can discover the same artifacts in a shared store. Multi-user MCP hosts should bind `caller_id` / `callerId` from authenticated transport identity.

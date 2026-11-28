@@ -1,19 +1,11 @@
 ---
 name: Feature request
-about: Suggest an improvement, profile, or bridge for SXP
-title: "[feat] "
+about: Propose a minimal, high-leverage enhancement to SXP
 labels: enhancement
 ---
 
-### Summary
-What would you like to add or improve?
+**Problem Statement**
+What production problem does this solve that cannot be handled cleanly today?
 
-### SXP Hourglass Check
-Does this belong in:
-- [ ] Core Envelope (7 universal fields)
-- [ ] Pluggable Profile (domain-specific capability that cannot weaken core invariants)
-- [ ] Cognitive Projection Layer
-- [ ] Protocol Bridge (`sxp.bridges` / `@sxp/core/bridges`)
-
-### Details & Motivation
-Describe your use case and why it aligns with SXP's zero-dependency core.
+**Proposed Minimal Design**
+How does this preserve SXP's zero-dependency, thin-waist core?

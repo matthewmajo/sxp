@@ -81,10 +81,10 @@ def make_adapter(rpc, document, writes, snapshots):
     projections = {
         "tickets.lookup": ResultProjection({"version": 1, "source": "structuredContent", "fields": {
             "id": {"kind": "identifier"}, "status": {"kind": "enum", "allowed": ["open", "closed"]},
-        }}),
+        }}, declassify=True),
         "local.stock": ResultProjection({"version": 1, "fields": {
             "sku": {"kind": "identifier"}, "quantity": {"kind": "int", "minimum": 0},
-        }}),
+        }}, declassify=True),
     }
     kernel = AgentKernel(capability=Capability(max_effect=EffectClass.UNVERIFIED_WRITE))
     adapter = ToolHostAdapter(kernel)

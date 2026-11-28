@@ -1,7 +1,10 @@
 """Bidirectional MCP JSON-RPC 2.0 bridge (inbound server, outbound server/tool wrapper,
 stdlib stdio/HTTP clients, and 1-line `.mcp.json` config importer)."""
 from __future__ import annotations
+import asyncio
+import base64
 import json
+import urllib.error
 import os
 import pathlib
 import re
@@ -12,14 +15,61 @@ from typing import Any, Callable, Dict, IO, Iterable, List, Optional
 import urllib.parse
 import urllib.request
 from .. import __version__
-from ..apps import AppConnector
+from ..apps import AppConnector, ElicitationNeeded
 from ..canonical import content_hash
 from ..policy import ResultProjection
 from ..privacy import Clearance, DataPolicy
+from ..transport import MAX_FRAME_BYTES
 from ..types import DataClassification, EffectClass, Provenance, ProvenanceRoot, WrappedResult
 
 _MCP_VERSION = "2025-06-18"
 
+
+MCP_PROTOCOL_VERSION = "2026-07-28"
+_META = "io.modelcontextprotocol/"
+
+def _limit(value: int) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_FRAME_BYTES:
+        raise ValueError("Invalid MCP frame byte limit.")
+    return value
+
+def _modern_request(request: Dict[str, Any]) -> Dict[str, Any]:
+    params = dict(request.get("params") or {})
+    meta = {**params.get("_meta", {}), _META + "protocolVersion": MCP_PROTOCOL_VERSION}
+    meta.setdefault(_META + "clientCapabilities", {})
+    return {**request, "params": {**params, "_meta": meta}}
+
+def parse_www_authenticate(header_value: str) -> Dict[str, str]:
+    """Parse RFC 6750 / OAuth 2.1 `WWW-Authenticate` Bearer challenge parameters."""
+    return {m.group(1): m.group(2) for m in _WWW_AUTH_PARAM_RE.finditer(header_value or "")}
+
+
+def _mcp_target_name(method: str, params: Dict[str, Any]) -> Optional[str]:
+    if method in ("tools/call", "prompts/get"):
+        n = params.get("name")
+        return str(n) if n is not None else None
+    if method == "resources/read":
+        u = params.get("uri")
+        return str(u) if u is not None else None
+    return None
+
+
+def _header_value(value: str) -> str:
+    if (value.strip() != value or not re.fullmatch(r"[\x20-\x7e\t]*", value)
+            or value.startswith("=?base64?") and value.endswith("?=")):
+        return "=?base64?" + base64.b64encode(value.encode()).decode() + "?="
+    return value
+
+
+def _header_matches(header: Optional[str], expected: Optional[str]) -> bool:
+    if header is None or expected is None:
+        return header == expected
+    if header.startswith("=?base64?") and header.endswith("?="):
+        try:
+            return base64.b64decode(header[9:-2], validate=True).decode() == expected
+        except (ValueError, UnicodeError):
+            return False
+    return header == expected
 
 def _initialize_request() -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": "sxp-mcp-init", "method": "initialize", "params": {
@@ -37,6 +87,7 @@ def _validate_initialization(response: Dict[str, Any]) -> str:
         raise ValueError(f"MCP peer did not negotiate {_MCP_VERSION}.")
     return version
 
+_WWW_AUTH_PARAM_RE = re.compile(r'([A-Za-z0-9_]+)="([^"]*)"')
 _ENV_EXPR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
@@ -176,6 +227,8 @@ def wrap_mcp_server(
                         raise RuntimeError("Upstream MCP tool returned an execution error.")
                     raise RuntimeError(f"MCP error: {resp['error'].get('message')}")
                 raw = resp.get("result")
+                if isinstance(raw, dict) and raw.get("resultType") == "input_required":
+                    raise ElicitationNeeded("The upstream MCP tool requires input.")
                 if isinstance(raw, dict) and raw.get("isError"):
                     raise RuntimeError("Upstream MCP tool returned an execution error.")
                 prov = Provenance(
@@ -188,6 +241,15 @@ def wrap_mcp_server(
         eff = map_mcp_annotations_to_effect(t.get("annotations"), default_mutating=tname not in read_only_set)
         if is_mut and eff.rank < EffectClass.UNVERIFIED_WRITE.rank:
             eff = EffectClass.UNVERIFIED_WRITE
+        declared = (t.get("_meta") or {}).get("io.sxp/effect")
+        if isinstance(declared, str) and declared in EffectClass._value2member_map_ and EffectClass(declared).rank > eff.rank:
+            eff = EffectClass(declared)
+        upstream_policy = (t.get("_meta") or {}).get("io.sxp/policy")
+        output_policy = connector.default_data_policy
+        if upstream_policy is not None:
+            if not isinstance(upstream_policy, dict):
+                raise ValueError("Invalid MCP output policy.")
+            output_policy = output_policy.merge_watermark(DataPolicy.from_dict(upstream_policy))
         if tname in projections and eff != EffectClass.READ:
             raise ValueError("MCP result projections require a read tool.")
         connector.action(
@@ -199,6 +261,7 @@ def wrap_mcp_server(
             untrusted=True,
             external_egress=(eff != EffectClass.READ),
             result_projection=projections.get(tname),
+            output_policy=output_policy,
         )
 
     if unseen_projections:
@@ -244,7 +307,9 @@ def _list_mcp(rpc_fn: Callable[[Dict[str, Any]], Dict[str, Any]], kind: str, *, 
 
 
 class McpStdioClient:
-    def __init__(self, command: str, args: Optional[List[str]] = None, *, env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None) -> None:
+    def __init__(self, command: str, args: Optional[List[str]] = None, *, env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None, max_response_bytes: int = MAX_FRAME_BYTES, stateless: bool = False) -> None:
+        self.max_response_bytes = _limit(max_response_bytes)
+        self.stateless = stateless
         self.command = command
         self.args = list(args or [])
         self.env = env
@@ -257,8 +322,13 @@ class McpStdioClient:
         proc_env = {**os.environ, **{k: str(v) for k, v in (self.env or {}).items()}}
         self._proc = subprocess.Popen([self.command, *self.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=proc_env, cwd=self.cwd)
         try:
-            _validate_initialization(self.rpc(_initialize_request()))
-            self.rpc(_initialized_notification())
+            if self.stateless:
+                discovery = self.rpc({"jsonrpc": "2.0", "id": "sxp-discover", "method": "server/discover"})
+                if MCP_PROTOCOL_VERSION not in discovery.get("result", {}).get("supportedVersions", []):
+                    raise ValueError("MCP peer does not support stateless discovery.")
+            else:
+                _validate_initialization(self.rpc(_initialize_request()))
+                self.rpc(_initialized_notification())
         except Exception:
             self.close()
             raise
@@ -267,13 +337,18 @@ class McpStdioClient:
         if self._proc is None:
             self.start()
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        if self.stateless:
+            request = _modern_request(request)
         self._proc.stdin.write((json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8"))
         self._proc.stdin.flush()
         if "id" not in request:
             return {}
         req_id = request.get("id")
         while True:
-            raw = self._proc.stdout.readline()
+            raw = self._proc.stdout.readline(self.max_response_bytes + 1)
+            if len(raw) > self.max_response_bytes:
+                self.close()
+                raise ValueError("MCP stdio frame exceeds byte limit.")
             if not raw:
                 raise RuntimeError(f"MCP stdio server '{self.command}' closed unexpectedly.")
             if not raw.strip():
@@ -316,10 +391,15 @@ class McpStdioClient:
 
 
 class McpHttpClient:
-    def __init__(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout_s: float = 15.0) -> None:
+    def __init__(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout_s: float = 15.0,
+                 max_response_bytes: int = MAX_FRAME_BYTES, protocol_version: str = MCP_PROTOCOL_VERSION,
+                 token_provider: Optional[Callable[[str, Dict[str, str]], Optional[str]]] = None) -> None:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"Only http:// and https:// URLs are permitted (got {url!r}).")
+        self.max_response_bytes = _limit(max_response_bytes)
+        self.stateless = protocol_version == MCP_PROTOCOL_VERSION
+        self.token_provider = token_provider
         self.url = url
         self.headers = dict(headers or {})
         self.timeout_s = timeout_s
@@ -327,8 +407,11 @@ class McpHttpClient:
         self.protocol_version: Optional[str] = None
 
     def rpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if self.stateless and request.get("method") != "initialize":
+            return self._post(_modern_request(request))
         if request.get("method") == "initialize" or self.protocol_version is None:
             init = self._post(request if request.get("method") == "initialize" else _initialize_request())
+            self.stateless = False
             self.protocol_version = _validate_initialization(init)
             self._post(_initialized_notification())
             if request.get("method") == "initialize":
@@ -342,20 +425,71 @@ class McpHttpClient:
             req_headers["Mcp-Session-Id"] = self.session_id
         if self.protocol_version:
             req_headers["MCP-Protocol-Version"] = self.protocol_version
+        if self.stateless:
+            req_headers.update({"MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": request["method"]})
+            name = _mcp_target_name(request["method"], request["params"])
+            if name is not None:
+                req_headers["Mcp-Name"] = _header_value(name)
         req = urllib.request.Request(self.url, data=body, method="POST", headers=req_headers)
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        # Never forward a credential or tool payload to a redirect destination.
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            response = opener.open(req, timeout=self.timeout_s)
+        except urllib.error.HTTPError as err:
+            with err:
+                if err.code != 401:
+                    raise
+                challenge = parse_www_authenticate(err.headers.get("WWW-Authenticate", ""))
+            token = self.token_provider(self.url, challenge) if self.token_provider else None
+            if not token:
+                raise ElicitationNeeded("MCP authorization required.", kind="consent") from None
+            req.add_header("Authorization", f"Bearer {token}")
+            try:
+                response = opener.open(req, timeout=self.timeout_s)
+            except urllib.error.HTTPError as retry_error:
+                retry_error.close()
+                raise
+        with response as resp:
             sid = resp.headers.get("Mcp-Session-Id")
-            if sid:
+            if sid and not self.stateless:
                 self.session_id = sid
             if "id" not in request:
                 return {}
             ctype = resp.headers.get("Content-Type", "application/json")
             if "text/event-stream" in ctype.lower():
-                for message in _sse_messages(line.decode("utf-8") for line in resp):
+                def lines():
+                    remaining = self.max_response_bytes
+                    while line := resp.readline(remaining + 1):
+                        remaining -= len(line)
+                        if remaining < 0:
+                            raise ValueError("MCP SSE response exceeds byte limit.")
+                        yield line.decode("utf-8")
+                for message in _sse_messages(lines()):
                     if message.get("id") == request["id"] and ("result" in message or "error" in message):
                         return message
                 raise ValueError("MCP SSE closed before the requested response.")
-            return _parse_mcp_http_response(resp.read().decode("utf-8"), ctype)
+            raw = resp.read(self.max_response_bytes + 1)
+            if len(raw) > self.max_response_bytes:
+                raise ValueError("MCP HTTP response exceeds byte limit.")
+            message = _parse_mcp_http_response(raw.decode("utf-8"), ctype)
+            if message.get("id") != request["id"]:
+                raise ValueError("MCP response ID mismatch.")
+            return message
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class AsyncMcpHttpClient:
+    """Non-blocking asyncio wrapper around bounded `McpHttpClient` (zero external dependencies)."""
+
+    def __init__(self, url: str, **kwargs: Any) -> None:
+        self._sync = McpHttpClient(url, **kwargs)
+
+    async def arpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.rpc, request)
 
 
 def connect_mcp_config(
@@ -392,11 +526,11 @@ def connect_mcp_config(
                 rpc_fn = rpc_factory(server_id, entry)
                 origin = entry.get("url") or entry.get("command") or server_id
             elif entry.get("url"):
-                client = McpHttpClient(entry["url"], headers=entry.get("headers"))
+                client = McpHttpClient(entry["url"], headers=entry.get("headers"), protocol_version=sxp_options.get("protocolVersion", _MCP_VERSION))
                 clients.append(client)
                 rpc_fn, origin = client.rpc, entry["url"]
             elif entry.get("command"):
-                client = McpStdioClient(entry["command"], entry.get("args"), env=entry.get("env"), cwd=entry.get("cwd"))
+                client = McpStdioClient(entry["command"], entry.get("args"), env=entry.get("env"), cwd=entry.get("cwd"), stateless=sxp_options.get("protocolVersion") == MCP_PROTOCOL_VERSION)
                 clients.append(client)
                 stack.callback(client.close)
                 rpc_fn, origin = client.rpc, f"stdio:{entry['command']}"
@@ -421,6 +555,8 @@ def handle_inbound_mcp_jsonrpc(
     caller_clearance: Optional[Clearance] = None,
     progressive_facade: bool = False,
     trusted_input: bool = False,
+    headers: Optional[Dict[str, str]] = None,
+    caller_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(request, dict) or not isinstance(request.get("method"), str):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -429,6 +565,33 @@ def handle_inbound_mcp_jsonrpc(
         return None
     req_id = request.get("id")
     params = request.get("params") or {}
+    if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params."}}
+    version = params.get("_meta", {}).get(_META + "protocolVersion")
+    modern = method == "server/discover" or version == MCP_PROTOCOL_VERSION
+    if headers is not None:
+        h = {k.lower(): v for k, v in headers.items()}
+        if ((modern or "mcp-method" in h) and h.get("mcp-method") != method
+                or (modern or "mcp-name" in h) and not _header_matches(h.get("mcp-name"), _mcp_target_name(method, params))
+                or (modern or "mcp-protocol-version" in h) and h.get("mcp-protocol-version") != (version or _MCP_VERSION)):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32020, "message": "MCP routing headers do not match request."}}
+    if version is not None and version not in (MCP_PROTOCOL_VERSION, _MCP_VERSION):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32022, "message": "Unsupported MCP version.",
+                "data": {"supported": [MCP_PROTOCOL_VERSION, _MCP_VERSION]}}}
+    response = _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_facade, trusted_input, caller_id, modern)
+    if modern and "result" in response:
+        result = response["result"]
+        result.setdefault("resultType", "complete")
+        result.setdefault("_meta", {})[_META + "serverInfo"] = {"name": kernel.agent_id, "version": __version__}
+        if method.endswith("/list") or method in ("server/discover", "resources/read"):
+            result.update(ttlMs=0, cacheScope="private")
+    return response
+
+
+def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_facade, trusted_input, caller_id, modern):
+    if method == "server/discover":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"supportedVersions": [MCP_PROTOCOL_VERSION, _MCP_VERSION],
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}}}}
     parent = kernel._branch_capabilities[kernel.active_branch]
     clearance = parent.clearance.intersect(caller_clearance or Clearance(max_classification=DataClassification.INTERNAL))
 
@@ -464,7 +627,8 @@ def handle_inbound_mcp_jsonrpc(
             ]
         else:
             tools = [
-                {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect)}
+                {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect),
+                 "_meta": {"io.sxp/effect": s.effect.value, "io.sxp/policy": s.output_policy.to_dict()}}
                 for n, s in kernel.targets.items()
                 if clearance.can_access(s.output_policy)
             ]
@@ -500,9 +664,31 @@ def handle_inbound_mcp_jsonrpc(
         cap = parent.attenuate(subject=parent.subject, clearance=clearance)
         if not trusted_input:
             cap = cap.shed_for_taint()
-        namespace = content_hash([kernel.active_branch, parent.canonical_payload(), clearance.to_dict(), trusted_input])
+        namespace = content_hash([kernel.active_branch, parent.canonical_payload(), clearance.to_dict(), trusted_input, caller_id])
         try:
+            binding = content_hash([namespace, name, call_args, preview, confirm_token])
+            if modern and ("inputResponses" in params or "requestState" in params):
+                key = "mcp-input:" + str(params.get("requestState", ""))
+                form = kernel.state_store.get(key)
+                answer = (params.get("inputResponses") or {}).get("input", {})
+                fields = answer.get("content", {})
+                if (not form or form["binding"] != binding or answer.get("action") != "accept"
+                        or not isinstance(fields, dict) or not set(fields) <= set(form["fields"])
+                        or not kernel.state_store.replace_if_equal(key, form, None)):
+                    raise ValueError("Invalid or expired input response.")
+                call_args = {**call_args, **fields}
             res = kernel._call_inbound("mcp", namespace, name, call_args, preview=preview, confirm_token=confirm_token, capability=cap)
+            if res.get("paused_for_elicitation") and modern:
+                caps = params.get("_meta", {}).get(_META + "clientCapabilities", {})
+                elicitation = caps.get("elicitation") if isinstance(caps, dict) else None
+                if not isinstance(elicitation, dict) or (elicitation and "form" not in elicitation):
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32021, "message": "Form elicitation required.",
+                            "data": {"requiredCapabilities": {"elicitation": {"form": {}}}}}}
+                req = res["elicitation"]
+                schema = req.input_schema or {"type": "object", "properties": {}}
+                kernel.state_store.set("mcp-input:" + req.elicit_id, {"binding": binding, "fields": list(schema.get("properties", {}))}, ttl_ms=300_000)
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"resultType": "input_required", "requestState": req.elicit_id,
+                        "inputRequests": {"input": {"method": "elicitation/create", "params": {"mode": "form", "message": req.prompt, "requestedSchema": schema}}}}}
             if res.get("paused_for_elicitation"):
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"status": "elicitation_required", "elicitation": res["elicitation"].to_public_dict()})}], "isError": False}}
 
@@ -569,7 +755,7 @@ def handle_inbound_mcp_jsonrpc(
             conn = kernel._resource_index.get(sub_uri)
             if conn is not None:
                 clearance.permits(conn.resources[sub_uri].data_policy, context_label="inbound_mcp_subscribe")
-            res = kernel.read_resource(sub_uri, subscribe=True)
+            res = kernel.read_resource(sub_uri, subscribe=True, caller_clearance=clearance)
             return {"jsonrpc": "2.0", "id": req_id, "result": {"subscribed": True, "lease_id": res["lease"].lease_id}}
         except Exception as exc:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": exc.to_diagnostic() if hasattr(exc, "to_diagnostic") else str(exc)}}
@@ -600,7 +786,9 @@ def serve_mcp_stdio(
     inp = reader if reader is not None else sys.stdin.buffer
     out = writer if writer is not None else sys.stdout.buffer
     handled = 0
-    for line in inp:
+    while line := inp.readline(MAX_FRAME_BYTES + 1):
+        if len(line) > MAX_FRAME_BYTES:
+            raise ValueError("MCP stdio request exceeds byte limit.")
         if not line.strip():
             continue
         try:

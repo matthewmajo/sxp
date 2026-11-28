@@ -1,0 +1,219 @@
+"""Minimal pluggable StateStore for durable cumulative HardRails, leases, and replay nonces."""
+from __future__ import annotations
+import json
+import math
+import os
+import sqlite3
+import threading
+from typing import Any, Dict, Optional, Protocol, Tuple
+from .types import now_ms
+
+
+class StateStore(Protocol):
+    def get(self, key: str) -> Optional[Any]: ...
+    def set(self, key: str, value: Any, *, ttl_ms: Optional[int] = None) -> None: ...
+    def delete(self, key: str) -> bool: ...
+    def replace_if_equal(self, key: str, expected: Any, value: Any) -> bool: ...
+    def incr_atomic(self, key: str, delta: float) -> float: ...
+    def reserve_if_under(self, key: str, delta: float, limit: float, *, ttl_ms: Optional[int] = None) -> Tuple[bool, float]: ...
+    def check_and_mark_nonce(self, nonce: str, *, ttl_ms: int = 300_000, current_ms: Optional[int] = None) -> bool: ...
+
+
+class MemoryStateStore:
+    """Zero-overhead thread-safe in-memory StateStore (default)."""
+
+    def __init__(self) -> None:
+        self._data: Dict[str, tuple[Any, Optional[int]]] = {}
+        self._lock = threading.Lock()
+
+    def _make_room(self, key: str, t: int) -> None:
+        if len(self._data) >= 4096 and key not in self._data:
+            self._data = {k: pair for k, pair in self._data.items() if pair[1] is None or pair[1] >= t}
+            if len(self._data) >= 4096 and key.startswith("lease:") and sum(k.startswith("lease:") for k in self._data) >= 4096:
+                raise ValueError("Too many outstanding previews.")
+
+    def get(self, key: str) -> Optional[Any]:
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            val, exp = entry
+            if exp is not None and now_ms() > exp:
+                self._data.pop(key, None)
+                return None
+            return val
+
+    def set(self, key: str, value: Any, *, ttl_ms: Optional[int] = None) -> None:
+        exp = None if ttl_ms is None else now_ms() + ttl_ms
+        with self._lock:
+            self._make_room(key, now_ms())
+            self._data[key] = (value, exp)
+
+    def delete(self, key: str) -> bool:
+        with self._lock:
+            return self._data.pop(key, None) is not None
+
+    def replace_if_equal(self, key: str, expected: Any, value: Any) -> bool:
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None or entry[0] != expected or (entry[1] is not None and now_ms() > entry[1]):
+                return False
+            if value is None:
+                del self._data[key]
+            else:
+                self._data[key] = (value, entry[1])
+            return True
+
+    def incr_atomic(self, key: str, delta: float) -> float:
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is not None and entry[1] is not None and now_ms() > entry[1]:
+                entry = None
+            if entry is None and delta <= 0:
+                return 0.0
+            self._make_room(key, now_ms())
+            cur = float(entry[0]) if entry is not None else 0.0
+            nxt = max(0.0, cur + float(delta))
+            self._data[key] = (nxt, entry[1] if entry else None)
+            return nxt
+
+    def reserve_if_under(self, key: str, delta: float, limit: float, *, ttl_ms: Optional[int] = None) -> Tuple[bool, float]:
+        if delta < 0 or not math.isfinite(delta) or not math.isfinite(limit):
+            raise ValueError("Reservations require finite values and a nonnegative increment.")
+        with self._lock:
+            t = now_ms()
+            entry = self._data.get(key)
+            if entry is not None and entry[1] is not None and t > entry[1]:
+                entry = None
+            cur = float(entry[0]) if entry is not None else 0.0
+            projected = cur + float(delta)
+            if projected > limit:
+                return False, projected
+            exp = entry[1] if entry is not None else (None if ttl_ms is None else t + ttl_ms)
+            self._make_room(key, t)
+            self._data[key] = (projected, exp)
+            return True, projected
+
+    def check_and_mark_nonce(self, nonce: str, *, ttl_ms: int = 300_000, current_ms: Optional[int] = None) -> bool:
+        t = now_ms() if current_ms is None else current_ms
+        k = f"nonce:{nonce}"
+        with self._lock:
+            entry = self._data.get(k)
+            if entry is not None and (entry[1] is None or t <= entry[1]):
+                return False
+            self._make_room(k, t)
+            self._data[k] = (1, t + ttl_ms)
+            return True
+
+
+class SQLiteStateStore:
+    """Zero-dependency crash-durable SQLite WAL StateStore (survives worker restarts)."""
+
+    def __init__(self, db_path: str | os.PathLike[str] = "sxp_state.sqlite") -> None:
+        self.db_path = str(db_path)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, exp_ms INTEGER)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS expiry ON kv(exp_ms)")
+
+    def get(self, key: str) -> Optional[Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT v, exp_ms FROM kv WHERE k = ?", (key,)).fetchone()
+            if row is None:
+                return None
+            raw_v, exp_ms = row
+            if exp_ms is not None and now_ms() > exp_ms:
+                self._conn.execute("DELETE FROM kv WHERE k = ? AND exp_ms = ?", (key, exp_ms))
+                return None
+            return json.loads(raw_v)
+
+    def set(self, key: str, value: Any, *, ttl_ms: Optional[int] = None) -> None:
+        exp = None if ttl_ms is None else now_ms() + ttl_ms
+        raw_v = json.dumps(value, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute("DELETE FROM kv WHERE exp_ms < ?", (now_ms(),))
+            self._conn.execute("INSERT OR REPLACE INTO kv (k, v, exp_ms) VALUES (?, ?, ?)", (key, raw_v, exp))
+
+    def delete(self, key: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM kv WHERE k = ?", (key,))
+            return cur.rowcount > 0
+
+    def replace_if_equal(self, key: str, expected: Any, value: Any) -> bool:
+        where = " WHERE k = ? AND v = ? AND (exp_ms IS NULL OR exp_ms >= ?)"
+        params = (key, json.dumps(expected, separators=(",", ":")), now_ms())
+        with self._lock:
+            if value is None:
+                return self._conn.execute("DELETE FROM kv" + where, params).rowcount == 1
+            encoded = json.dumps(value, separators=(",", ":"))
+            return self._conn.execute("UPDATE kv SET v = ?" + where, (encoded, *params)).rowcount == 1
+
+    def incr_atomic(self, key: str, delta: float) -> float:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                t = now_ms()
+                self._conn.execute("DELETE FROM kv WHERE exp_ms < ?", (t,))
+                row = self._conn.execute("SELECT v, exp_ms FROM kv WHERE k = ?", (key,)).fetchone()
+                if row is not None and row[1] is not None and t > row[1]:
+                    row = None
+                if row is None and delta <= 0:
+                    self._conn.execute("COMMIT")
+                    return 0.0
+                cur = float(json.loads(row[0])) if row is not None else 0.0
+                exp = row[1] if row is not None else None
+                nxt = max(0.0, cur + float(delta))
+                self._conn.execute("INSERT OR REPLACE INTO kv (k, v, exp_ms) VALUES (?, ?, ?)", (key, json.dumps(nxt), exp))
+                self._conn.execute("COMMIT")
+                return nxt
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def reserve_if_under(self, key: str, delta: float, limit: float, *, ttl_ms: Optional[int] = None) -> Tuple[bool, float]:
+        if delta < 0 or not math.isfinite(delta) or not math.isfinite(limit):
+            raise ValueError("Reservations require finite values and a nonnegative increment.")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                t = now_ms()
+                self._conn.execute("DELETE FROM kv WHERE exp_ms < ?", (t,))
+                row = self._conn.execute("SELECT v, exp_ms FROM kv WHERE k = ?", (key,)).fetchone()
+                if row is not None and row[1] is not None and t > row[1]:
+                    row = None
+                cur = float(json.loads(row[0])) if row is not None else 0.0
+                projected = cur + float(delta)
+                if projected > limit:
+                    self._conn.execute("ROLLBACK")
+                    return False, projected
+                exp = row[1] if row is not None else (None if ttl_ms is None else t + ttl_ms)
+                self._conn.execute("INSERT OR REPLACE INTO kv (k, v, exp_ms) VALUES (?, ?, ?)", (key, json.dumps(projected), exp))
+                self._conn.execute("COMMIT")
+                return True, projected
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def check_and_mark_nonce(self, nonce: str, *, ttl_ms: int = 300_000, current_ms: Optional[int] = None) -> bool:
+        t = now_ms() if current_ms is None else current_ms
+        k = f"nonce:{nonce}"
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM kv WHERE exp_ms < ?", (t,))
+                row = self._conn.execute("SELECT exp_ms FROM kv WHERE k = ?", (k,)).fetchone()
+                if row is not None and (row[0] is None or t <= row[0]):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                self._conn.execute("INSERT OR REPLACE INTO kv (k, v, exp_ms) VALUES (?, '1', ?)", (k, t + ttl_ms))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

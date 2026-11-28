@@ -33,7 +33,8 @@ for sequence in (1, 2):
     try:
         client.send_and_receive(envelope)
     except HTTPError as exc:
-        assert json.load(exc)["error"]["code"] == "REPLAY_DETECTED"
+        with exc:
+            assert json.load(exc)["error"]["code"] == "REPLAY_DETECTED"
     else:
         raise AssertionError("Duplicate envelope was accepted")
 

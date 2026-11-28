@@ -1,6 +1,6 @@
 # AGENTS.md — Coding Agent Guide for SXP
 
-This repository implements **SXP (Scoped Execution Protocol)** v1.0.0 across Python (`sxp`) and TypeScript (`@sxp/core`).
+This repository implements **SXP (Scoped Execution Protocol)** v1.1.1 across Python (`sxp`) and TypeScript (`@sxp/core`).
 
 ## Repository Layout
 
@@ -10,7 +10,7 @@ This repository implements **SXP (Scoped Execution Protocol)** v1.0.0 across Pyt
 - `typescript/test/` — Node.js conformance runner (`conformance.mjs`) and compiled runtime/security test suite (`kernel.mjs`).
 - `spec/` — Normative specification (`spec/SPEC.md`) and JSON Schema (`spec/schema/envelope.schema.json`).
 - `conformance/` — Cross-language test vectors (`conformance/vectors.json`).
-- `examples/` — Four runnable end-to-end Python scripts (`01_quickstart.py`–`04_small_system1_and_benchmarks.py`).
+- `examples/` — Five runnable end-to-end Python scripts (`01_quickstart.py`–`05_durable_state_store.py`).
 - `docs/` — Static GitHub Pages landing site with `llms.txt`, `robots.txt`, `sitemap.xml`, and JSON-LD metadata.
 
 ## Build, Lint & Test Commands
@@ -38,7 +38,7 @@ cd typescript && npm ci && npm test
 ## Non-Negotiable Invariants
 
 1. **Zero external runtime dependencies:** Keep `dependencies = []` in `python/pyproject.toml` and `"dependencies": {}` in `typescript/package.json`.
-2. **25 root exports:** Do not expand `python/sxp/__init__.py` `__all__` beyond its 25 core symbols.
+2. **28 root exports:** Do not expand `python/sxp/__init__.py` `__all__` beyond its 28 core symbols.
 3. **Immutable conformance vectors:** Never modify existing expected hashes in `conformance/vectors.json`.
 4. **Naming rule:** Because "P" in SXP already stands for "Protocol", always write **SXP** or **SXP (Scoped Execution Protocol)** — never append the word "protocol" (with spaces, hyphens, or underscores) after "SXP".
 5. **Prefix-cache safety:** Never put dynamic timestamps, counters, or session IDs inside `project_immutable_prefix()` / `projectImmutablePrefix()`.

@@ -1,5 +1,5 @@
 import { canonicalJson, sha256Hex } from "./canonical.js";
-import { checkClearance, DEFAULT_POLICY, maskPii } from "./privacy.js";
+import { policyRegions, checkClearance, DEFAULT_POLICY, maskPii } from "./privacy.js";
 import type { Clearance, DataPolicy, Provenance, RefHandle, TaintLevel } from "./types.js";
 
 const MAX_L0_FIELDS = 5;
@@ -61,11 +61,18 @@ export function buildL1View(payload: unknown, piiFields: string[] = []): Record<
 
 export class HandleStore {
   private blobs = new Map<string, { value: unknown; bytes: number }>();
-  private ephemeralBlobs = new Map<string, unknown>();
   private handles = new Map<string, RefHandle>();
   private shortToFull = new Map<string, string>();
   private l1Cache = new Map<string, Record<string, unknown>>();
+  private byShort = new Map<string, RefHandle>();
+  private refShorts = new Map<string, Set<string>>();
   private counter = 0;
+
+  private dropAlias(alias: string): void {
+    this.byShort.delete(alias);
+    this.shortToFull.delete(alias);
+    this.l1Cache.delete(alias);
+  }
   private totalBytes = 0;
   private readonly maxBytes: number | null;
   private readonly maxItems: number | null;
@@ -81,12 +88,7 @@ export class HandleStore {
   private evictIfNeeded(): void {
     for (const [refId, entry] of this.blobs) {
       if ((this.maxItems === null || this.blobs.size <= this.maxItems) && (this.maxBytes === null || this.totalBytes <= this.maxBytes)) break;
-      this.blobs.delete(refId);
-      this.totalBytes -= entry.bytes;
-      const h = this.handles.get(refId);
-      if (h) this.shortToFull.delete(h.short_id);
-      this.handles.delete(refId);
-      this.l1Cache.delete(refId);
+      this.purge(refId);
     }
   }
 
@@ -96,6 +98,10 @@ export class HandleStore {
   ): Promise<RefHandle> {
     const taint = opts?.taint ?? "trusted_data";
     const policy: DataPolicy = structuredClone({ ...DEFAULT_POLICY, ...(opts?.policy ?? {}) });
+    const regions = policyRegions(policy);
+    policy.residency = regions.length > 1 ? "conflict:" + regions.join("+") : regions[0] ?? null;
+    if (regions.length > 1) policy.residencies = regions;
+    else delete policy.residencies;
     const piiFields = new Set(policy.pii_fields ?? []);
     const original = payload;
     const canonical = canonicalJson(piiFields.size ? maskPii(payload, piiFields) : payload);
@@ -118,9 +124,7 @@ export class HandleStore {
     }
     const refId = `sha256:${await sha256Hex(prefix + recordJson)}`;
 
-    if (policy.ephemeral) {
-      this.ephemeralBlobs.set(refId, payload);
-    } else if (this.blobs.has(refId)) {
+    if (this.blobs.has(refId)) {
       const existingBlob = this.blobs.get(refId)!;
       this.blobs.delete(refId);
       this.blobs.set(refId, existingBlob);
@@ -140,47 +144,48 @@ export class HandleStore {
     if (unprojectedFields.length > 0 && !(l1Override && trustHint)) anomalies.push(`${unprojectedFields.length} unprojected field(s) in L1 (${unprojectedFields.slice(0, 4).join(", ")})`);
     if (senderHint && !trustHint) anomalies.push("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.");
 
-    let shortId = this.handles.get(refId)?.short_id;
-    if (!shortId) {
-      this.counter += 1;
-      shortId = `REF#${this.counter}`;
-      this.shortToFull.set(shortId, refId);
-    }
+    const shortId = `REF#${++this.counter}`;
 
     const handle: RefHandle = {
       ref_id: refId, short_id: shortId, label: opts?.label ?? "artifact", taint, policy, byte_size: byteSize,
       l0_summary: l0Summary, l0_keys: l0Keys, unprojected_fields: unprojectedFields, anomalies,
       provenance: structuredClone(opts?.provenance ?? null), created_at_ms: createdAtMs, expires_at_ms: expiresAtMs,
     };
-    if (!this.ephemeralBlobs.has(refId) && !this.blobs.has(refId)) {
+    if (!this.blobs.has(refId)) {
       this.shortToFull.delete(shortId);
       return handle;
     }
+    const aliases = this.refShorts.get(refId) ?? new Set<string>();
+    if (aliases.size >= 256) {
+      const oldest = aliases.values().next().value!;
+      this.dropAlias(oldest);
+      aliases.delete(oldest);
+    }
+    aliases.add(shortId);
+    this.refShorts.set(refId, aliases);
+    this.byShort.set(shortId, handle);
+    this.shortToFull.set(shortId, refId);
     this.handles.set(refId, handle);
-    if (l1Override && trustHint) this.l1Cache.set(refId, structuredClone(l1Override));
+    if (l1Override && trustHint) this.l1Cache.set(shortId, structuredClone(l1Override));
     else this.l1Cache.delete(refId);
     return structuredClone(handle);
   }
 
   getHandle(refOrShort: string): RefHandle | undefined {
-    return structuredClone(this.handles.get(this.shortToFull.get(refOrShort) ?? refOrShort));
+    return structuredClone(this.byShort.get(refOrShort) ?? this.handles.get(refOrShort));
   }
 
   inspect(refOrShort: string, view: "l0" | "fields" | "raw" = "fields", opts?: { clearance?: Clearance; keys?: string[]; offset?: number; limit?: number }): Record<string, unknown> {
     const refId = this.shortToFull.get(refOrShort) ?? refOrShort;
-    const handle = this.handles.get(refId);
+    const handle = this.byShort.get(refOrShort) ?? this.handles.get(refId);
     if (handle?.expires_at_ms != null && Date.now() > handle.expires_at_ms) throw new Error(`REF has expired: ${refId}`);
     if (handle && opts?.clearance) checkClearance(opts.clearance, handle.policy, `inspect(${refOrShort})`);
     let rawVal: unknown;
-    if (this.ephemeralBlobs.has(refId)) {
-      rawVal = this.ephemeralBlobs.get(refId);
-    } else {
-      const blobEntry = this.blobs.get(refId);
-      if (blobEntry) {
-        this.blobs.delete(refId);
-        this.blobs.set(refId, blobEntry);
-        rawVal = blobEntry.value;
-      }
+    const blobEntry = this.blobs.get(refId);
+    if (blobEntry) {
+      this.blobs.delete(refId);
+      this.blobs.set(refId, blobEntry);
+      rawVal = blobEntry.value;
     }
 
     if (view === "fields") {
@@ -190,10 +195,10 @@ export class HandleStore {
         const sliced = Object.fromEntries(opts.keys.filter((k) => Object.hasOwn(obj, k)).map((k) => [k, piiSet.has(k) ? "[PII_REDACTED]" : obj[k]]));
         return { ref: handle?.short_id ?? refId, view: "l1", data: { kind: "object_slice", fields: structuredClone(sliced) } };
       }
-      let l1 = this.l1Cache.get(refId);
+      let l1 = this.l1Cache.get(handle?.short_id ?? refId);
       if (!l1) {
         l1 = buildL1View(rawVal, handle?.policy.pii_fields ?? []);
-        if (handle) this.l1Cache.set(refId, l1);
+        if (handle) this.l1Cache.set(handle.short_id, l1);
       }
       return { ref: handle?.short_id ?? refId, view: "l1", data: structuredClone(l1) };
     }
@@ -211,17 +216,17 @@ export class HandleStore {
   purge(refOrShort: string): boolean {
     const refId = this.shortToFull.get(refOrShort) ?? refOrShort;
     const h = this.handles.get(refId);
-    if (h) this.shortToFull.delete(h.short_id);
+    for (const alias of this.refShorts.get(refId) ?? []) this.dropAlias(alias);
+    this.refShorts.delete(refId);
     this.handles.delete(refId);
     this.l1Cache.delete(refId);
-    const d1 = this.ephemeralBlobs.delete(refId);
     const entry = this.blobs.get(refId);
     if (entry) {
       this.totalBytes -= entry.bytes;
       this.blobs.delete(refId);
       return true;
     }
-    return Boolean(h || d1);
+    return Boolean(h);
   }
 
   sweepExpired(nowMs = Date.now()): string[] {

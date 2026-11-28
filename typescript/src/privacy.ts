@@ -64,13 +64,17 @@ export interface VerifiedSpan {
   value: unknown;
 }
 
+export function policyRegions(policy: DataPolicy): string[] {
+  const legacy = policy.residency?.startsWith("conflict:")
+    ? policy.residency.slice(9).split("+") : (policy.residency ? [policy.residency] : []);
+  return [...new Set([...legacy, ...(policy.residencies ?? [])])].sort();
+}
+
 export function mergePolicyWatermark(a: DataPolicy, b: DataPolicy): DataPolicy {
   const classification: DataClassification =
     CLASSIFICATION_RANK[a.classification] >= CLASSIFICATION_RANK[b.classification] ? a.classification : b.classification;
-  let residency: string | null = a.residency ?? null;
-  const bRes = b.residency ?? null;
-  if (residency === null) residency = bRes;
-  else if (bRes !== null && residency !== bRes) residency = `conflict:${residency}+${bRes}`;
+  const residencies = [...new Set([...policyRegions(a), ...policyRegions(b)])].sort();
+  const residency = residencies.length > 1 ? "conflict:" + residencies.join("+") : residencies[0] ?? null;
   const aPurp = a.allowed_purposes ?? [];
   const bPurp = b.allowed_purposes ?? [];
   const allowed_purposes =
@@ -80,17 +84,18 @@ export function mergePolicyWatermark(a: DataPolicy, b: DataPolicy): DataPolicy {
     })();
   const pii_fields = [...new Set([...(a.pii_fields ?? []), ...(b.pii_fields ?? [])])].sort();
   const ttl_ms = a.ttl_ms == null ? (b.ttl_ms ?? null) : b.ttl_ms == null ? a.ttl_ms : Math.min(a.ttl_ms, b.ttl_ms);
-  return { classification, residency, allowed_purposes, ephemeral: Boolean(a.ephemeral || b.ephemeral), ttl_ms, pii_fields };
+  return { classification, residency, ...(residencies.length > 1 ? { residencies } : {}), allowed_purposes, ephemeral: Boolean(a.ephemeral || b.ephemeral), ttl_ms, pii_fields };
 }
 
 export function checkClearance(clearance: Clearance, policy: DataPolicy, contextLabel = "sink", declaredPurpose?: string): void {
   if (CLASSIFICATION_RANK[policy.classification] > CLASSIFICATION_RANK[clearance.max_classification]) {
     throw new SXPError("PRIVACY_VIOLATION", `Data classified '${policy.classification}' exceeds ${contextLabel} clearance '${clearance.max_classification}'.`);
   }
-  if (policy.residency) {
-    if (policy.residency.startsWith("conflict:")) throw new SXPError("PRIVACY_VIOLATION", `Conflicting residencies (${policy.residency}).`);
-    if (!clearance.allowed_residencies.includes("*") && !clearance.allowed_residencies.includes(policy.residency)) {
-      throw new SXPError("PRIVACY_VIOLATION", `Data residency '${policy.residency}' not permitted at ${contextLabel}.`);
+  const reqRes = policyRegions(policy);
+  if (reqRes.length > 0 && !clearance.allowed_residencies.includes("*")) {
+    const missing = reqRes.filter((r) => !clearance.allowed_residencies.includes(r));
+    if (missing.length > 0) {
+      throw new SXPError("PRIVACY_VIOLATION", `Data requires residencies [${reqRes.join(", ")}] (unpermitted: [${missing.join(", ")}]) at ${contextLabel}.`);
     }
   }
   const purposes = policy.allowed_purposes ?? [];

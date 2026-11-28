@@ -184,7 +184,7 @@ class TestConformanceVectors(unittest.TestCase):
                 if case["kind"] == "deny_domains":
                     rail = HardRail.deny_domains(case["domains"])
                 else:
-                    rail = HardRail.max_spend(case["max"], case["field"])
+                    rail = HardRail.max_spend(case["max"], case["field"], min_effect=EffectClass.READ)
                 if case["should_block"]:
                     with self.assertRaises(SXPError):
                         evaluate_hard_rails([rail], action="op", args=case["args"], effect=EffectClass.READ, branch_tainted=False, is_preview=False, has_confirm_token=False)
@@ -226,7 +226,7 @@ class TestResultProjection(unittest.TestCase):
         kernel = AgentKernel(capability=Capability(max_effect=EffectClass.UNVERIFIED_WRITE))
         output_policy = DataPolicy(classification=DataClassification.INTERNAL)
         kernel.register_tool("read", lambda _: self.cases[0]["result"], untrusted=True,
-                             result_projection=self.projection, output_policy=output_policy)
+                             result_projection=ResultProjection(self.config, declassify=True), output_policy=output_policy)
         kernel.register_tool("raw", lambda _: self.cases[0]["result"], untrusted=True)
         kernel.register_tool("invalid", lambda _: self.cases[3]["result"], untrusted=True,
                              result_projection=self.projection)

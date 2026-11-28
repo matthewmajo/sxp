@@ -4,7 +4,9 @@ from .agui import AGUIBridge
 from .host import ToolHostAdapter
 from .http import wrap_http_endpoint, wrap_openapi_spec
 from .mcp import (
+    AsyncMcpHttpClient,
     McpHttpClient,
+    parse_www_authenticate,
     McpStdioClient,
     connect_mcp_config,
     effect_to_mcp_annotations,
@@ -19,7 +21,9 @@ from .providers import export_tools_anthropic, export_tools_gemini, export_tools
 __all__ = [
     "A2ABridge",
     "AGUIBridge",
+    "AsyncMcpHttpClient",
     "McpHttpClient",
+    "parse_www_authenticate",
     "McpStdioClient",
     "ToolHostAdapter",
     "connect_mcp_config",

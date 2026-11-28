@@ -45,7 +45,10 @@ export class ResultProjection {
   private readonly fields: string[];
   private readonly reducer: Reducer;
 
-  constructor(config: unknown) {
+  readonly declassify: boolean;
+
+  constructor(config: unknown, opts?: { declassify?: boolean }) {
+    this.declassify = opts?.declassify === true;
     if (!object(config) || Object.keys(config).some((key) => !["version", "source", "fields"].includes(key))) {
       throw new TypeError("Expected a version 1 projection object.");
     }

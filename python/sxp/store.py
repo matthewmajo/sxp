@@ -331,17 +331,25 @@ class HandleStore:
         self._requires_pii_key = pii_identity_key is None and not isinstance(self.backend, MemoryBackend)
         if isinstance(self.backend, MemoryBackend):
             self.backend._on_evict = self._drop_index_entry
-        self._ephemeral_ram = MemoryBackend()
+        self._ephemeral_ram = MemoryBackend(max_items=getattr(self.backend, "max_items", None), max_bytes=getattr(self.backend, "max_bytes", None))
+        self._ephemeral_ram._on_evict = self._drop_index_entry
         self._handles: Dict[str, RefHandle] = {}
         self._short_to_full: Dict[str, str] = {}
         self._l1_cache: Dict[str, Dict[str, Any]] = {}
+        self._by_short: Dict[str, RefHandle] = {}
+        self._ref_shorts: Dict[str, Dict[str, None]] = {}
         self._counter = 0
 
     def _drop_index_entry(self, ref_id: str) -> None:
-        h = self._handles.pop(ref_id, None)
-        if h is not None:
-            self._short_to_full.pop(h.short_id, None)
+        self._handles.pop(ref_id, None)
+        for alias in self._ref_shorts.pop(ref_id, {}):
+            self._drop_alias(alias)
         self._l1_cache.pop(ref_id, None)
+
+    def _drop_alias(self, alias: str) -> None:
+        self._short_to_full.pop(alias, None)
+        self._by_short.pop(alias, None)
+        self._l1_cache.pop(alias, None)
 
     def _check_write_policy(self, policy: DataPolicy) -> None:
         if self._requires_pii_key and policy.pii_fields and not policy.ephemeral:
@@ -409,13 +417,8 @@ class HandleStore:
         if sender_l0_hint and not trust_hint:
             anomalies.append("Sender L0 summary ignored (untrusted peer); receiver extracted L0 deterministically.")
 
-        existing = self._handles.get(ref_id)
-        if existing is not None:
-            short_id = existing.short_id
-        else:
-            self._counter += 1
-            short_id = f"REF#{self._counter}"
-            self._short_to_full[short_id] = ref_id
+        self._counter += 1
+        short_id = f"REF#{self._counter}"
 
         handle = RefHandle(
             ref_id=ref_id,
@@ -435,9 +438,17 @@ class HandleStore:
         if not (self._ephemeral_ram if eff_policy.ephemeral else self.backend).has(ref_id):
             self._short_to_full.pop(short_id, None)
             return handle
+        aliases = self._ref_shorts.setdefault(ref_id, {})
+        if len(aliases) >= 256:
+            oldest = next(iter(aliases))
+            del aliases[oldest]
+            self._drop_alias(oldest)
+        aliases[short_id] = None
+        self._by_short[short_id] = handle
+        self._short_to_full[short_id] = ref_id
         self._handles[ref_id] = handle
         if l1_override is not None and trust_hint:
-            self._l1_cache[ref_id] = deepcopy(l1_override)
+            self._l1_cache[short_id] = deepcopy(l1_override)
         else:
             self._l1_cache.pop(ref_id, None)  # Lazy L1: built on demand only!
         return handle
@@ -447,12 +458,14 @@ class HandleStore:
 
     def get_handle(self, ref_or_short: str) -> Optional[RefHandle]:
         ref_id = self.resolve_id(ref_or_short)
-        handle = self._handles.get(ref_id)
+        handle = self._by_short.get(ref_or_short) or self._handles.get(ref_id)
         if handle is not None:
             if not handle.policy.ephemeral and not isinstance(self.backend, MemoryBackend) and not self.backend.has(ref_id):
                 self._drop_index_entry(ref_id)
                 return None
             return handle
+        if not _VALID_REF_ID_RE.fullmatch(ref_id):
+            return None
         raw = self.backend.get_raw(ref_id)
         if raw is None:
             return None
@@ -479,6 +492,8 @@ class HandleStore:
         updated = replace(handle, provenance=provenance)
         if self._handles.get(handle.ref_id) is handle:
             self._handles[handle.ref_id] = updated
+        if handle.short_id in self._by_short:
+            self._by_short[handle.short_id] = updated
         return updated
 
     def _check_acl(self, ref_id: str, clearance: Optional[Clearance], context_label: str = "reader") -> Optional[RefHandle]:
@@ -503,7 +518,7 @@ class HandleStore:
         limit: Optional[int] = None,
     ) -> Dict[str, Any]:
         ref_id = self.resolve_id(ref_or_short)
-        handle = self._check_acl(ref_id, clearance, context_label=f"inspect({ref_or_short})")
+        handle = self._check_acl(ref_or_short, clearance, context_label=f"inspect({ref_or_short})")
         norm_view = view.lower()
 
         if norm_view in ("fields", "l1"):
@@ -517,12 +532,12 @@ class HandleStore:
                 }
                 data_out: Any = {"kind": "object_slice", "requested_keys": keys, "fields": sliced}
             else:
-                l1 = self._l1_cache.get(ref_id)
+                l1 = self._l1_cache.get(handle.short_id if handle else ref_id)
                 if l1 is None:
                     raw_obj = self.get_l2(ref_id, clearance=clearance)
                     l1 = build_l1_view(raw_obj, pii_fields=handle.policy.pii_fields if handle else ())
                     if handle is not None:
-                        self._l1_cache[ref_id] = l1
+                        self._l1_cache[handle.short_id] = l1
                 data_out = deepcopy(l1)
             return {
                 "ref": handle.short_id if handle else ref_id,

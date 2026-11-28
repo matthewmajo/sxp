@@ -1,9 +1,39 @@
-import { AppConnector } from "../apps.js";
+import { AppConnector, ElicitationNeeded } from "../apps.js";
 import { attenuateCapability, type AgentKernel } from "../kernel.js";
-import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, intersectClearance } from "../privacy.js";
-import { EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type EffectClass } from "../types.js";
+import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, mergePolicyWatermark, intersectClearance } from "../privacy.js";
+import { CLASSIFICATION_RANK, EFFECT_RANK, SXPError, SXP_VERSION, type Clearance, type DataPolicy, type EffectClass } from "../types.js";
 import { contentHash } from "../canonical.js";
+import { MAX_FRAME_BYTES, readFrame } from "../transport.js";
 import { ResultProjection } from "../policy.js";
+
+export const MCP_PROTOCOL_VERSION = "2026-07-28";
+const META = "io.modelcontextprotocol/";
+const forms = new WeakMap<AgentKernel, Map<string, { binding: string; fields: string[]; expires: number }>>();
+
+function object(v: unknown): Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+}
+
+function targetName(method: string, params: Record<string, unknown>): unknown {
+  if (method === "tools/call" || method === "prompts/get") return params.name;
+  if (method === "resources/read") return params.uri;
+  return undefined;
+}
+
+function encodeHeader(value: string): string {
+  if (value.trim() === value && /^[\x20-\x7e\t]*$/.test(value) && !(value.startsWith("=?base64?") && value.endsWith("?="))) return value;
+  return "=?base64?" + btoa(Array.from(new TextEncoder().encode(value), (b) => String.fromCharCode(b)).join("")) + "?=";
+}
+
+function headerMatches(header: string | null, expected: unknown): boolean {
+  if (header?.startsWith("=?base64?") && header.endsWith("?=")) {
+    try {
+      const bytes = Uint8Array.from(atob(header.slice(9, -2)), (c) => c.charCodeAt(0));
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes) === expected;
+    } catch { return false; }
+  }
+  return (header ?? undefined) === expected;
+}
 
 export function mapMcpAnnotationsToEffect(
   annotations?: Record<string, unknown> | null,
@@ -66,12 +96,24 @@ export async function wrapMcpServer(
   for (const t of toolsList) {
     const tname = String(t.name);
     const mapped = mapMcpAnnotationsToEffect(t.annotations as Record<string, unknown> | undefined, !readOnlySet.has(tname));
-    const eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
+    let eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
+    const declared = object(t._meta)["io.sxp/effect"];
+    if (typeof declared === "string" && Object.hasOwn(EFFECT_RANK, declared) && EFFECT_RANK[declared as EffectClass] > EFFECT_RANK[eff]) eff = declared as EffectClass;
+    const policy = object(t._meta)["io.sxp/policy"];
+    let outputPolicy = DEFAULT_POLICY;
+    if (policy !== undefined) {
+      const p = object(policy);
+      if (policy !== p || (p.classification !== undefined && !Object.hasOwn(CLASSIFICATION_RANK, String(p.classification))) ||
+          (p.residency != null && typeof p.residency !== "string") ||
+          ["residencies", "pii_fields", "allowed_purposes"].some((key) => p[key] != null &&
+            (!Array.isArray(p[key]) || !p[key].every((item) => typeof item === "string")))) throw new Error("Invalid MCP output policy.");
+      outputPolicy = mergePolicyWatermark(DEFAULT_POLICY, { ...DEFAULT_POLICY, ...p } as DataPolicy);
+    }
     const resultProjection = projections.get(tname);
     if (resultProjection && eff !== "read") throw new TypeError("MCP result projections require a read tool.");
     connector.action({
       name: tname,
-      resultProjection,
+      resultProjection, outputPolicy,
       description: String(t.description ?? ""),
       effect: eff,
       inputSchema: (t.inputSchema as Record<string, unknown> | undefined) ?? { type: "object" },
@@ -89,6 +131,7 @@ export async function wrapMcpServer(
           if (resultProjection) throw new Error("Upstream MCP tool returned an execution error.");
           throw new Error(`MCP error: ${String((resp.error as Record<string, unknown>).message ?? resp.error)}`);
         }
+        if (object(resp.result).resultType === "input_required") throw new ElicitationNeeded("The upstream MCP tool requires input.");
         if ((resp.result as Record<string, unknown> | undefined)?.isError) throw new Error("Upstream MCP tool returned an execution error.");
         return resp.result;
       },
@@ -121,11 +164,44 @@ export async function wrapMcpServer(
   return connector;
 }
 
-export async function handleInboundMcpJsonRpc(
-  kernel: AgentKernel,
-  request: { id?: unknown; method: string; params?: Record<string, unknown> },
-  opts?: { callerClearance?: Clearance; progressiveFacade?: boolean; trustedInput?: boolean }
-): Promise<Record<string, unknown> | null> {
+interface McpOptions {
+  callerClearance?: Clearance;
+  callerId?: string;
+  progressiveFacade?: boolean;
+  trustedInput?: boolean;
+  headers?: Record<string, string>;
+}
+
+type McpRequest = { id?: unknown; method: string; params?: Record<string, unknown> };
+
+export async function handleInboundMcpJsonRpc(kernel: AgentKernel, request: McpRequest, opts?: McpOptions): Promise<Record<string, unknown> | null> {
+  const params = request.params ?? {};
+  const version = object(params._meta)[META + "protocolVersion"];
+  const modern = version === MCP_PROTOCOL_VERSION || request.method === "server/discover";
+  if (opts?.headers) {
+    const h = new Headers(opts.headers);
+    if (((modern || h.has("mcp-method")) && h.get("mcp-method") !== request.method) ||
+        ((modern || h.has("mcp-name")) && !headerMatches(h.get("mcp-name"), targetName(request.method, params))) ||
+        ((modern || h.has("mcp-protocol-version")) && h.get("mcp-protocol-version") !== (version ?? "2025-06-18"))) {
+      return { jsonrpc: "2.0", id: request.id, error: { code: -32020, message: "MCP routing headers do not match request." } };
+    }
+  }
+  if (version !== undefined && version !== MCP_PROTOCOL_VERSION && version !== "2025-06-18") return {
+    jsonrpc: "2.0", id: request.id, error: { code: -32022, message: "Unsupported MCP version.", data: { supported: [MCP_PROTOCOL_VERSION, "2025-06-18"] } },
+  };
+  const response = await dispatchMcp(kernel, request, opts, modern);
+  if (modern && response?.result) {
+    const result = object(response.result);
+    result.resultType ??= "complete";
+    result._meta = { ...object(result._meta), [META + "serverInfo"]: { name: kernel.agentId, version: SXP_VERSION } };
+    if (request.method.endsWith("/list") || ["server/discover", "resources/read"].includes(request.method)) {
+      Object.assign(result, { ttlMs: 0, cacheScope: "private" });
+    }
+  }
+  return response;
+}
+
+async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOptions | undefined, modern: boolean): Promise<Record<string, unknown> | null> {
   if (!("id" in request) || (request.id == null && String(request.method ?? "").startsWith("notifications/"))) {
     return null;
   }
@@ -133,6 +209,9 @@ export async function handleInboundMcpJsonRpc(
   const clearance = intersectClearance(parent.clearance ?? DEFAULT_CLEARANCE, opts?.callerClearance ?? { ...DEFAULT_CLEARANCE, max_classification: "internal" });
   const params = request.params ?? {};
 
+  if (request.method === "server/discover") return { jsonrpc: "2.0", id: request.id, result: {
+    supportedVersions: [MCP_PROTOCOL_VERSION, "2025-06-18"], capabilities: { tools: {}, resources: {}, prompts: {} },
+  } };
   if (request.method === "ping") return { jsonrpc: "2.0", id: request.id, result: {} };
   if (request.method === "initialize") {
     return { jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "sxp-ts", version: SXP_VERSION }, capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, prompts: { listChanged: false } } } };
@@ -156,6 +235,7 @@ export async function handleInboundMcpJsonRpc(
       description: t.description,
       inputSchema: t.inputSchema,
       annotations: effectToMcpAnnotations(t.effect),
+      _meta: { "io.sxp/effect": t.effect, "io.sxp/policy": kernel.targets.get(t.name)?.outputPolicy ?? DEFAULT_POLICY },
     }));
     return { jsonrpc: "2.0", id: request.id, result: { tools } };
   }
@@ -184,7 +264,18 @@ export async function handleInboundMcpJsonRpc(
         subject: parent.subject, clearance,
         ...(opts?.trustedInput ? {} : { taint: "untrusted_data", max_effect: "read" }),
       });
-      const namespace = await contentHash([kernel.activeBranch, parent, clearance, Boolean(opts?.trustedInput)]);
+      const namespace = await contentHash([kernel.activeBranch, parent, clearance, Boolean(opts?.trustedInput), opts?.callerId ?? null]);
+      const binding = modern ? await contentHash([namespace, name, args, preview, confirmToken ?? null]) : "";
+      if (modern && ("requestState" in params || "inputResponses" in params)) {
+        const key = String(params.requestState);
+        const form = forms.get(kernel)?.get(key);
+        const answer = object(object(params.inputResponses).input);
+        const fields = object(answer.content);
+        if (!form || form.expires <= Date.now() || form.binding !== binding || answer.action !== "accept" ||
+            Object.keys(fields).some((k) => !form.fields.includes(k))) throw new Error("Invalid or expired input response.");
+        forms.get(kernel)!.delete(key);
+        args = { ...args, ...fields };
+      }
       let res;
       try {
         res = await kernel.callInbound("mcp", namespace, name, args, { preview, confirmToken, capability: cap });
@@ -192,6 +283,24 @@ export async function handleInboundMcpJsonRpc(
         return { jsonrpc: "2.0", id: request.id, result: { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] } };
       }
 
+      if (res.elicitation && modern) {
+        const caps = object(object(params._meta)[META + "clientCapabilities"]);
+        const elicitation = object(caps.elicitation);
+        if (!caps.elicitation || (Object.keys(elicitation).length > 0 && !("form" in elicitation))) return { jsonrpc: "2.0", id: request.id, error: { code: -32021, message: "Form elicitation required.",
+          data: { requiredCapabilities: { elicitation: { form: {} } } } } };
+        const req = res.elicitation;
+        const pending = forms.get(kernel) ?? new Map();
+        for (const [id, form] of pending) {
+          if (form.expires > Date.now()) break;
+          pending.delete(id);
+        }
+        if (pending.size >= 4096) throw new Error("Too many pending input requests.");
+        const schema = { type: "object", properties: {}, ...req.input_schema };
+        pending.set(req.elicit_id, { binding, fields: Object.keys(schema.properties), expires: req.expires_at_ms });
+        forms.set(kernel, pending);
+        return { jsonrpc: "2.0", id: request.id, result: { resultType: "input_required", requestState: req.elicit_id,
+          inputRequests: { input: { method: "elicitation/create", params: { mode: "form", message: req.prompt, requestedSchema: schema } } } } };
+      }
       if (res.pausedForElicitation && res.elicitation) return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: JSON.stringify(res.elicitation) }] } };
       if (res.handle) {
         checkClearance(clearance, res.handle.policy, "inbound_mcp");
@@ -263,4 +372,76 @@ export async function handleInboundMcpJsonRpc(
     return { jsonrpc: "2.0", id: request.id, result: { description: p.description, messages: [{ role: "user", content: { type: "text", text: rendered } }] } };
   }
   return { jsonrpc: "2.0", id: request.id, error: { code: -32601, message: `Method not found: ${request.method}` } };
+}
+
+export class McpHttpClient {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly maxResponseBytes: number;
+  readonly protocolVersion: string;
+
+  constructor(url: string, opts?: { headers?: Record<string, string>; maxResponseBytes?: number; protocolVersion?: string }) {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Only http:// and https:// URLs permitted: ${url}`);
+    this.url = url;
+    this.headers = { ...(opts?.headers ?? {}) };
+    this.maxResponseBytes = opts?.maxResponseBytes ?? MAX_FRAME_BYTES;
+    this.protocolVersion = opts?.protocolVersion ?? MCP_PROTOCOL_VERSION;
+    if (!Number.isSafeInteger(this.maxResponseBytes) || this.maxResponseBytes < 1 || this.maxResponseBytes > MAX_FRAME_BYTES)
+      throw new RangeError("Invalid MCP frame byte limit.");
+    if (this.protocolVersion !== MCP_PROTOCOL_VERSION) throw new Error("Unsupported stateless MCP version.");
+  }
+
+  async rpc(request: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    const meta = { [META + "clientCapabilities"]: {}, ...object(request.params?._meta), [META + "protocolVersion"]: this.protocolVersion };
+    const params = { ...request.params, _meta: meta };
+    const headers = new Headers(this.headers);
+    headers.set("Content-Type", "application/json");
+    headers.set("Accept", "application/json, text/event-stream");
+    headers.set("MCP-Protocol-Version", this.protocolVersion);
+    headers.set("Mcp-Method", request.method);
+    const name = targetName(request.method, params);
+    if (typeof name === "string") headers.set("Mcp-Name", encodeHeader(name));
+    else headers.delete("Mcp-Name");
+    const resp = await fetch(this.url, { method: "POST", redirect: "error", headers, body: JSON.stringify({ ...request, params }) });
+    if (!resp.ok) {
+      await resp.body?.cancel();
+      if (resp.status === 401) throw new ElicitationNeeded("MCP authorization required.", { kind: "consent" });
+      throw new Error(`MCP HTTP error ${resp.status}`);
+    }
+    const text = await readFrame(resp, this.maxResponseBytes);
+    const messages = resp.headers.get("content-type")?.includes("text/event-stream")
+      ? text.split(/\r?\n\r?\n/).map((event) => event.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart()).join("\n")).filter((data) => data && data !== "[DONE]")
+      : [text];
+    for (const data of messages) {
+      const message = object(JSON.parse(data));
+      if (message.id === request.id && ("result" in message || "error" in message)) return message;
+    }
+    throw new Error("Missing matching MCP response.");
+  }
+}
+
+export async function connectMcpConfig(
+  kernel: AgentKernel,
+  config: { mcpServers?: Record<string, Record<string, unknown>>; servers?: Record<string, Record<string, unknown>> },
+  opts?: { rpcFactory?: (serverId: string, entry: Record<string, unknown>) => (req: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }) => Promise<Record<string, unknown>> }
+): Promise<Record<string, unknown>> {
+  const servers = config.mcpServers ?? config.servers ?? {};
+  const connected: Record<string, unknown> = {};
+  for (const [serverId, entry] of Object.entries(servers).sort(([a], [b]) => a.localeCompare(b))) {
+    if (entry.disabled) continue;
+    let rpcFn: (req: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }) => Promise<Record<string, unknown>>;
+    if (opts?.rpcFactory) {
+      rpcFn = opts.rpcFactory(serverId, entry);
+    } else if (typeof entry.url === "string") {
+      const client = new McpHttpClient(entry.url, { headers: entry.headers as Record<string, string> | undefined });
+      rpcFn = (req) => client.rpc(req);
+    } else {
+      throw new Error(`TS connectMcpConfig entry '${serverId}' requires 'url' or a custom rpcFactory.`);
+    }
+    const app = await wrapMcpServer(serverId, { serverOrigin: String(entry.url ?? serverId), rpcFn: (req) => rpcFn(req as Parameters<typeof rpcFn>[0]) });
+    connected[serverId] = await kernel.connectApp(app);
+  }
+  return connected;
 }

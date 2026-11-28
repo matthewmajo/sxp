@@ -41,7 +41,7 @@ def build_host_config(
     if max_effect != EffectClass.READ:
         args.extend(["--max-effect", max_effect.value])
     entry: Dict[str, Any] = {"command": python_bin, "args": args}
-    if host == "vscode-legacy":
+    if host in ("vscode", "vscode-legacy"):
         return {"servers": {server_name: {"type": "stdio", **entry}}}
     return {"mcpServers": {server_name: entry}}
 

@@ -9,7 +9,8 @@ import re
 import secrets
 import unicodedata
 import urllib.parse
-from typing import Any, Dict, Iterable, List, Optional, Set
+from copy import deepcopy
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 from .canonical import canonical_bytes
 from .privacy import DEFAULT_CLEARANCE, Clearance, _intersect_grants
 from .types import (
@@ -66,10 +67,20 @@ class Capability:
         self.signature = f"hmac-sha256:{sig}"
         return self.signature
 
-    def verify(self, secret: bytes) -> bool:
-        if not self.signature or not self.signature.startswith("hmac-sha256:"):
+    def verify(
+        self,
+        secret: Optional[bytes] = None,
+        *,
+        verifier: Optional[Callable[[bytes, str], bool]] = None,
+    ) -> bool:
+        if not self.signature:
             return False
-        expected = hmac.new(secret, canonical_bytes(self.canonical_payload()), hashlib.sha256).hexdigest()
+        payload_bytes = canonical_bytes(self.canonical_payload())
+        if verifier is not None:
+            return bool(verifier(payload_bytes, self.signature))
+        if secret is None or not self.signature.startswith("hmac-sha256:"):
+            return False
+        expected = hmac.new(secret, payload_bytes, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, self.signature.split(":", 1)[1])
 
     def attenuate(
@@ -245,6 +256,7 @@ class _VaultEntry:
     secret_payload: Any
     granted_scopes: Set[str]
     expires_at_ms: Optional[int] = None
+    refresher: Optional[Callable[[], Any]] = None
     revoked: bool = False
 
 
@@ -263,6 +275,7 @@ class CredentialVault:
         secret_payload: Any,
         granted_scopes: Iterable[str],
         expires_at_ms: Optional[int] = None,
+        refresher: Optional[Callable[[], Any]] = None,
     ) -> str:
         self._entries[credential_ref] = _VaultEntry(
             credential_ref=credential_ref,
@@ -270,6 +283,7 @@ class CredentialVault:
             secret_payload=secret_payload,
             granted_scopes=set(granted_scopes),
             expires_at_ms=expires_at_ms,
+            refresher=refresher,
         )
         return credential_ref
 
@@ -304,8 +318,6 @@ class CredentialVault:
             raise CapabilityEscalationError(f"Credential '{cap.credential_ref}' is missing or revoked.")
         if entry.app_id != app_id and entry.app_id != "*":
             raise CapabilityEscalationError(f"Credential '{cap.credential_ref}' is bound to '{entry.app_id}', not '{app_id}'.")
-        if entry.expires_at_ms is not None and (now_ms() if current_ms is None else current_ms) > entry.expires_at_ms:
-            raise CapabilityEscalationError(f"Credential '{cap.credential_ref}' has expired.")
         if "*" not in cap.credential_scopes and not req_set.issubset(cap.credential_scopes):
             raise CapabilityEscalationError(
                 f"Capability credential_scopes {sorted(cap.credential_scopes)} missing {sorted(req_set - cap.credential_scopes)}."
@@ -314,30 +326,49 @@ class CredentialVault:
             raise CapabilityEscalationError(
                 f"Vault credential lacks required scopes {sorted(req_set - entry.granted_scopes)}."
             )
+        t = now_ms() if current_ms is None else current_ms
+        if entry.expires_at_ms is not None and t > entry.expires_at_ms:
+            if entry.refresher is not None:
+                refreshed = entry.refresher()
+                if isinstance(refreshed, tuple) and len(refreshed) == 2:
+                    entry.secret_payload, entry.expires_at_ms = refreshed
+                else:
+                    entry.secret_payload, entry.expires_at_ms = refreshed, None
+            if entry.refresher is None or (entry.expires_at_ms is not None and t > entry.expires_at_ms):
+                raise CapabilityEscalationError(f"Credential '{cap.credential_ref}' has expired.")
         return entry.secret_payload
 
-    def active_secret_strings(self) -> List[str]:
-        out: List[str] = []
-        for entry in self._entries.values():
-            if not entry.revoked and isinstance(entry.secret_payload, str) and len(entry.secret_payload) >= 6:
-                out.append(entry.secret_payload)
-        return out
+    @staticmethod
+    def _extract_secret_strings(payload: Any) -> List[str]:
+        if isinstance(payload, str):
+            return [payload] if payload else []
+        if isinstance(payload, dict):
+            out: List[str] = []
+            for v in payload.values():
+                out.extend(CredentialVault._extract_secret_strings(v))
+            return out
+        if isinstance(payload, (list, tuple)):
+            out = []
+            for v in payload:
+                out.extend(CredentialVault._extract_secret_strings(v))
+            return out
+        return []
 
-    def scrub_secrets(self, value: Any, secrets_list: Optional[List[str]] = None) -> Any:
-        """Prevent reflected/echoed secrets from entering HandleStore, L0, or LLM prompts."""
-        slist = self.active_secret_strings() if secrets_list is None else secrets_list
+    def scrub_secrets(self, value: Any, secret_payload: Any = None, *, secrets_list: Optional[List[str]] = None) -> Any:
+        """Scrub ONLY the specific credential resolved for this call (no cross-app secret oracle!)."""
+        slist = secrets_list if secrets_list is not None else self._extract_secret_strings(secret_payload)
         if not slist:
             return value
         if isinstance(value, str):
             out = value
-            for s in slist:
+            for s in sorted(set(slist), key=len, reverse=True):
                 if s in out:
                     out = out.replace(s, "[REDACTED_SECRET]")
             return out
-        if isinstance(value, list):
-            return [self.scrub_secrets(v, slist) for v in value]
+        if isinstance(value, (list, tuple)):
+            return [self.scrub_secrets(v, secrets_list=slist) for v in value]
         if isinstance(value, dict):
-            return {k: self.scrub_secrets(v, slist) for k, v in value.items()}
+            return {self.scrub_secrets(k, secrets_list=slist): self.scrub_secrets(v, secrets_list=slist) for k, v in value.items()}
         return value
 
 
@@ -415,10 +446,11 @@ def _canonicalize_for_domain_check(obj: Any) -> str:
 @dataclass(slots=True)
 class HardRail:
     id: str
-    kind: str  # "max_numeric_arg" | "require_preview" | "require_human_approval" | "block_tainted_egress" | "deny_domains"
+    kind: str  # "max_numeric_arg" | "require_preview" | "require_human_approval" | "block_tainted_egress" | "deny_domains" | "custom"
     description: str
     params: Dict[str, Any] = field(default_factory=dict)
     signature: Optional[str] = None
+    validator: Optional[Callable[[str, Dict[str, Any], EffectClass], Optional[str]]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {"id": self.id, "kind": self.kind, "description": self.description, "params": self.params, "signature": self.signature}
@@ -437,12 +469,32 @@ class HardRail:
         return hmac.compare_digest(expected, self.signature.split(":", 1)[1])
 
     @classmethod
-    def max_spend(cls, limit: float, field_name: str = "amount", *, cumulative: bool = True, allow_negative: bool = False) -> "HardRail":
+    def max_spend(
+        cls,
+        limit: float,
+        field_name: str = "amount",
+        *,
+        cumulative: bool = True,
+        allow_negative: bool = False,
+        min_effect: EffectClass = EffectClass.IDEMPOTENT,
+        window_ms: Optional[int] = None,
+    ) -> "HardRail":
+        if not math.isfinite(limit) or limit < 0 or (window_ms is not None and (type(window_ms) is not int or window_ms <= 0)):
+            raise ValueError("Expected a finite nonnegative limit and a positive window.")
+        params: Dict[str, Any] = {
+            "field": field_name,
+            "max": float(limit),
+            "cumulative": bool(cumulative),
+            "allow_negative": bool(allow_negative),
+            "min_effect_rank": min_effect.rank,
+        }
+        if window_ms is not None:
+            params["window_ms"] = int(window_ms)
         return cls(
             id=f"max_{field_name}_{limit}",
             kind="max_numeric_arg",
             description=f"Never commit {field_name} above {limit}" + (" (cumulative)." if cumulative else "."),
-            params={"field": field_name, "max": float(limit), "cumulative": bool(cumulative), "allow_negative": bool(allow_negative)},
+            params=params,
         )
 
     @classmethod
@@ -464,12 +516,17 @@ class HardRail:
         )
 
     @classmethod
-    def block_tainted_egress(cls) -> "HardRail":
+    def block_tainted_egress(cls, *, allow_human_approved: bool = False) -> "HardRail":
+        desc = (
+            "Tainted branches require explicit human approval on a PreviewLease before mutating or external egress calls."
+            if allow_human_approved
+            else "Tainted branches may not perform mutating or external egress calls."
+        )
         return cls(
             id="block_tainted_egress",
             kind="block_tainted_egress",
-            description="Tainted branches may not perform mutating or external egress calls.",
-            params={},
+            description=desc,
+            params={"allow_human_approved": bool(allow_human_approved)},
         )
 
     @classmethod
@@ -482,6 +539,27 @@ class HardRail:
             params={"domains": dlist},
         )
 
+    @classmethod
+    def custom(
+        cls,
+        rail_id: str,
+        description: str,
+        check_fn: Callable[[str, Dict[str, Any], EffectClass], Optional[str]],
+    ) -> "HardRail":
+        """1-function pluggable rail hook (for OPA, Cedar, or custom domain policies).
+
+        `check_fn(action, args, effect)` returns `None` to allow or an error message string to block.
+        """
+        return cls(id=rail_id, kind="custom", description=description, params={}, validator=check_fn)
+
+
+def rail_state_key(rail: HardRail, current_ms: Optional[int] = None) -> tuple[str, Optional[int]]:
+    win = rail.params.get("window_ms")
+    if isinstance(win, int) and win > 0:
+        t = now_ms() if current_ms is None else current_ms
+        return f"rail:{rail.id}:{t // win}", win * 2
+    return f"rail:{rail.id}", None
+
 
 def evaluate_hard_rails(
     rails: List[HardRail],
@@ -492,11 +570,18 @@ def evaluate_hard_rails(
     branch_tainted: bool,
     is_preview: bool,
     has_confirm_token: bool,
+    human_approved: bool = False,
     is_external_egress: bool = False,
     cumulative_totals: Optional[Dict[str, float]] = None,
-) -> Dict[str, float]:
-    """Evaluate immutable Hard Rails. Returns per-rail numeric increments to commit upon success."""
-    pending_increments: Dict[str, float] = {}
+    state_store: Optional[Any] = None,
+    current_ms: Optional[int] = None,
+) -> Dict[str, tuple[str, float, float, Optional[int]]]:
+    """Evaluate immutable Hard Rails.
+
+    Returns `{rail_id: (state_key, increment, limit, ttl_ms)}` for atomic pre-execution
+    reservation on `StateStore` (eliminates concurrent TOCTOU spend races).
+    """
+    pending_reservations: Dict[str, tuple[str, float, float, Optional[int]]] = {}
     domain_names: Optional[Set[str]] = None
     for rail in rails:
         k = rail.kind
@@ -509,13 +594,19 @@ def evaluate_hard_rails(
                     f"Call {action}(..., preview=true) first to get a confirm_token, then commit.",
                 )
         elif k == "block_tainted_egress":
+            allow_human = bool(rail.params.get("allow_human_approved", False))
             if branch_tainted and (effect.is_mutating or is_external_egress) and not is_preview:
-                raise HardRailViolationError(
-                    rail.id,
-                    f"Branch is tainted by untrusted data; '{action}' blocked.",
-                    "Extract safe fields via Reducer.extract() or Reducer.extract_spans() first.",
-                )
+                if not (allow_human and has_confirm_token and human_approved):
+                    hint = (
+                        "Run preview=true and obtain explicit human approval before committing."
+                        if allow_human
+                        else "Extract safe fields via Reducer.extract() or Reducer.extract_spans() first."
+                    )
+                    raise HardRailViolationError(rail.id, f"Branch is tainted by untrusted data; '{action}' blocked.", hint)
         elif k == "max_numeric_arg":
+            min_rank = int(rail.params.get("min_effect_rank", EffectClass.IDEMPOTENT.rank))
+            if effect.rank < min_rank:
+                continue
             fname = rail.params.get("field", "amount")
             limit = float(rail.params["max"])
             allow_neg = bool(rail.params.get("allow_negative", False))
@@ -534,15 +625,18 @@ def evaluate_hard_rails(
                             f"Reduce '{fname}' to <= {limit} or request human approval.",
                         )
                     call_sum += max(0.0, val)
-                prior = (cumulative_totals or {}).get(rail.id, 0.0) if cumulative else 0.0
-                if cumulative and (prior + call_sum) > limit:
+                skey, ttl = rail_state_key(rail, current_ms=current_ms)
+                prior = (cumulative_totals or {}).get(skey, 0.0) if cumulative else 0.0
+                if cumulative and state_store is not None and is_preview:
+                    prior = state_store.get(skey) or 0.0
+                if (prior + call_sum) > limit:
                     raise HardRailViolationError(
                         rail.id,
                         f"Cumulative '{fname}' ({prior + call_sum:.2f}) exceeds hard limit {limit}.",
                         "Cannot split spend across multiple calls to bypass hard limit.",
                     )
                 if cumulative and not is_preview:
-                    pending_increments[rail.id] = call_sum
+                    pending_reservations[rail.id] = (skey, call_sum, limit, ttl)
         elif k == "deny_domains":
             denied = rail.params.get("domains", [])
             if denied:
@@ -552,4 +646,10 @@ def evaluate_hard_rails(
                     norm_dom = _normalize_domain_name(dom)
                     if norm_dom and any(name == norm_dom or name.endswith(f".{norm_dom}") for name in domain_names):
                         raise HardRailViolationError(rail.id, f"Blocked reference to denied domain '{dom}'.")
-    return pending_increments
+        elif k == "custom":
+            if rail.validator is None:
+                raise HardRailViolationError(rail.id, "Custom rail has no host validator.")
+            reason = rail.validator(action, deepcopy(args), effect)
+            if reason:
+                raise HardRailViolationError(rail.id, str(reason))
+    return pending_reservations

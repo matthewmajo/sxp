@@ -94,7 +94,7 @@ For native HTTP, the v1 reference handlers return an error object of the form `{
 
 ### 5.2 Confidentiality (`DataPolicy`, `Clearance`)
 - Classifications: `public (0) < internal (1) < confidential (2) < restricted (3)`.
-- Reading or merging data raises the branch watermark monotonically (`merge_watermark`); conflicting residencies or disjoint `allowed_purposes` produce fail-closed conflict markers (`conflict:...`, `__purpose_conflict__`).
+- Reading or merging data raises the branch watermark monotonically (`merge_watermark`); the receiver must cover the union of all source residencies. Multiple regions retain a legacy `conflict:...` marker alongside the explicit region set. Disjoint purposes block egress.
 - For a default SDK kernel, the initial capability is read-only and its clearance is internal. The default rails require preview before a write and human approval for an irreversible action.
 - Both outbound sinks (`sink_clearance`) and the LLM context projection (`substrate_clearance`) **MUST** gate access pre-flight.
 - Storage **MUST** recursively replace values at declared `pii_fields` keys with `[PII_REDACTED]` before retention or projection.
@@ -102,7 +102,7 @@ For native HTTP, the v1 reference handlers return an error object of the form `{
 
 ### 5.3 Hard Rails Anti-Evasion & Concurrency
 - **`max_numeric_arg`:** Evaluators **MUST** recursively inspect nested dicts/lists, normalize field keys via `NFKC` + lowercase, reject booleans, non-finite floats (`NaN`, `Inf`), and disallowed negatives, coerce formatted numeric strings (`"$99,999"`), and enforce cumulative totals across calls, internal child agents, and System 2 escalations.
-- **Async Reservation:** Kernels **MUST** optimistically reserve cumulative rail increments **before** awaiting async tool handlers and refund them on `ElicitationNeeded` or exception, preventing concurrent double-spend races.
+- **Async Reservation:** Spend rails apply to mutating effects by default. Kernels **MUST** atomically reserve cumulative rail increments **before** awaiting async tool handlers and refund them on `ElicitationNeeded` or exception, preventing concurrent double-spend races. Successful compensation refunds its reservation. An irreversible action that has already returned retains its charge.
 - **`deny_domains`:** Evaluators **MUST** iteratively URL-decode (`unquote` / `decodeURIComponent`), apply `NFKC` normalization, strip ASCII control/whitespace (`[\x00-\x1f\x7f]`) and zero-width characters (`\u200b-\u200f\u202a-\u202e\ufeff`), normalize internationalized hostnames, and compare complete domain labels case-insensitively. A denied name covers that name and its subdomains.
 
 ### 5.4 Unified Deterministic Boundary `Reducer`
@@ -111,6 +111,10 @@ For native HTTP, the v1 reference handlers return an error object of the form `{
 - `.redact(raw, policy)`: drops `pii_fields` / `drop_fields`, masks `mask_fields`, and scrubs regex PII patterns.
 - `.attest(raw, predicate_name, fn)`: emits zero-exposure boolean predicate attestation bound to `commitment_hash`.
 - **Portable `ResultProjection` & Cross-Context Handoffs:** Compiled version-1 policies validated against [result-projection.schema.json](schema/result-projection.schema.json) allowlist required typed fields (`bool`, bounded `int`, `enum`, bounded ASCII `identifier`) over optional `source` keys on read-only tools before storage, rejecting malformed or incomplete outputs with `RESULT_PROJECTION_REJECTED` without echoing values. Tools may set `preview_requires_effect` / `previewRequiresEffect` when even preview snapshots need full effect authority. `project_handoff` / `projectHandoff` projects one policy-bearing reference into a receiving kernel while preserving source policy, provenance, and expiry, enforcing receiver clearance pre-flight, and recording `handoff.project` / `handoff.receive` / `handoff.blocked` audit events.
+
+Runtime v1.1.1 preserves source taint on projected reads by default. Only the host can opt into declassification of validated fields. A host may also enable human-ratified egress on a tainted branch. The grant applies to one approved lease within the original capability. The branch stays tainted. Branch switching is a host operation and requires a matching model context.
+
+Local short handles identify individual puts. Both SDKs retain up to 256 aliases per identical policy-addressed record. Eviction or purge removes all aliases for the record. Applications storing references beyond the current interaction should retain the full reference ID.
 
 ---
 
@@ -126,7 +130,8 @@ Kernels maintain a sequential hash-chained ledger (`export_audit_log()`, `verify
 
 ## 7. Reference Bridge Coverage
 
-- **MCP (`2025-06-18`):**
+- **MCP (`2026-07-28` and legacy `2025-06-18`):**
+  - July requests use per-request metadata, `server/discover`, and bounded frames. The host supplies the authenticated caller ID. Form responses resume the same caller, tool, and argument set. Hosts grant human approval through the local kernel API.
   - `connect_mcp_config()` imports `.mcp.json` / `.cursor/mcp.json` / `claude_desktop_config.json` with `${VAR:-default}` expansion.
   - `ToolAnnotations` map deterministically: `readOnlyHint: true -> read`, `destructiveHint: true -> irreversible`, `idempotentHint: true -> idempotent`, `readOnlyHint: false -> unverified_write`.
   - Inbound JSON-RPC enforces pre-execution `caller_clearance`, isolates each inbound call in its own branch, defaults to untrusted input, handles notifications (`notifications/*` / omitted `id`) with no response frame, and offers a 2-tool `progressive_facade` (`sxp_inspect`, `sxp_call`).

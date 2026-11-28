@@ -203,7 +203,7 @@ function limitBytes(maxBytes: number): TransformStream<Uint8Array<ArrayBuffer>, 
   });
 }
 
-async function readFrame(message: FetchLikeRequest, limit: number, decompressRequest = false): Promise<string> {
+export async function readFrame(message: FetchLikeRequest, limit: number, decompressRequest = false): Promise<string> {
   const { body, headers } = message;
   if (!body) throw new SXPError("INVALID_FRAME", "A streaming body is required.");
   if (Number(headers.get("content-length")) > limit) {

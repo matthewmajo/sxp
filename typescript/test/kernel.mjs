@@ -12,12 +12,16 @@ import {
   ReplayGuard,
   signEnvelope,
   SXPError,
+  SXP_VERSION,
+  HardRail,
   createSxpFetchHandler,
   SxpHttpClient,
   verifyEnvelope,
 } from "../dist/index.js";
 import {
   A2ABridge,
+  MCP_PROTOCOL_VERSION,
+  McpHttpClient,
   AGUIBridge,
   buildAgUiEvent,
   effectToMcpAnnotations,
@@ -44,7 +48,7 @@ function capability(maxEffect, clearance = "internal") {
 
 {
   const projectionKernel = new AgentKernel({ capability: capability("unverified_write") });
-  const resultProjection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } });
+  const resultProjection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } }, { declassify: true });
   projectionKernel.registerTool({
     name: "read", untrusted: true, resultProjection, outputPolicy: { classification: "internal" },
     fn: async () => ({ id: "T-42", notes: "Private notes" }),
@@ -90,7 +94,7 @@ function capability(maxEffect, clearance = "internal") {
       stateSnapshot: (args) => { snapshots += 1; return args; },
       fn: (args) => { writes.push(args); return { ok: true }; },
     });
-  const projection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } });
+  const projection = new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } }, { declassify: true });
   await assert.rejects(() => host.attach([app], { resultProjections: { "local.typo": projection } }), /being attached/);
   assert.deepEqual(host.coverage(["local.read"]), { "local.read": false });
   await host.attach([app], { resultProjections: { "local.read": projection } });
@@ -588,7 +592,7 @@ function capability(maxEffect, clearance = "internal") {
   const intClearance = { max_classification: "internal", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const pubClearance = { max_classification: "public", allowed_residencies: ["*"], allowed_purposes: ["*"] };
   const initResp = await handleInboundMcpJsonRpc(k, { id: 1, method: "initialize" });
-  assert.equal(initResp.result.serverInfo.version, "1.0.0");
+  assert.equal(initResp.result.serverInfo.version, SXP_VERSION);
   assert.equal(await handleInboundMcpJsonRpc(k, { method: "notifications/initialized" }), null);
 
   const listResp = await handleInboundMcpJsonRpc(
@@ -627,7 +631,7 @@ function capability(maxEffect, clearance = "internal") {
 
   // A2A / AG-UI / Provider smoke checks
   const card = generateA2AAgentCard(k, "https://example.org", intClearance);
-  assert.equal(card.version, "1.0.0");
+  assert.equal(card.version, SXP_VERSION);
   assert.ok(card.skills.some((s) => s.name === "docs.ping"));
   assert.ok(!card.skills.some((s) => s.name === "vault.restricted"));
   assert.equal(generateA2AAgentCard(k, "https://example.org", pubClearance).skills.length, 0);
@@ -1067,4 +1071,127 @@ function capability(maxEffect, clearance = "internal") {
   assert.deepEqual(calls, ["lookup"]);
 }
 
-console.log("All SXP v1.0.0 TypeScript runtime & security tests passed in Node.js.");
+// A blob is policy-addressed. Each put gets its own label, projection, and local alias.
+{
+  const store = new HandleStore({ maxItems: 1 });
+  const first = await store.put({ n: 1 }, { label: "first", l1Override: { source: "first" } });
+  const second = await store.put({ n: 1 }, { label: "second", l1Override: { source: "second" } });
+  assert.notEqual(first.short_id, second.short_id);
+  assert.equal(first.ref_id, second.ref_id);
+  assert.equal(store.getHandle(first.short_id).label, "first");
+  assert.equal(store.inspect(first.short_id).data.source, "first");
+  assert.equal(store.inspect(second.short_id).data.source, "second");
+  const guarded = await store.put({ n: 1 }, { taint: "untrusted_data", policy: { classification: "restricted", ephemeral: true } });
+  assert.notEqual(first.ref_id, guarded.ref_id);
+  assert.equal(store.getHandle(first.short_id), undefined);
+  assert.equal(store.getHandle(second.short_id), undefined);
+  assert.equal(store.purge(guarded.short_id), true);
+  assert.equal(store.getHandle(guarded.ref_id), undefined);
+}
+
+// Disclosures accumulate. The global sink explicitly covers both sources.
+{
+  const k = new AgentKernel();
+  for (const region of ["eu", "us"]) {
+    k.registerTool({ name: region, outputPolicy: { classification: "internal", residency: region }, fn: () => 1 });
+    await k.call(region, {});
+  }
+  for (const [name, regions] of [["both", ["eu", "us"]], ["one", ["eu"]]]) {
+    k.registerTool({ name, externalEgress: true,
+      sinkClearance: { max_classification: "internal", allowed_residencies: regions, allowed_purposes: ["*"] }, fn: () => 1 });
+  }
+  await k.call("both", {});
+  await assert.rejects(k.call("one", {}), (e) => e.code === "PRIVACY_VIOLATION");
+}
+
+{
+  const k = new AgentKernel({ capability: capability("soft_hold"), rails: [
+    { id: "cap", kind: "max_numeric_arg", description: "Four units total", params: { max: 4 } },
+    HardRail.custom("stage", "Allow staging only", (_target, args) => args.stage === "prod" ? "Denied" : null),
+  ] });
+  const held = [];
+  k.registerTool({ name: "lookup", fn: () => 1 });
+  k.registerTool({ name: "hold", effect: "soft_hold", fn: async ({ amount }) => {
+    await Promise.resolve();
+    held.push(amount);
+    return amount;
+  }, undoFactory: () => () => held.pop() });
+  await k.call("lookup", { amount: 100 });
+  const concurrent = await Promise.allSettled([k.call("hold", { amount: 3 }), k.call("hold", { amount: 3 })]);
+  assert.equal(concurrent.filter((r) => r.status === "fulfilled").length, 1);
+  assert.deepEqual(held, [3]);
+  await assert.rejects(k.call("hold", { amount: 1, stage: "prod" }), (e) => e.code === "HARD_RAIL:stage");
+  assert.equal(k.rollbackAllLifo().length, 1);
+  assert.deepEqual(held, []);
+  k.registerTool({ name: "failure", effect: "soft_hold", fn: () => { throw new Error("fixture failure"); } });
+  k.registerTool({ name: "form", effect: "soft_hold", fn: () => { throw new ElicitationNeeded("Input"); } });
+  await assert.rejects(k.call("failure", { amount: 4 }), /fixture failure/);
+  assert.ok((await k.call("form", { amount: 4 })).pausedForElicitation);
+  await k.call("hold", { amount: 4 });
+  assert.deepEqual(held, [4]);
+}
+
+{
+  const k = new AgentKernel({ capability: capability("soft_hold"), rails: [HardRail.blockTaintedEgress({ allowHumanApproved: true })] });
+  k.registerTool({ name: "read", untrusted: true, resultProjection: new ResultProjection({ version: 1, fields: { id: { kind: "identifier" } } }),
+    fn: () => ({ id: "A1", private: "private" }) });
+  const writes = [];
+  k.registerTool({ name: "save", effect: "soft_hold", fn: ({ id }) => { writes.push(id); return id; } });
+  k.branch("fork", "reader");
+  const result = await k.call("read", {});
+  assert.equal(result.handle.taint, "untrusted_data");
+  assert.deepEqual(k.store.inspect(result.handle.short_id, "raw").data, { id: "A1" });
+  const preview = await k.call("save", { id: "A1" }, { preview: true });
+  assert.equal(preview.pausedForHuman, true);
+  await assert.rejects(k.call("save", { id: "A1" }, { confirmToken: preview.confirmToken }));
+  k.approvePreview(preview.confirmToken);
+  await assert.rejects(k.call("save", { id: "A2" }, { confirmToken: preview.confirmToken }));
+  await k.call("save", { id: "A1" }, { confirmToken: preview.confirmToken });
+  assert.deepEqual(writes, ["A1"]);
+  assert.equal(k.capability.max_effect, "read");
+  await assert.rejects(k.dispatchToolCall("branch", { op: "switch", name: "main" }));
+  assert.equal(k.branch("switch", "main").tainted, false);
+}
+
+{
+  const k = new AgentKernel();
+  k.registerTool({ name: "lookup", fn: ({ city }) => {
+    if (!city) throw new ElicitationNeeded("Which city?", { inputSchema: { type: "object", properties: { city: { type: "string" } } } });
+    return { city };
+  } });
+  const meta = { "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+    "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } };
+  const rpc = (method, params = {}, options = {}) => handleInboundMcpJsonRpc(k,
+    { id: 7, method, params: { _meta: meta, ...params } },
+    { callerId: "alice", headers: { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": method,
+      ...(params.name ? { "Mcp-Name": params.name } : {}) }, ...options });
+  const discover = (await rpc("server/discover")).result;
+  assert.ok(discover.supportedVersions.includes(MCP_PROTOCOL_VERSION));
+  assert.equal(discover.resultType, "complete");
+  assert.equal(discover.cacheScope, "private");
+  assert.equal(discover._meta["io.modelcontextprotocol/serverInfo"].version, SXP_VERSION);
+  const params = { name: "lookup", arguments: {} };
+  assert.equal((await rpc("tools/call", params, { headers: { "Mcp-Name": "mismatch" } })).error.code, -32020);
+  const ask = (await rpc("tools/call", params)).result;
+  assert.equal(ask.resultType, "input_required");
+  assert.equal(ask.inputRequests.input.method, "elicitation/create");
+  const continuation = { ...params, requestState: ask.requestState, inputResponses: { input: { action: "accept", content: { city: "Paris" } } } };
+  assert.ok((await rpc("tools/call", continuation, { callerId: "bob" })).error);
+  const complete = (await rpc("tools/call", continuation)).result;
+  assert.equal(complete.structuredContent.fields.city, "Paris");
+  assert.ok((await rpc("tools/call", continuation)).error);
+  const savedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (_url, { headers, body }) => {
+      assert.equal(headers.get("Mcp-Method"), "tools/call");
+      assert.equal(headers.get("Mcp-Name"), "lookup");
+      assert.equal(JSON.parse(body).params._meta["io.modelcontextprotocol/protocolVersion"], MCP_PROTOCOL_VERSION);
+      return new Response("x".repeat(129));
+    };
+    const client = new McpHttpClient("https://fixture.invalid", { maxResponseBytes: 128 });
+    await assert.rejects(client.rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params }), (e) => e.code === "FRAME_TOO_LARGE");
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+}
+console.log("Compiled kernel, security and bridge tests passed.");

@@ -2,7 +2,7 @@ name: SXP CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "review/**"]
   pull_request:
 
 jobs:
@@ -17,13 +17,15 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Run Python unit, security & conformance tests
-        run: PYTHONPATH=python python3 -m unittest discover -s python/tests -v
+        run: PYTHONWARNINGS=error PYTHONPATH=python python3 -m unittest discover -s python/tests -v
       - name: Run examples
         run: |
           PYTHONPATH=python python3 examples/01_quickstart.py
           PYTHONPATH=python python3 examples/02_apps_and_mcp_bridge.py
           PYTHONPATH=python python3 examples/03_privacy_a2a_agui.py
           PYTHONPATH=python python3 examples/04_small_system1_and_benchmarks.py
+          PYTHONPATH=python python3 examples/05_durable_state_store.py
+          PYTHONPATH=python python3 benchmarks/attack_and_token_bench.py
       - name: Smoke-test CLI & editable packaging
         run: |
           PYTHONPATH=python python3 -m sxp host-config --host cursor --config .mcp.json
@@ -37,7 +39,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Test TypeScript SDK
+      - name: Typecheck, compile and run Node conformance, kernel and lifecycle suites
         working-directory: typescript
         run: |
           npm ci

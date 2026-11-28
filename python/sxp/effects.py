@@ -1,9 +1,11 @@
 """Side-effect management: CAS state-hashed preview leases, human approval gates, & LIFO rollback."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import secrets
+import threading
 from typing import Any, Callable, Dict, List, Optional
 from .canonical import content_hash
+from .state import MemoryStateStore, StateStore
 from .types import EffectClass, SXPError, StateDriftError, now_ms
 
 
@@ -56,13 +58,21 @@ class CompensationRecord:
     action: str
     effect: EffectClass
     undo_fn: Callable[[], Any]
+    on_rollback: Optional[Callable[[], Any]] = None
     rolled_back: bool = False
 
 
 class EffectCoordinator:
-    def __init__(self) -> None:
-        self._leases: Dict[str, PreviewLease] = {}
+    def __init__(self, state_store: Optional[StateStore] = None) -> None:
+        self._state = state_store if state_store is not None else MemoryStateStore()
+        self._undo_lock = threading.RLock()
         self._compensations: List[CompensationRecord] = []
+
+    def _load_lease(self, token: str) -> Optional[PreviewLease]:
+        data = self._state.get(f"lease:{token}")
+        if data is None:
+            return None
+        return PreviewLease(**{**data, "effect": EffectClass(data["effect"])})
 
     def create_preview_lease(
         self,
@@ -92,18 +102,23 @@ class EffectCoordinator:
             bound_subject=bound_subject,
             bound_branch=bound_branch,
         )
-        if len(self._leases) >= 4096:
-            self._leases = {key: value for key, value in self._leases.items() if value.expires_at_ms >= t}
-            if len(self._leases) >= 4096:
-                raise SXPError("LEASE_CAPACITY", "Too many outstanding previews.")
-        self._leases[token] = lease
+        self._state.set(f"lease:{token}", asdict(lease), ttl_ms=ttl_ms)
         return lease
 
+    def is_human_approved(self, token: str, action: str, args: Dict[str, Any], subject: str, branch: str) -> bool:
+        lease = self._load_lease(token)
+        return bool(lease and lease.human_approved and lease.expires_at_ms >= now_ms()
+                    and lease.action == action and lease.args_hash == content_hash(args)
+                    and lease.bound_subject == subject and lease.bound_branch == branch)
+
     def approve_lease(self, confirm_token: str, approver: str = "user") -> PreviewLease:
-        lease = self._leases.get(confirm_token)
-        if lease is None or lease.consumed or now_ms() > lease.expires_at_ms:
+        lease = self._load_lease(confirm_token)
+        if lease is None or lease.consumed:
             raise StateDriftError("Unknown or already-consumed preview confirm_token.")
+        previous = asdict(lease)
         lease.approve(approver=approver)
+        if not self._state.replace_if_equal(f"lease:{confirm_token}", previous, asdict(lease)):
+            raise StateDriftError("Preview changed before approval.")
         return lease
 
     def verify_and_consume_lease(
@@ -117,7 +132,7 @@ class EffectCoordinator:
         caller_branch: Optional[str] = None,
         current_ms: Optional[int] = None,
     ) -> PreviewLease:
-        lease = self._leases.get(confirm_token)
+        lease = self._load_lease(confirm_token)
         if lease is None or lease.consumed:
             raise StateDriftError("Preview confirm_token is unknown or already consumed.")
         t = now_ms() if current_ms is None else current_ms
@@ -137,32 +152,38 @@ class EffectCoordinator:
                 f"PreviewLease '{confirm_token}' for '{action}' awaits explicit human approval.",
                 "Present impact_summary to the user and call kernel.approve_preview(confirm_token) before committing.",
             )
-        del self._leases[confirm_token]
+        if not self._state.replace_if_equal(f"lease:{confirm_token}", asdict(lease), None):
+            raise StateDriftError("Preview changed before commit.")
         lease.consumed = True
         return lease
 
-    def register_compensation(self, *, action: str, effect: EffectClass, undo_fn: Callable[[], Any]) -> str:
+    def register_compensation(self, *, action: str, effect: EffectClass, undo_fn: Callable[[], Any], on_rollback: Optional[Callable[[], Any]] = None) -> str:
         hid = f"undo_{secrets.token_hex(8)}"
-        self._compensations.append(CompensationRecord(handle_id=hid, action=action, effect=effect, undo_fn=undo_fn))
+        with self._undo_lock:
+            self._compensations.append(CompensationRecord(handle_id=hid, action=action, effect=effect, undo_fn=undo_fn, on_rollback=on_rollback))
         return hid
 
     def rollback_handle(self, handle_id: str) -> bool:
-        for rec in reversed(self._compensations):
-            if rec.handle_id == handle_id and not rec.rolled_back:
-                rec.undo_fn()
-                rec.rolled_back = True
+        with self._undo_lock:
+            for rec in reversed(self._compensations):
+                if rec.handle_id != handle_id:
+                    continue
+                if not rec.rolled_back:
+                    rec.undo_fn()
+                    rec.rolled_back = True
+                if rec.on_rollback:
+                    rec.on_rollback()
+                self._compensations.remove(rec)
                 return True
         return False
 
     def rollback_all_lifo(self) -> Dict[str, Any]:
         rolled, errors = [], []
-        for rec in reversed(self._compensations):
-            if rec.rolled_back:
-                continue
-            try:
-                rec.undo_fn()
-                rec.rolled_back = True
-                rolled.append(rec.handle_id)
-            except Exception as exc:
-                errors.append({"handle_id": rec.handle_id, "error": str(exc)})
+        with self._undo_lock:
+            for rec in reversed(self._compensations.copy()):
+                try:
+                    if self.rollback_handle(rec.handle_id):
+                        rolled.append(rec.handle_id)
+                except Exception as exc:
+                    errors.append({"handle_id": rec.handle_id, "error": str(exc)})
         return {"rolled_back": rolled, "errors": errors}
