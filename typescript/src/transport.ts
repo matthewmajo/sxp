@@ -1,5 +1,6 @@
 import { canonicalJson, contentHash } from "./canonical.js";
 import { SXPError } from "./types.js";
+import { DEFAULT_MAX_NONCES, replayCapacityExceeded } from "./state.js";
 import type { StateStore } from "./state.js";
 import type { Clearance, CoreEnvelope, HardRail, ProfileDescriptor } from "./types.js";
 
@@ -12,6 +13,10 @@ export const MAX_RAILS_CACHE_ENTRIES = 256;
  * survive restarts and share the window between workers (for example `FileStateStore`).
  *
  * With the default memory a check is synchronous. With a store it returns whatever the store returns, so await it.
+ *
+ * It never forgets an ID that is still inside `ttlMs`. Expired IDs are dropped first; if the window is still full of
+ * live IDs it throws `REPLAY_CAPACITY_EXCEEDED` and records nothing, because evicting a live ID would let a captured
+ * envelope be replayed. The sender retries with a new envelope.
  */
 export class ReplayGuard {
   private readonly maxEntries: number;
@@ -20,7 +25,8 @@ export class ReplayGuard {
   private seen = new Map<string, number>();
 
   constructor(opts?: { maxEntries?: number; ttlMs?: number; store?: StateStore }) {
-    this.maxEntries = opts?.maxEntries ?? 4096;
+    this.maxEntries = opts?.maxEntries ?? DEFAULT_MAX_NONCES;
+    if (!Number.isSafeInteger(this.maxEntries) || this.maxEntries < 1) throw new RangeError("maxEntries must be a positive integer.");
     this.ttlMs = opts?.ttlMs ?? 300_000;
     this.store = opts?.store;
   }
@@ -42,12 +48,8 @@ export class ReplayGuard {
     if (this.seen.has(envelopeId)) {
       throw new SXPError("REPLAY_DETECTED", `REPLAY_DETECTED: Duplicate envelope id ${envelopeId}`);
     }
+    if (this.seen.size >= this.maxEntries) throw replayCapacityExceeded();
     this.seen.set(envelopeId, nowMs);
-    while (this.seen.size > this.maxEntries) {
-      const oldest = this.seen.keys().next().value;
-      if (oldest === undefined) break;
-      this.seen.delete(oldest);
-    }
   }
 }
 
@@ -370,7 +372,8 @@ export function createSxpFetchHandler(
       } });
     } catch (err) {
       const code = err instanceof SXPError ? err.code : "INVALID_FRAME";
-      return Response.json({ error: { code } }, { status: code === "FRAME_TOO_LARGE" ? 413 : 400 });
+      // Every other wire error is the sender's fault (400). A full replay window is the receiver's: retry later.
+      return Response.json({ error: { code } }, { status: code === "FRAME_TOO_LARGE" ? 413 : code === "REPLAY_CAPACITY_EXCEEDED" ? 503 : 400 });
     }
   };
 }

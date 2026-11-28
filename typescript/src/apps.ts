@@ -55,11 +55,14 @@ export class AppConnector {
   readonly summary: string;
   readonly version: string;
   readonly untrusted: boolean;
+  /** Opt in for a server whose tool descriptions must be treated as untrusted data when the model reads them. */
+  readonly taintOnCatalogRead: boolean;
   readonly actions = new Map<string, AppActionConfig>();
   readonly resources = new Map<string, AppResourceConfig>();
   private observers: Array<(uri: string, newValue: unknown) => void> = [];
 
-  constructor(appId: string, opts?: { summary?: string; version?: string; untrusted?: boolean }) {
+  constructor(appId: string, opts?: { summary?: string; version?: string; untrusted?: boolean; taintOnCatalogRead?: boolean }) {
+    this.taintOnCatalogRead = opts?.taintOnCatalogRead === true;
     this.appId = appId;
     this.summary = opts?.summary ?? `SXP app '${appId}'`;
     this.version = opts?.version ?? "0.2.0";

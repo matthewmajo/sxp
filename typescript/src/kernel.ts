@@ -7,12 +7,19 @@ import { ResultProjection } from "./policy.js";
 import { HandleStore } from "./store.js";
 import { CORE_PROFILE, checkFreshness, checkWireHints, decodeNdjsonFrame, negotiate0rttProfile, ReplayGuard } from "./transport.js";
 import {
-  CLASSIFICATION_RANK, EFFECT_RANK, ScopeError, SXPError, TAINT_RANK,
+  CLASSIFICATION_RANK, EFFECT_RANK, NotCommittedError, OutcomeUncertainError, ScopeError, SXPError, TAINT_RANK,
   type BudgetLimit, type CapabilityToken, type Clearance, type CoreEnvelope, type DataPolicy,
   type EffectClass, type ElicitationRequest, type HardRail, type ProjectionMode, type RefHandle,
 } from "./types.js";
 
 const MAX_CATALOG_TTL_MS = 86_400_000; // an advisory cache hint above a day is a stale catalog waiting to happen
+const MAX_UNCERTAIN = 4096; // unreconciled outcomes this kernel will carry before it refuses to dispatch more spending calls
+
+/** A call whose outcome is unknown: its spend stays counted against the cap until the host reconciles the receipt. */
+interface UncertainSpend {
+  receipt: string; target: string; effect: string; subject: string; branch: string;
+  args_hash: string; code: string; created_ms: number; holds: Array<{ rail: string; amount: number }>;
+}
 const GENESIS_AUDIT_HASH = `sha256:${"0".repeat(64)}`;
 const INTERNAL_CLEARANCE: Clearance = { ...DEFAULT_CLEARANCE, max_classification: "internal" };
 
@@ -321,6 +328,11 @@ export class AgentKernel {
   readonly prompts = new Map<string, { name: string; template: string; description: string; arguments: Array<Record<string, unknown>> }>();
   activeBranch = "main";
   onEvent?: (entry: AuditEntry) => void;
+  /** Receives `(rootHash, seq)` every `checkpointEvery` audit entries, for a host to sign or ship to an append-only sink. */
+  onCheckpoint?: (rootHash: string, seq: number) => void;
+  private readonly checkpointEvery: number;
+  /** Automatic checkpoints that the sink refused. A sink that keeps failing is a chain nobody is anchoring: alarm on this. */
+  auditCheckpointFailures = 0;
   private readonly budgetPerInboundCall: boolean;
   private readonly requestBudgets = new Map<string, BudgetAccount>();
   private readonly maxAuditEntries: number;
@@ -347,6 +359,7 @@ export class AgentKernel {
   private idempotencyCache = new Map<string, { expiresAtMs: number; argsHash: string; result?: CallResult }>();
   private idempotencyInFlight = new Set<string>();
   private pending = new Map<string, PendingCall>();
+  private uncertain = new Map<string, UncertainSpend>();
 
   constructor(opts?: {
     agentId?: string;
@@ -373,6 +386,8 @@ export class AgentKernel {
     substrate?: string;
     onEvent?: (entry: AuditEntry) => void;
     maxAuditEntries?: number;
+    onCheckpoint?: (rootHash: string, seq: number) => void;
+    checkpointEvery?: number;
   }) {
     this.agentId = opts?.agentId ?? "root-agent";
     this.mode = opts?.mode ?? "standard";
@@ -406,6 +421,9 @@ export class AgentKernel {
     this.modelSubstrateClearance = opts?.substrateClearance ?? opts?.capability?.clearance ?? INTERNAL_CLEARANCE;
     this.onEvent = opts?.onEvent;
     this.maxAuditEntries = opts?.maxAuditEntries ?? 10_000;
+    this.checkpointEvery = opts?.checkpointEvery ?? 100;
+    if (!Number.isSafeInteger(this.checkpointEvery) || this.checkpointEvery < 1) throw new RangeError("checkpointEvery must be a positive integer.");
+    this.onCheckpoint = opts?.onCheckpoint;
     const rootCap: CapabilityToken = opts?.capability ?? {
       token_id: `cap_${crypto.randomUUID()}`, issuer: "local", subject: this.agentId, taint: "instruction",
       allowed_actions: ["*"], allowed_scopes: ["*"], max_effect: "read",
@@ -476,6 +494,13 @@ export class AgentKernel {
     if (this.onEvent) {
       try { this.onEvent(structuredClone(entry)); } catch { /* ignore observer failures */ }
     }
+    if (this.onCheckpoint && this.auditSeq % this.checkpointEvery === 0) {
+      const failed = () => { this.auditCheckpointFailures += 1; };
+      try {
+        const pending: unknown = this.onCheckpoint(this.auditPrevHash, this.auditSeq);
+        if (pending instanceof Promise) pending.catch(failed);
+      } catch { failed(); }
+    }
     return entry;
   }
 
@@ -483,8 +508,30 @@ export class AgentKernel {
     return structuredClone(this.auditLog);
   }
 
-  static async verifyAuditChain(entries: AuditEntry[]): Promise<boolean> {
-    if (entries.length === 0) return true;
+  /**
+   * Ship the current chain head `[rootHash, seq]` to `onCheckpoint` now, for a timer or at shutdown. The hash commits to
+   * every earlier entry, so one signed or externally stored pair anchors the whole log up to `seq`. Resolves to `null`
+   * when nothing has been logged. Unlike the automatic checkpoints, a failure in the sink is raised to the caller.
+   */
+  async checkpoint(): Promise<[string, number] | null> {
+    await this.auditTail; // let queued entries land first, so the pair is the real head
+    if (this.auditSeq === 0) return null;
+    const head: [string, number] = [this.auditPrevHash, this.auditSeq];
+    if (this.onCheckpoint) await this.onCheckpoint(...head);
+    return head;
+  }
+
+  /**
+   * Verify hash-chain integrity of an exported audit log.
+   *
+   * A chain alone proves consistency, not authenticity: whoever can write the whole log can rewrite it and recompute
+   * every hash. Pass the `[rootHash, seq]` pairs a host shipped to an external sink and the log must also contain each
+   * one unchanged. A log shorter than a checkpoint has lost its tail and fails; a checkpoint older than the first
+   * retained entry (see `maxAuditEntries`) cannot be checked and is skipped.
+   */
+  static async verifyAuditChain(entries: AuditEntry[], checkpoints?: Iterable<readonly [string, number]>): Promise<boolean> {
+    const anchors = [...(checkpoints ?? [])];
+    if (entries.length === 0) return anchors.length === 0;
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (!entry.entry_hash || !entry.prev_hash) return false;
@@ -495,6 +542,18 @@ export class AgentKernel {
       }
       const { entry_hash: _ignored, ...body } = entry;
       if ((await contentHash(body)) !== entry.entry_hash) return false;
+    }
+    const bySeq = new Map(entries.map((entry) => [entry.seq, entry] as const));
+    const first = entries[0].seq;
+    for (const anchor of anchors) {
+      if (!Array.isArray(anchor) || anchor.length !== 2 || typeof anchor[0] !== "string" || !Number.isSafeInteger(anchor[1])) return false;
+      const [rootHash, seq] = anchor;
+      const entry = bySeq.get(seq);
+      if (entry !== undefined) {
+        if (entry.entry_hash !== rootHash) return false;
+      } else if (typeof first !== "number" || seq >= first) {
+        return false; // inside or beyond the retained range but absent: the log was cut or rewritten
+      }
     }
     return true;
   }
@@ -553,7 +612,8 @@ export class AgentKernel {
     this.apps.set(connector.appId, connector);
     const unified = this.mode === "unified";
     const catalogHandle = await this.store.put(unified ? { kind: "catalog" } : connector.manifestL2(), {
-      label: `app:${connector.appId}`, taint: "trusted_data", policy: { classification: "public" },
+      // Trusted unless the connector opted in: then reading the catalog (its descriptions) taints the branch like any untrusted read.
+      label: `app:${connector.appId}`, taint: connector.taintOnCatalogRead ? "untrusted_data" : "trusted_data", policy: { classification: "public" },
       senderL0Hint: unified ? undefined : connector.l0CatalogSummary(), l1Override: unified ? undefined : connector.manifestL1(),
     });
     this.appCatalogs.set(connector.appId, catalogHandle);
@@ -836,6 +896,48 @@ export class AgentKernel {
     for (const [rid, v] of inc) this.railTotals.set(rid, Math.max(0, (this.railTotals.get(rid) ?? 0) - v));
   }
 
+  /**
+   * Keep a failed call's reservation counted against the cap and issue a receipt for the host to reconcile. Resolves to
+   * `null` when nothing was reserved (no spend rail applies, or every amount is zero): there is no money at stake, so the
+   * failure is reported as it always was. Holding means simply not refunding the amount the counter already includes.
+   */
+  private async holdUncertain(call: { target: string; effect: EffectClass; subject: string; branch: string; argsHash: string; code: string; holds: Map<string, number> }): Promise<string | null> {
+    const holds = [...call.holds].filter(([, amount]) => amount > 0).map(([rail, amount]) => ({ rail, amount }));
+    if (holds.length === 0) return null;
+    const receipt = `spd_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
+    this.uncertain.set(receipt, {
+      receipt, target: call.target, effect: call.effect, subject: call.subject, branch: call.branch,
+      args_hash: call.argsHash, code: call.code, created_ms: Date.now(), holds,
+    });
+    await this.recordAudit("call.uncertain", { branch: call.branch, target: call.target, effect: call.effect, status: "OUTCOME_UNCERTAIN", details: { receipt, args_hash: call.argsHash, code: call.code } });
+    return receipt;
+  }
+
+  /** Receipts for calls whose outcome is unknown, oldest first. Hold amounts are per spend rail. In memory, like the TypeScript spend ledger. */
+  uncertainSpend(): Array<Record<string, unknown>> {
+    return [...this.uncertain.values()]
+      .sort((a, b) => a.created_ms - b.created_ms)
+      .map(({ holds, ...rest }) => ({ ...rest, held: Object.fromEntries(holds.map((hold) => [hold.rail, hold.amount])) }));
+  }
+
+  /**
+   * Resolve an `uncertain` hold once the host has checked the external system. `committed: true` confirms the effect
+   * happened: the amount stays counted for good. `committed: false` confirms it did not: the amount is released back
+   * under the cap. A receipt resolves exactly once.
+   */
+  async reconcileSpend(receipt: string, opts: { committed: boolean }): Promise<{ receipt: string; outcome: "committed" | "released"; target: string; held: Record<string, number> }> {
+    if (typeof receipt !== "string" || typeof opts?.committed !== "boolean") throw new SXPError("INVALID_ARGUMENTS", "A receipt id and a boolean `committed` are required.");
+    const record = this.uncertain.get(receipt);
+    if (record === undefined) throw new SXPError("UNKNOWN_RECEIPT", "That receipt is unknown or was already reconciled.");
+    this.uncertain.delete(receipt); // claimed before anything awaits, so a second caller finds nothing
+    if (!opts.committed) {
+      for (const { rail, amount } of record.holds) this.railTotals.set(rail, Math.max(0, (this.railTotals.get(rail) ?? 0) - amount));
+    }
+    const outcome = opts.committed ? "committed" : "released";
+    await this.recordAudit("spend.reconciled", { branch: record.branch, target: record.target, effect: record.effect, status: outcome, details: { receipt } });
+    return { receipt, outcome, target: record.target, held: Object.fromEntries(record.holds.map((hold) => [hold.rail, hold.amount])) };
+  }
+
   async call(
     target: string, args: Record<string, unknown>,
     opts?: { preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean; inboundTaint?: "instruction" | "trusted_data" | "untrusted_data"; idempotencyKey?: string; scope?: string; branch?: string; namespace?: string }
@@ -1031,8 +1133,12 @@ export class AgentKernel {
         return { preview: true, pausedForHuman: requiresHuman, handle, confirmToken };
       }
 
+      if (pendingRailInc.size > 0 && this.uncertain.size >= MAX_UNCERTAIN) {
+        throw new SXPError("UNCERTAIN_CAPACITY", "Too many calls have an unreconciled outcome.", "Check the external system, then reconcileSpend() each receipt.");
+      }
       this.reserveRails(pendingRailInc);
       let committed = false;
+      let held = false; // the handler failed in a way that proves nothing: keep the reservation instead of refunding it
       try {
         if (opts?.confirmToken) {
           const token = opts.confirmToken;
@@ -1103,6 +1209,7 @@ export class AgentKernel {
             policy: mergePolicyWatermark(currentPolicy, outPolicy),
             tainted: Boolean(branchTainted || this.dag.branchTaint.get(branch) || spec.untrusted),
             refund: () => this.refundRails(pendingRailInc),
+            hold: (code) => this.holdUncertain({ target, effect, subject: cap.subject, branch, argsHash: argsHash!, code, holds: pendingRailInc }),
           });
           committed = true; // under way: a started read cannot be proven to have cost nothing
           if (reservedKey) {
@@ -1130,6 +1237,19 @@ export class AgentKernel {
             await this.recordAudit("call.elicitation", { branch, target, effect, status: "paused", details: { elicit_id: req.elicit_id } });
             return { preview: false, pausedForElicitation: true, elicitation: req, handle: null };
           }
+          if (!(err instanceof NotCommittedError)) {
+            // Nothing proves the effect did not happen (a timeout says nothing about the remote side), so do not refund.
+            const receipt = await this.holdUncertain({ target, effect, subject: cap.subject, branch, argsHash: argsHash!, code: failureCode(err, false), holds: pendingRailInc });
+            if (receipt !== null) {
+              held = true;
+              // The message is ours, never the tool's, so it needs no scrubbing. Chain the cause only when no credential could be in it.
+              throw new OutcomeUncertainError(
+                `The outcome of '${target}' is unknown, so its spend stays counted against the cap.`,
+                "Check the external system, then call reconcileSpend() with the receipt.",
+                { receipt, cause: resolvedCred === undefined ? err : undefined },
+              );
+            }
+          }
           if (resolvedCred !== undefined) {
             const scrub = (value: string): string => String(this.vault.scrubSecrets(value, resolvedCred));
             if (err instanceof ScopeError) throw err.scrubbed(scrub); // keep the code and the scopes a host needs to ask for consent
@@ -1147,7 +1267,8 @@ export class AgentKernel {
         }
         return out;
       } catch (err) {
-        if (!committed) this.refundRails(pendingRailInc);
+        if (held) { /* the reservation stays counted against the cap until the host reconciles the receipt */ }
+        else if (!committed) this.refundRails(pendingRailInc);
         else if (reservedKey) this.idempotencyCache.set(reservedKey, { expiresAtMs: Date.now() + 300_000, argsHash });
         throw err;
       }
@@ -1179,7 +1300,7 @@ export class AgentKernel {
     args: Record<string, unknown>,
     job: {
       branch: string; subject: string; effect: EffectClass; resolvedCred: unknown; argsHash: string; policy: DataPolicy; tainted: boolean;
-      commitResult: (raw: unknown, shortId?: string) => Promise<unknown>; refund: () => void;
+      commitResult: (raw: unknown, shortId?: string) => Promise<unknown>; refund: () => void; hold: (code: string) => Promise<string | null>;
     },
   ): Promise<CallResult> {
     const isolated = structuredClone(args);
@@ -1187,6 +1308,7 @@ export class AgentKernel {
     const record = new PendingCall(shortId, spec.name, job.effect, job.subject, job.branch, job.policy);
     record.commit = (value) => job.commitResult(value, shortId);
     record.refund = job.refund;
+    record.hold = job.hold;
     const context: ToolContext = { progress: (value) => record.reportProgress(value), signal: record.abort.signal };
     Promise.resolve()
       .then(() => spec.fn(isolated, job.resolvedCred, context))
@@ -1231,8 +1353,9 @@ export class AgentKernel {
       return;
     }
     if (!outcome.ok) {
-      const code = failureCode(outcome.error, outcome.error instanceof ElicitationNeeded);
-      record.refund?.();
+      let code = failureCode(outcome.error, outcome.error instanceof ElicitationNeeded);
+      if (outcome.error instanceof ElicitationNeeded || outcome.error instanceof NotCommittedError) record.refund?.();
+      else if (record.hold && (await record.hold(code)) !== null) code = "OUTCOME_UNCERTAIN"; // a code only: the receipt is for the host
       record.end("failed", code);
       await this.recordAudit("call.failed", { ...audit, status: code });
       return;

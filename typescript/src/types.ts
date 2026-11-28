@@ -144,6 +144,33 @@ export class SXPError extends Error {
   }
 }
 
+/**
+ * Throw from a tool only when it can PROVE nothing was committed (it refused before any remote effect).
+ *
+ * It is the one failure that lets the kernel refund the call's spend reservation. Anything else a tool throws (a
+ * timeout, a broken connection, an unexpected error) does not prove the effect did not happen, so the reservation
+ * stays counted against the cap as `uncertain` until the host reconciles it.
+ */
+export class NotCommittedError extends SXPError {
+  constructor(message = "The call was rejected before anything was committed.", recoveryHint?: string) {
+    super("NOT_COMMITTED", message, recoveryHint);
+  }
+}
+
+/**
+ * A call with spend at stake failed in a way that does not prove the effect did not happen. The reservation stays
+ * counted against the cap. `receipt` identifies it: once the host has checked the external system,
+ * `kernel.reconcileSpend(receipt, { committed })` confirms the charge or releases it.
+ */
+export class OutcomeUncertainError extends SXPError {
+  readonly receipt?: string;
+  constructor(message: string, recoveryHint?: string, opts?: { receipt?: string; cause?: unknown }) {
+    super("OUTCOME_UNCERTAIN", message, recoveryHint);
+    this.receipt = opts?.receipt;
+    if (opts?.cause !== undefined) this.cause = opts.cause;
+  }
+}
+
 const MAX_SCOPES = 32;
 
 /** Scope names come from hosts and upstream servers, so bound them and keep them on one line. */

@@ -44,6 +44,8 @@ export class PendingCall {
   /** Apply a result to the kernel exactly as a synchronous call would. Released when the call ends. */
   commit: ((value: unknown) => Promise<unknown>) | null = null;
   refund: (() => void) | null = null;
+  /** Keep the reservation and issue a receipt, for a failure that does not prove nothing was committed. Resolves to null when nothing is at stake. */
+  hold: ((code: string) => Promise<string | null>) | null = null;
 
   constructor(
     readonly shortId: string,
@@ -71,6 +73,7 @@ export class PendingCall {
     this.outcome = null;
     this.commit = null;
     this.refund = null;
+    this.hold = null;
   }
 
   /** Model-visible status. It carries no tool output: only the target name, a number and a code. */

@@ -31,7 +31,7 @@ const rpcFn = ({ method }) => {
   return { result: { resources: [] } };
 };
 const projectedAdapter = new ToolHostAdapter(projectedKernel);
-const tickets = await wrapMcpServer("tickets", { serverOrigin: "fixture", rpcFn });
+const tickets = await wrapMcpServer("tickets", { serverOrigin: "fixture", rpcFn, readOnlyTools: ["lookup"] });
 await projectedAdapter.attach([tickets], { resultProjections: { "tickets.lookup": projection } });
 const lookupOutcome = await projectedAdapter.invoke("tickets.lookup", {});
 assert.equal(lookupOutcome.kind, "result");

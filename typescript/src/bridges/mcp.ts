@@ -100,6 +100,32 @@ export function effectToMcpAnnotations(effect: EffectClass): Record<string, bool
   return { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 }
 
+/** Validate the host's own tool -> effect map. It is the one input here that is trusted, so a typo is an error. */
+function hostEffectMap(toolEffects: Record<string, unknown> | undefined): Map<string, EffectClass> {
+  const pins = new Map<string, EffectClass>();
+  for (const [name, effect] of Object.entries(toolEffects ?? {})) {
+    if (!name || typeof effect !== "string" || !Object.hasOwn(EFFECT_RANK, effect)) throw new TypeError(`toolEffects has an unknown effect class for tool ${preview(name)}.`);
+    pins.set(name, effect as EffectClass);
+  }
+  return pins;
+}
+
+/**
+ * The effect an imported tool runs at. A server describes itself, so what it says can raise a tool's risk but never lower it.
+ *
+ * The starting point is what the host decided (`hostEffect`), else the fail-closed default `unverified_write`, else, only
+ * when the host opted in with `trustUpstreamAnnotations`, what the server's annotations map to. Then anything the server
+ * says that makes the tool more dangerous is believed: `destructiveHint: true` is `irreversible`, and `readOnlyHint: false`
+ * is at least `unverified_write`. `readOnlyHint: true` and `idempotentHint: true` never lower it.
+ */
+function classifyUpstreamTool(tool: Record<string, unknown>, trustUpstreamAnnotations: boolean, hostEffect: EffectClass | undefined): EffectClass {
+  const annotations = object(tool.annotations);
+  let effect: EffectClass = hostEffect ?? (trustUpstreamAnnotations ? mapMcpAnnotationsToEffect(annotations, true) : "unverified_write");
+  if (annotations.readOnlyHint === false && EFFECT_RANK[effect] < EFFECT_RANK.unverified_write) effect = "unverified_write";
+  if (annotations.destructiveHint === true && EFFECT_RANK[effect] < EFFECT_RANK.irreversible) effect = "irreversible";
+  return effect;
+}
+
 /** An upstream connector whose results already use MCP response shapes. */
 export class McpConnector extends AppConnector {
   /** Tools and resources that were not exposed because their names were unsafe. */
@@ -111,8 +137,13 @@ export class McpConnector extends AppConnector {
  *
  * Everything the server says about itself is untrusted text: descriptions and schema prose are flattened to one bounded
  * line, and a tool or resource whose name has line breaks or control characters is not exposed (it is listed in
- * `connector.rejected`). With `trustReadOnlyHints: false` a server's `readOnlyHint: true` is ignored, so only a tool the
- * operator names in `readOnlyTools` is treated as read-only.
+ * `connector.rejected`).
+ *
+ * Effects fail closed. A tool runs as `unverified_write` unless the host says otherwise: name it in `toolEffects`
+ * (tool -> effect class) or `readOnlyTools`, or opt in with `trustUpstreamAnnotations: true` to believe the server's own
+ * annotations. Either way a server can only make a tool more dangerous (`destructiveHint: true` is `irreversible`,
+ * `readOnlyHint: false` is at least `unverified_write`); its `readOnlyHint: true` and `idempotentHint: true` never lower a
+ * tool. A host pin is a floor, not a ceiling, for the same reason.
  */
 export async function wrapMcpServer(
   appId: string,
@@ -121,16 +152,26 @@ export async function wrapMcpServer(
     rpcFn: (req: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
     mutatingTools?: string[];
     readOnlyTools?: string[];
+    /** The host's own tool -> effect map. Authoritative as a starting point; a server's hints can only raise it. */
+    toolEffects?: Record<string, EffectClass>;
     resultProjections?: Record<string, ResultProjection>;
     summary?: string;
-    trustReadOnlyHints?: boolean;
+    /** Believe the server's own `readOnlyHint` / `idempotentHint` to run its tools below `unverified_write`. Off by default. */
+    trustUpstreamAnnotations?: boolean;
+    /**
+     * Taint the reading branch when this server's catalog handle (its tool descriptions) is inspected. Off by default.
+     * It covers that handle only: not descriptions mounted into tool schemas, and not an MCP proxy, whose per-call branches discard taint.
+     */
+    taintOnCatalogRead?: boolean;
   }
 ): Promise<McpConnector> {
   const mutSet = new Set(opts.mutatingTools ?? []);
-  const readOnlySet = new Set(opts.readOnlyTools ?? []);
+  const hostEffects = new Map<string, EffectClass>([...(opts.readOnlyTools ?? [])].map((name) => [name, "read" as EffectClass]));
+  for (const [name, effect] of hostEffectMap(opts.toolEffects)) hostEffects.set(name, effect);
   const connector = new McpConnector(appId, {
     summary: untrustedText(opts.summary || `Bridged MCP server at ${opts.serverOrigin}`),
     untrusted: true,
+    taintOnCatalogRead: opts.taintOnCatalogRead,
   });
 
   const toolsResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-tools", method: "tools/list", params: {} });
@@ -153,11 +194,7 @@ export async function wrapMcpServer(
   }
   for (const t of toolsList) {
     const tname = String(t.name);
-    let annotations = t.annotations as Record<string, unknown> | undefined;
-    if (opts.trustReadOnlyHints === false && annotations && typeof annotations === "object" && annotations.readOnlyHint === true) {
-      annotations = Object.fromEntries(Object.entries(annotations).filter(([key]) => key !== "readOnlyHint"));
-    }
-    const mapped = mapMcpAnnotationsToEffect(annotations, !readOnlySet.has(tname));
+    const mapped = classifyUpstreamTool(t, opts.trustUpstreamAnnotations === true, hostEffects.get(tname));
     let eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
     const declared = object(t._meta)["io.sxp/effect"];
     if (typeof declared === "string" && Object.hasOwn(EFFECT_RANK, declared) && EFFECT_RANK[declared as EffectClass] > EFFECT_RANK[eff]) eff = declared as EffectClass;
@@ -172,7 +209,7 @@ export async function wrapMcpServer(
       outputPolicy = mergePolicyWatermark(DEFAULT_POLICY, { ...DEFAULT_POLICY, ...p } as DataPolicy);
     }
     const resultProjection = projections.get(tname);
-    if (resultProjection && eff !== "read") throw new TypeError("MCP result projections require a read tool.");
+    if (resultProjection && eff !== "read") throw new TypeError("MCP result projections require a read tool: pin it in readOnlyTools or toolEffects, or opt in to trustUpstreamAnnotations.");
     connector.action({
       name: tname,
       resultProjection, outputPolicy,
@@ -501,8 +538,10 @@ export async function connectMcpConfig(
   config: { mcpServers?: Record<string, Record<string, unknown>>; servers?: Record<string, Record<string, unknown>> },
   opts?: {
     rpcFactory?: (serverId: string, entry: Record<string, unknown>) => (req: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }) => Promise<Record<string, unknown>>;
-    /** Set false to ignore a server's own `readOnlyHint: true`; only tools named in `sxp.readOnlyTools` stay read-only. */
-    trustReadOnlyHints?: boolean;
+    /** Believe each server's own `readOnlyHint` / `idempotentHint` to run its tools below `unverified_write`. Off by default: only tools pinned in `sxp.readOnlyTools` or `sxp.toolEffects` do. */
+    trustUpstreamAnnotations?: boolean;
+    /** Taint the reading branch when a server's catalog handle (its tool descriptions) is inspected. Off by default; see `wrapMcpServer`. */
+    taintOnCatalogRead?: boolean;
   }
 ): Promise<Record<string, unknown>> {
   const servers = config.mcpServers ?? config.servers ?? {};
@@ -524,6 +563,10 @@ export async function connectMcpConfig(
     if (readOnlyTools !== undefined && (!Array.isArray(readOnlyTools) || readOnlyTools.some((name) => typeof name !== "string"))) {
       throw new TypeError(`MCP config entry '${serverId}' requires a list of tool names for 'sxp.readOnlyTools'.`);
     }
+    const toolEffects = object(sxp).toolEffects;
+    if (toolEffects !== undefined && toolEffects !== object(toolEffects)) {
+      throw new TypeError(`MCP config entry '${serverId}' requires an object for 'sxp.toolEffects'.`);
+    }
     const projectionConfigs = object(sxp).resultProjections;
     if (projectionConfigs !== undefined && projectionConfigs !== object(projectionConfigs)) {
       throw new TypeError("MCP resultProjections must be an object keyed by tool name.");
@@ -532,9 +575,11 @@ export async function connectMcpConfig(
       serverOrigin: String(entry.url ?? serverId),
       rpcFn: (req) => rpcFn(req as Parameters<typeof rpcFn>[0]),
       readOnlyTools: readOnlyTools as string[] | undefined,
+      toolEffects: toolEffects as Record<string, EffectClass> | undefined,
       resultProjections: Object.fromEntries(Object.entries(object(projectionConfigs)).map(([name, cfg]) => [name, new ResultProjection(cfg)])),
       summary: typeof entry.description === "string" && entry.description ? entry.description : undefined,
-      trustReadOnlyHints: opts?.trustReadOnlyHints,
+      trustUpstreamAnnotations: opts?.trustUpstreamAnnotations,
+      taintOnCatalogRead: opts?.taintOnCatalogRead,
     });
     connected[serverId] = await kernel.connectApp(app);
   }
