@@ -16,12 +16,15 @@ from .mcp import (
     wrap_mcp_server,
     wrap_mcp_tool,
 )
+from .mcp_proxy import McpGuardHttpServer, McpGuardProxy
 from .providers import export_tools_anthropic, export_tools_gemini, export_tools_openai
 
 __all__ = [
     "A2ABridge",
     "AGUIBridge",
     "AsyncMcpHttpClient",
+    "McpGuardHttpServer",
+    "McpGuardProxy",
     "McpHttpClient",
     "parse_www_authenticate",
     "McpStdioClient",

@@ -1,0 +1,2 @@
+# setuptools ships tests/test*.py in the sdist on its own; the proxy tests also need this stdlib MCP server.
+include tests/mcp_fixture_server.py
