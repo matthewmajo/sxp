@@ -2,9 +2,11 @@
 
 ## 2.0.0
 
-This is a major release because two behaviors that existing callers can observe change, both toward failing closed. Each is listed below with how to upgrade. The rest of this release is additive or documentation.
+This is a major release because two behaviors that existing callers can observe change, both toward failing closed, and because the TypeScript package is renamed. Each is listed below with how to upgrade. The rest of this release is additive or documentation.
 
 ### Behavior changes to read before upgrading
+
+- **The TypeScript package is renamed from `@sxp/core` to `scoped-execution-protocol`, the same name the Python package has on PyPI.** The `@sxp` npm scope was not available, so `@sxp/core` was never published to the npm registry: 1.3.0's TypeScript package reached users only as the GitHub release tarball `sxp-core-1.3.0.tgz`. The 2.0.0 tarball is `scoped-execution-protocol-2.0.0.tgz`, and the entry points are `scoped-execution-protocol`, `scoped-execution-protocol/policy` and `scoped-execution-protocol/bridges`. The exports, the source and the zero-dependency rule are unchanged. **To upgrade:** replace `@sxp/core` with `scoped-execution-protocol` in your `package.json` and in every import. The Python import name stays `sxp`.
 
 - **A catalog is shown only to a caller who may learn everything in it, on every surface (Python and TypeScript).** A connector catalog snapshot is stored as public, yet it names every action and resource of its app. 1.3.0 gated it over inbound MCP only, so a caller kept out of a tool by `tools/list` could still read that tool's name, effect and description by calling `inspect` on the catalog `REF#`, or from the immutable prefix and the flat export. One rule now covers all of them: a caller must be cleared for a target's output policy, and whoever reads the metadata (the model behind its `substrate_clearance`, or the caller) must be cleared for its `metadata_policy`, which defaults to the output policy. A catalog is visible only when that holds for every action and resource in it (Python also checks the app's default policy). Concretely:
     - `inspect()` of a catalog the caller may not see raises `PRIVACY_VIOLATION` in the same words inbound MCP uses and names nothing in it. `project_reference` returns a redacted frame.

@@ -1,12 +1,12 @@
 # AGENTS.md — Coding Agent Guide for SXP
 
-This repository implements **SXP (Scoped Execution Protocol)** v2.0.0 across Python (`sxp`) and TypeScript (`@sxp/core`).
+This repository implements **SXP (Scoped Execution Protocol)** v2.0.0 across Python (`sxp`, PyPI `scoped-execution-protocol`) and TypeScript (npm `scoped-execution-protocol`).
 
 ## Repository Layout
 
 - `python/sxp/` — Zero-dependency Python 3.10+ SDK, CLI (`python3 -m sxp`), and `sxp.bridges` (`mcp`, `a2a`, `agui`, `http`, `providers`).
 - `python/tests/` — Unit, conformance, async concurrency, bridge, and frontier-AI security audit tests (`unittest`).
-- `typescript/src/` — Zero-dependency strict TypeScript/ESM SDK (`@sxp/core`, `@sxp/core/policy`, and `@sxp/core/bridges`).
+- `typescript/src/` — Zero-dependency strict TypeScript/ESM SDK (`scoped-execution-protocol`, `scoped-execution-protocol/policy`, and `scoped-execution-protocol/bridges`).
 - `typescript/test/` — Node.js conformance runner (`conformance.mjs`), the compiled runtime/security test suite (`kernel.mjs`), and the lifecycle, feature, boundary and catalog-surface tests (`lifecycle.mjs`, `features.mjs`, `boundaries.mjs`, `surfaces.mjs`).
 - `spec/` — Normative specification (`spec/SPEC.md`) and JSON Schema (`spec/schema/envelope.schema.json`).
 - `conformance/` — Cross-language test vectors (`conformance/vectors.json`).
@@ -65,7 +65,7 @@ connect_mcp_config(kernel, ".mcp.json")
 ### TypeScript: Guarded Kernel + Authenticated Wire Handler
 
 ```ts
-import { AgentKernel, createSxpFetchHandler } from "@sxp/core";
+import { AgentKernel, createSxpFetchHandler } from "scoped-execution-protocol";
 
 const kernel = new AgentKernel({
   mode: "standard",

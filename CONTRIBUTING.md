@@ -9,7 +9,7 @@ Before proposing a feature or PR, check it against the SXP Hourglass Rule:
 1. **Does it belong in the 7-field Core Envelope?** Only universal invariants (identity/causality, capability/taint, budgets, effects, hard rails, provenance, profile/payload) belong in the core.
 2. **Does it belong in a Pluggable Profile?** Domain-specific or future capabilities (realtime streaming, enclaves, skill bundles, robotics, latent tensors) must live in a Profile and **cannot** weaken Core Envelope invariants.
 3. **Does it belong in the Cognitive Projection Layer?** Anything that improves how LLMs read or act on state belongs in Projection, never as wire bloat.
-4. **Zero-dependency core:** `sxp` (Python) and `@sxp/core` (TypeScript) must run using only language standard libraries.
+4. **Zero-dependency core:** `sxp` (Python) and `scoped-execution-protocol` (TypeScript) must run using only language standard libraries.
 
 ## Conformance Certification
 

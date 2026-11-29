@@ -5,9 +5,9 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
-import { AgentKernel, AppConnector, CORE_PROFILE, SxpHttpClient, contentHash, createSxpFetchHandler } from "@sxp/core";
-import { ResultProjection } from "@sxp/core/policy";
-import { ToolHostAdapter } from "@sxp/core/bridges";
+import { AgentKernel, AppConnector, CORE_PROFILE, SxpHttpClient, contentHash, createSxpFetchHandler } from "scoped-execution-protocol";
+import { ResultProjection } from "scoped-execution-protocol/policy";
+import { ToolHostAdapter } from "scoped-execution-protocol/bridges";
 
 const secret = "interop-fixture-key";
 const kernel = new AgentKernel();
