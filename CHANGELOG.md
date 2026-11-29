@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
+
+This is a major release because two behaviors that existing callers can observe change, both toward failing closed. Each is listed below with how to upgrade. The rest of this release is additive or documentation.
 
 ### Behavior changes to read before upgrading
 
@@ -21,6 +23,7 @@
 ### Changed
 
 - **The documentation no longer lets `sxp proxy` read as if it tracked taint across calls.** It does not, in either mode: each call runs in its own branch and the branch is discarded, so the read-only default is what protects a session, not a memory of what the model read. 1.3.0 said the proxy's taint is "the one the rest of SXP uses", which is true of the rules and not of any carry-over between calls. `SECURITY.md` now lists what the proxy enforces and what needs an embedded `AgentKernel`, and `README.md`, `spec/SPEC.md` and `llms.txt` say the same.
+- **The live benchmark's SDK pin moves from 1.2.1 to 2.0.0.** `benchmarks/live_eval.py` refuses a live run unless the SDK it loads equals its `VERSION`. The pin stayed at 1.2.1 through 1.3.0, so a live run was refused there. Results recorded under 1.2.1 are unchanged and stay labelled as 1.2.1. A run at 2.0.0 is new evidence: the SDK and harness hashes changed, so Gate 2 has to pass again before Gate 3 can run. The spend ledger and the project ceiling are not keyed to the version, so this resets no budget. The error text for a missing `--gate` now reads the version from `VERSION`, so it cannot go stale again.
 - **README throughput claim restated as a range.** The single figure (2,000 guarded reads in 380 ms, 5,300 calls/sec) could not be reproduced on a second run of the shipped benchmark. It is now a range measured by `benchmarks/attack_and_token_bench.py`, with the machine caveat.
 
 ## 1.3.0

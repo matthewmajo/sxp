@@ -1,4 +1,4 @@
-export const SXP_VERSION = "1.3.0";
+export const SXP_VERSION = "2.0.0";
 
 export type TaintLevel = "instruction" | "trusted_data" | "untrusted_data";
 export type DataClassification = "public" | "internal" | "confidential" | "restricted";
