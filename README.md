@@ -76,7 +76,7 @@ console.log(kernel.store.inspect(handle.short_id, "raw").data, handle.taint);
 JS
 ```
 
-Expected output includes `{ id: 'T-42' }` and `untrusted_data`. The package entry points are `@sxp/core`, `@sxp/core/policy`, and `@sxp/core/bridges`.
+Expected output includes `{ id: 'T-42' }` and `untrusted_data`. The package entry points are `scoped-execution-protocol`, `scoped-execution-protocol/policy`, and `scoped-execution-protocol/bridges`.
 
 </details>
 
@@ -125,7 +125,7 @@ proxy = McpGuardProxy.from_config(".mcp.json", max_effect=EffectClass.IDEMPOTENT
 server = proxy.serve_http(port=8765, bearer_token="a-long-random-secret")  # or proxy.serve_stdio()
 ```
 
-In TypeScript, `createMcpGuardHandler(kernel, { bearerToken })` from `@sxp/core/bridges` returns a fetch-style `(Request) => Promise<Response>` you mount in any server. HTTP always needs a token, because loopback is not a credential, and one proxy is one security domain. [Threat model](SECURITY.md#mcp-guard-proxy-and-inbound-mcp)
+In TypeScript, `createMcpGuardHandler(kernel, { bearerToken })` from `scoped-execution-protocol/bridges` returns a fetch-style `(Request) => Promise<Response>` you mount in any server. HTTP always needs a token, because loopback is not a credential, and one proxy is one security domain. [Threat model](SECURITY.md#mcp-guard-proxy-and-inbound-mcp)
 
 </details>
 

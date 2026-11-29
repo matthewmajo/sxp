@@ -1,5 +1,5 @@
 {
-  "name": "@sxp/core",
+  "name": "scoped-execution-protocol",
   "version": "2.0.0",
   "description": "Zero-dependency TypeScript/ESM reference SDK for SXP (Scoped Execution Protocol).",
   "author": "Matthew Major",
