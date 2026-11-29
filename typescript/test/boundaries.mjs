@@ -271,6 +271,112 @@ const isCode = (code) => (e) => e instanceof SXPError && e.code === code;
   for (const invalid of [0, -1, 1.5, "100"]) assert.throws(() => new AgentKernel({ onCheckpoint: () => {}, checkpointEvery: invalid }), RangeError);
 }
 
+// 5b. An anchor older than the log fails by default, so deleting the head of an exported log cannot hide behind anchors that predate it.
+// A ring buffer that rolled over legitimately looks identical, so accepting it is an explicit operator decision, and it is reported as such.
+{
+  const rehash = async (entries, from) => {
+    const out = entries.map((entry) => ({ ...entry }));
+    for (let i = from; i < out.length; i++) {
+      if (i > 0) out[i].prev_hash = out[i - 1].entry_hash;
+      const { entry_hash: _ignored, ...body } = out[i];
+      out[i].entry_hash = await contentHash(body);
+    }
+    return out;
+  };
+  const forgeAt = async (entries, index) => {
+    const out = entries.map((entry) => ({ ...entry }));
+    out[index].status = "forged";
+    return rehash(out, index);
+  };
+  const anchored = async ({ calls = 8, every = 2, ...options } = {}) => {
+    const shipped = [];
+    const kernel = new AgentKernel({ capability: capability("read"), rails: [], onCheckpoint: (root, seq) => { shipped.push([root, seq]); }, checkpointEvery: every, ...options });
+    kernel.registerTool({ name: "ping", fn: () => ({ ok: true }) });
+    for (let n = 0; n < calls; n++) await kernel.call("ping", { n });
+    return { log: kernel.exportAuditLog(), shipped };
+  };
+  const report = (entries, anchors, opts) => AgentKernel.verifyAuditChainReport(entries, anchors, opts);
+
+  // Head deletion: what is left is still a consistent chain, and the anchors for what was deleted are what the attacker wants unchecked.
+  {
+    const { log, shipped } = await anchored();
+    const cut = log.slice(Math.floor(log.length / 2));
+    const older = shipped.filter(([, seq]) => seq < cut[0].seq).map(([, seq]) => seq).sort((a, b) => a - b);
+    assert.ok(older.length > 0, "the deleted entries were anchored");
+    assert.equal(await AgentKernel.verifyAuditChain(cut), true, "consistency alone cannot see the cut");
+    assert.equal(await AgentKernel.verifyAuditChain(cut, shipped), false, "it used to pass: an anchor older than the log was skipped");
+    const r = await report(cut, shipped);
+    assert.deepEqual([r.ok, r.reason], [false, "anchor_before_window"]);
+    assert.deepEqual(r.anchors_unverifiable, older);
+    assert.equal(r.head_dropped, true);
+    assert.ok(r.anchors_checked > 0, "the anchors inside the log were still checked");
+    assert.match(r.message, /allowTruncated/);
+  }
+
+  // A rollover is accepted only when asked for, and the result says what could not be checked.
+  {
+    const { log, shipped } = await anchored({ calls: 10, every: 2, maxAuditEntries: 6 });
+    assert.ok(log[0].seq > 1, "the head really rolled off");
+    const older = shipped.filter(([, seq]) => seq < log[0].seq).map(([, seq]) => seq).sort((a, b) => a - b);
+    assert.ok(older.length > 0);
+    assert.equal(await AgentKernel.verifyAuditChain(log), true, "unanchored verification is unchanged");
+    assert.equal(await AgentKernel.verifyAuditChain(log, shipped), false);
+    assert.equal(await AgentKernel.verifyAuditChain(log, shipped, { allowTruncated: true }), true);
+    const r = await report(log, shipped, { allowTruncated: true });
+    assert.deepEqual([r.ok, r.reason], [true, "ok_truncated"]);
+    assert.deepEqual(r.anchors_unverifiable, older);
+    assert.equal(r.anchors_checked, shipped.length - older.length);
+    assert.equal(r.head_dropped, true);
+
+    // allowTruncated never weakens a check inside the window.
+    const forged = await forgeAt(log, 0);
+    assert.equal(await AgentKernel.verifyAuditChain(forged, shipped, { allowTruncated: true }), false);
+    assert.equal((await report(forged, shipped, { allowTruncated: true })).reason, "anchor_mismatch");
+    const last = Math.max(...shipped.map(([, seq]) => seq));
+    const cutTail = log.filter((entry) => entry.seq < last);
+    const t = await report(cutTail, shipped, { allowTruncated: true });
+    assert.deepEqual([t.ok, t.reason], [false, "tail_truncated"], "a cut tail is never a rollover");
+
+    // When every anchor predates the log, the report says nothing authenticated it.
+    const oldOnly = shipped.filter(([, seq]) => seq < log[0].seq);
+    const none = await report(log, oldOnly, { allowTruncated: true });
+    assert.deepEqual([none.ok, none.reason, none.anchors_checked], [true, "ok_truncated", 0]);
+    assert.match(none.message, /No anchor authenticated this log/);
+  }
+
+  // Every failure has its own reason, and the boolean always agrees with the report.
+  {
+    const { log, shipped } = await anchored({ calls: 6, every: 1 });
+    const head = shipped.at(-1);
+    const dropped = log.filter((_, i) => i !== 2);
+    const droppedAndRelinked = await rehash(dropped, 2);
+    const edited = log.map((entry) => ({ ...entry })); edited[2].status = "edited";
+    const noHash = log.map((entry) => ({ ...entry })); delete noHash[1].entry_hash;
+    const badGenesis = log.map((entry) => ({ ...entry })); badGenesis[0].prev_hash = "sha256:not-genesis";
+    const { entry_hash: _drop, ...genesisBody } = badGenesis[0];
+    badGenesis[0].entry_hash = await contentHash(genesisBody);
+    const cases = {
+      ok: [log, shipped],
+      anchor_mismatch: [await forgeAt(log, 1), shipped],
+      tail_truncated: [log.filter((entry) => entry.seq < head[1]), shipped],
+      entry_missing: [droppedAndRelinked, shipped],
+      hash_mismatch: [edited, undefined],
+      chain_broken: [dropped, undefined],
+      malformed_entry: [noHash, undefined],
+      genesis_mismatch: [badGenesis, undefined],
+      malformed_anchor: [log, [["only-one"]]],
+    };
+    for (const [reason, [entries, anchors]] of Object.entries(cases)) {
+      const r = await report(entries, anchors);
+      assert.equal(r.reason, reason, `${reason}: ${r.message}`);
+      assert.equal(r.ok, reason === "ok", reason);
+      assert.equal(await AgentKernel.verifyAuditChain(entries, anchors), r.ok, `${reason}: the boolean agrees with the report`);
+    }
+    assert.equal((await report([], shipped)).reason, "tail_truncated");
+    assert.equal((await report([])).reason, "ok");
+  }
+}
+
 // 6. A catalog read is untainted by default and taints the branch only when the connector opts in.
 {
   const build = async (flag) => {
@@ -303,4 +409,4 @@ const isCode = (code) => (e) => e instanceof SXPError && e.code === code;
   }
 }
 
-console.log("Boundary tests passed: replay capacity, held spend, audit checkpoints, catalog taint.");
+console.log("Boundary tests passed: replay capacity, held spend, audit checkpoints, audit anchors, catalog taint.");

@@ -6,7 +6,7 @@ import math
 import os
 import sqlite3
 import threading
-from typing import Any, Dict, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 from .types import WireError, now_ms
 
 # Sized so the default 300 s replay window holds about 218 envelopes a second before it fails closed.
@@ -27,6 +27,16 @@ class StateStore(Protocol):
     def incr_atomic(self, key: str, delta: float) -> float: ...
     def reserve_if_under(self, key: str, delta: float, limit: float, *, ttl_ms: Optional[int] = None) -> Tuple[bool, float]: ...
     def check_and_mark_nonce(self, nonce: str, *, ttl_ms: int = 300_000, current_ms: Optional[int] = None) -> bool: ...
+
+
+class ScannableStateStore(StateStore, Protocol):
+    """A `StateStore` that can also list live keys by prefix. This is optional, so a custom store need not have it.
+
+    With it, `AgentKernel.uncertain_spend()` finds unreconciled held-spend receipts after a restart. Without it, a
+    kernel lists only the receipts it issued itself. `MemoryStateStore` and `SQLiteStateStore` both provide it.
+    """
+
+    def scan_prefix(self, prefix: str) -> List[Tuple[str, Any]]: ...
 
 
 class MemoryStateStore:
@@ -71,6 +81,15 @@ class MemoryStateStore:
     def delete(self, key: str) -> bool:
         with self._lock:
             return self._data.pop(key, None) is not None
+
+    def scan_prefix(self, prefix: str) -> List[Tuple[str, Any]]:
+        """Live `(key, value)` pairs whose key starts with `prefix`, in key order. Read-only."""
+        t = now_ms()
+        with self._lock:
+            return sorted(
+                ((key, value) for key, (value, exp) in self._data.items() if key.startswith(prefix) and (exp is None or t <= exp)),
+                key=lambda pair: pair[0],
+            )
 
     def replace_if_equal(self, key: str, expected: Any, value: Any) -> bool:
         with self._lock:
@@ -169,6 +188,15 @@ class SQLiteStateStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM kv WHERE k = ?", (key,))
             return cur.rowcount > 0
+
+    def scan_prefix(self, prefix: str) -> List[Tuple[str, Any]]:
+        """Live `(key, value)` pairs whose key starts with `prefix`, in key order. Read-only; it never deletes expired rows."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT k, v FROM kv WHERE substr(k, 1, ?) = ? AND (exp_ms IS NULL OR exp_ms >= ?) ORDER BY k",
+                (len(prefix), prefix, now_ms()),
+            ).fetchall()
+        return [(key, json.loads(raw)) for key, raw in rows]
 
     def replace_if_equal(self, key: str, expected: Any, value: Any) -> bool:
         where = " WHERE k = ? AND v = ? AND (exp_ms IS NULL OR exp_ms >= ?)"

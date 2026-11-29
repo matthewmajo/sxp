@@ -700,14 +700,8 @@ def handle_inbound_mcp_jsonrpc(
 
 
 def _catalog_visible(kernel: Any, app_id: str, clearance: Clearance) -> bool:
-    """A catalog snapshot is stored as PUBLIC, yet it names every action and resource of its app. It is shown only to a
-    caller cleared for all of them, so it can never reveal what `tools/list` hides from the same caller."""
-    app = kernel.apps.get(app_id)
-    return app is None or (
-        clearance.can_access(app.default_data_policy)
-        and all(clearance.can_access(action.output_policy) for action in app.actions.values())
-        and all(clearance.can_access(resource.data_policy) for resource in app.resources.values())
-    )
+    """The kernel owns this rule, so inbound MCP and the model-facing `inspect` can never disagree about a catalog."""
+    return kernel.catalog_visible_to(app_id, clearance)
 
 
 def _hidden_catalog_ids(kernel: Any, clearance: Clearance) -> frozenset:
@@ -757,7 +751,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             ]
             flat_targets = [
                 name for name, spec in sorted(kernel.targets.items())
-                if not spec.hidden_from_flat_prefix and clearance.can_access(spec.output_policy)
+                if not spec.hidden_from_flat_prefix and kernel.metadata_visible_to(spec, clearance)
             ]
             note = (f" Apps: {'; '.join(app_lines)}." if app_lines else "") + (f" Direct targets: {', '.join(flat_targets)}." if flat_targets else "")
             tools = [
@@ -769,7 +763,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
                 {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect),
                  "_meta": {"io.sxp/effect": s.effect.value, "io.sxp/policy": s.output_policy.to_dict()}}
                 for n, s in kernel.targets.items()
-                if clearance.can_access(s.output_policy)
+                if kernel.metadata_visible_to(s, clearance)
             ]
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 

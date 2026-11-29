@@ -258,6 +258,7 @@ class AgentKernel:
         self._idempotency_inflight: Set[Tuple[str, str, str]] = set()
         self._pending: Dict[str, PendingCall] = {}
         self._uncertain: Dict[str, Dict[str, Any]] = {}  # receipts for calls whose outcome is unknown; the hold itself is in the state store
+        self._uncertain_synced = False  # whether the receipts a scannable store already holds (after a restart) have been loaded
         self._has_long_running = False
 
     def _invalidate_prefix_cache(self) -> None:
@@ -325,43 +326,93 @@ class AgentKernel:
         return head
 
     @staticmethod
-    def verify_audit_chain(entries: List[Dict[str, Any]], checkpoints: Optional[Iterable[Tuple[str, int]]] = None) -> bool:
+    def verify_audit_chain(entries: List[Dict[str, Any]], checkpoints: Optional[Iterable[Tuple[str, int]]] = None, *, allow_truncated: bool = False) -> bool:
         """Verify hash-chain integrity of an exported SXP audit log.
 
         A chain alone proves consistency, not authenticity: whoever can write the whole log can rewrite it and
         recompute every hash. Pass the `(root_hash, seq)` pairs a host shipped to an external sink and the log
-        must also contain each one unchanged. A log shorter than a checkpoint has lost its tail and fails; a
-        checkpoint older than the first retained entry (see `max_audit_entries`) cannot be checked and is skipped.
+        must also contain each one unchanged. A log shorter than a checkpoint has lost its tail and fails.
+
+        A checkpoint older than the first retained entry cannot be checked, and it fails by default. Deleting the
+        head of a log leaves a suffix that is still internally consistent, so skipping such anchors would let that
+        cut pass. A log that legitimately rolled over (see `max_audit_entries`) looks exactly the same, so
+        `allow_truncated=True` is the operator saying "this log is a ring buffer". Use `verify_audit_chain_report`
+        to see which anchors were checked and why a log failed.
+        """
+        return AgentKernel.verify_audit_chain_report(entries, checkpoints, allow_truncated=allow_truncated)["ok"]
+
+    @staticmethod
+    def verify_audit_chain_report(entries: List[Dict[str, Any]], checkpoints: Optional[Iterable[Tuple[str, int]]] = None, *, allow_truncated: bool = False) -> Dict[str, Any]:
+        """`verify_audit_chain` with the evidence: `ok`, a `reason` code, a `message`, and what was and was not checked.
+
+        Reasons for `ok=False`: `malformed_entry`, `genesis_mismatch`, `chain_broken` and `hash_mismatch` (the log is
+        inconsistent: tampered or corrupt), `malformed_anchor`, `anchor_mismatch` (an entry no longer matches an anchor:
+        rewritten), `tail_truncated` (entries after an anchor are gone), `entry_missing` (an anchor falls inside the
+        retained range but its entry is absent), and `anchor_before_window` (an anchor predates the oldest retained
+        entry: a rolled-over log and a cut head cannot be told apart from the log alone). `ok=True` has reason `ok`, or
+        `ok_truncated` when `allow_truncated` let anchors older than the window go unchecked.
+        `anchors_unverifiable` lists those anchors' sequence numbers and `anchors_checked` counts the ones that matched.
         """
         anchors = list(checkpoints or ())
+        first_seq = entries[0].get("seq") if entries else None
+        last_seq = entries[-1].get("seq") if entries else None
+        report: Dict[str, Any] = {
+            "ok": False, "reason": "", "message": "", "entries": len(entries), "first_seq": first_seq, "last_seq": last_seq,
+            "head_dropped": isinstance(first_seq, int) and first_seq > 1, "anchors_checked": 0, "anchors_unverifiable": [],
+        }
+
+        def fail(reason: str, message: str, **extra: Any) -> Dict[str, Any]:
+            report.update(ok=False, reason=reason, message=message, **extra)
+            return report
+
         if not entries:
-            return not anchors
+            if anchors:
+                return fail("tail_truncated", "The log is empty but anchors exist, so every entry was lost.")
+            report.update(ok=True, reason="ok", message="The log is empty and no anchors were given.")
+            return report
         for i, entry in enumerate(entries):
             if "entry_hash" not in entry or "prev_hash" not in entry:
-                return False
+                return fail("malformed_entry", f"Entry {i} has no hash fields.", at_index=i)
             if i == 0:
                 if entry.get("seq") == 1 and entry["prev_hash"] != _GENESIS_AUDIT_HASH:
-                    return False
-            else:
-                if entry["prev_hash"] != entries[i - 1]["entry_hash"]:
-                    return False
+                    return fail("genesis_mismatch", "The first entry does not start from the genesis hash.", at_index=i)
+            elif entry["prev_hash"] != entries[i - 1]["entry_hash"]:
+                return fail("chain_broken", f"Entry {i} does not follow entry {i - 1}.", at_index=i)
             body = {k: v for k, v in entry.items() if k != "entry_hash"}
             if content_hash(body) != entry["entry_hash"]:
-                return False
-        if anchors:
-            by_seq = {entry.get("seq"): entry for entry in entries}
-            first = entries[0].get("seq")
-            for anchor in anchors:
-                if not isinstance(anchor, (tuple, list)) or len(anchor) != 2 or not isinstance(anchor[0], str) or type(anchor[1]) is not int:
-                    return False
-                root_hash, seq = anchor
-                entry = by_seq.get(seq)
-                if entry is not None:
-                    if entry["entry_hash"] != root_hash:
-                        return False
-                elif not isinstance(first, int) or seq >= first:
-                    return False  # inside or beyond the retained range but absent: the log was cut or rewritten
-        return True
+                return fail("hash_mismatch", f"Entry {i} does not match its own hash.", at_index=i)
+        by_seq = {entry.get("seq"): entry for entry in entries}
+        for anchor in anchors:
+            if not isinstance(anchor, (tuple, list)) or len(anchor) != 2 or not isinstance(anchor[0], str) or type(anchor[1]) is not int:
+                return fail("malformed_anchor", "An anchor must be a (root_hash, seq) pair.")
+            root_hash, seq = anchor
+            entry = by_seq.get(seq)
+            if entry is not None:
+                if entry["entry_hash"] != root_hash:
+                    return fail("anchor_mismatch", f"Entry {seq} differs from the anchor you hold: the log was rewritten.", at_seq=seq)
+                report["anchors_checked"] += 1
+            elif not isinstance(first_seq, int):
+                return fail("malformed_entry", "The first entry has no sequence number, so no anchor can be placed.")
+            elif isinstance(last_seq, int) and seq > last_seq:
+                return fail("tail_truncated", f"The log ends at {last_seq}, before the anchor at {seq}: its tail was cut.", at_seq=seq)
+            elif seq >= first_seq:
+                return fail("entry_missing", f"The anchor at {seq} falls inside the retained range but its entry is absent.", at_seq=seq)
+            else:
+                report["anchors_unverifiable"].append(seq)
+        unverifiable = report["anchors_unverifiable"]
+        if unverifiable and not allow_truncated:
+            return fail(
+                "anchor_before_window",
+                f"{len(unverifiable)} anchor(s) predate the oldest retained entry ({first_seq}). A log that rolled over and a log whose head was cut look "
+                "the same, so this fails. Pass allow_truncated=True only when this log is a ring buffer and you keep the older segments elsewhere.",
+            )
+        if unverifiable:
+            report.update(ok=True, reason="ok_truncated", message=(
+                f"{len(unverifiable)} anchor(s) predate the oldest retained entry ({first_seq}) and were not checked; {report['anchors_checked']} matched."
+                + (" No anchor authenticated this log." if not report["anchors_checked"] else "")))
+        else:
+            report.update(ok=True, reason="ok", message=f"The chain is consistent and {report['anchors_checked']} anchor(s) matched.")
+        return report
 
     def rollback_all_lifo(self) -> Dict[str, Any]:
         res = self.effects.rollback_all_lifo()
@@ -543,7 +594,7 @@ class AgentKernel:
     def read_resource(self, uri: str, *, subscribe: bool = False, ttl_ms: int = 60_000, current_ms: Optional[int] = None, caller_clearance: Optional[Clearance] = None) -> Dict[str, Any]:
         connector = self._resource_index.get(uri)
         if connector is None:
-            raise SXPError("UNKNOWN_RESOURCE", f"Resource URI '{uri}' not found.", f"Available: {sorted(self._resource_index.keys())}.")
+            raise SXPError("UNKNOWN_RESOURCE", f"Resource URI '{uri}' not found.", "Read the app catalog for the resources you may use.")  # never list them: that would name what a catalog hides
         res_spec = connector.resources[uri]
         branch = self.active_branch
         cap = self._branch_capabilities[branch]
@@ -968,7 +1019,7 @@ class AgentKernel:
     ) -> Tuple[TargetSpec, Capability, DataPolicy, bool]:
         spec = self.targets.get(target)
         if spec is None:
-            raise SXPError("UNKNOWN_TARGET", f"Target '{target}' is not registered.", f"Available: {sorted(self.targets.keys())}.")
+            raise SXPError("UNKNOWN_TARGET", f"Target '{target}' is not registered.", "Check the name against the catalog you were shown.")  # never list targets: that would name what a catalog hides
         if profile_payload:
             enforce_invariant_dominance(profile_payload)
 
@@ -1342,8 +1393,11 @@ class AgentKernel:
     def _reserve_call(self, ctx: _CallContext) -> None:
         """Last admission step, after any credential is resolved: hash the arguments and hold the rail reservations."""
         ctx.args_hash = ctx.args_hash or content_hash(ctx.args)
-        if ctx.rail_increments and len(self._uncertain) >= _MAX_UNCERTAIN:
-            raise SXPError("UNCERTAIN_CAPACITY", "Too many calls have an unreconciled outcome.", "Check the external system, then reconcile_spend() each receipt.")
+        if ctx.rail_increments:
+            if not self._uncertain_synced or len(self._uncertain) >= _MAX_UNCERTAIN:
+                self._sync_uncertain()  # holds from before a restart count toward the ceiling, and another worker may have reconciled some
+            if len(self._uncertain) >= _MAX_UNCERTAIN:
+                raise SXPError("UNCERTAIN_CAPACITY", "Too many calls have an unreconciled outcome.", "Check the external system, then reconcile_spend() each receipt.")
         self._reserve_rails(ctx.rail_increments)
         ctx.reservations = ctx.rail_increments
 
@@ -1375,15 +1429,31 @@ class AgentKernel:
         self._record_audit("call.uncertain", branch=ctx.branch, target=ctx.target, effect=ctx.spec.effect.value, status="OUTCOME_UNCERTAIN", details={"receipt": receipt, "args_hash": ctx.args_hash, "code": code})
         return receipt
 
-    def uncertain_spend(self) -> List[Dict[str, Any]]:
-        """Receipts this kernel holds for calls whose outcome is unknown, oldest first. Hold amounts are per spend rail.
+    def _sync_uncertain(self) -> None:
+        """Make the receipts in memory the receipts in the state store, when the store can list them.
 
-        Only receipts issued by this process are listed. After a restart a durable `state_store` still holds
-        the amounts and `reconcile_spend` still accepts a receipt id the host kept (from the `call.uncertain` audit event).
+        The store is the source of truth: it is where the held amounts live, it survives a restart, and a shared
+        store is reconciled by other workers too. A custom store without `scan_prefix` keeps per-process receipts.
         """
+        self._uncertain_synced = True
+        scan = getattr(self.state_store, "scan_prefix", None)
+        if scan is None:
+            return
+        prefix = "uncertain:"
+        self._uncertain = {key[len(prefix):]: deepcopy(record) for key, record in scan(prefix) if isinstance(record, dict) and "holds" in record}
+
+    def uncertain_spend(self) -> List[Dict[str, Any]]:
+        """Receipts for calls whose outcome is unknown and not yet reconciled, oldest first. Hold amounts are per spend rail.
+
+        Read-only. With a store that can list its keys (`MemoryStateStore`, `SQLiteStateStore`) this finds every open
+        receipt, including ones issued before a restart or by another worker on the same store, so a host that
+        lost the receipt id can still recover. A custom `state_store` without `scan_prefix` lists only the receipts
+        this process issued; `reconcile_spend` still accepts any id the host kept from the `call.uncertain` audit event.
+        """
+        self._sync_uncertain()
         return [
             {**{k: v for k, v in record.items() if k != "holds"}, "held": {hold["rail"]: hold["amount"] for hold in record["holds"]}}
-            for record in sorted(self._uncertain.values(), key=lambda r: r["created_ms"])
+            for record in sorted(self._uncertain.values(), key=lambda r: (r["created_ms"], r["receipt"]))  # a tie in one millisecond still lists the same way every time
         ]
 
     def reconcile_spend(self, receipt: str, *, committed: bool) -> Dict[str, Any]:
@@ -1867,6 +1937,8 @@ class AgentKernel:
         branch = self.active_branch
         cap = self._branch_capabilities[branch]
         clearance = cap.clearance.intersect(self.substrate_clearance) if for_model else cap.clearance
+        if self._catalog_withheld(ref_or_uri, cap.clearance, clearance):
+            raise PrivacyViolationError("That catalog is above the caller's clearance.", "Use a caller cleared for every target in it.")
         was_pending = ref_or_uri in self._pending
         try:
             if was_pending:
@@ -1904,10 +1976,11 @@ class AgentKernel:
         if not use_flat:
             return build_native_tool_schemas()
         cap = self._branch_capabilities[self.active_branch]
+        reader = cap.clearance.intersect(self.substrate_clearance)
         eligible = [
             {"name": s.name, "effect": s.effect.value, "description": s.description, "input_schema": s.input_schema}
             for s in self.targets.values()
-            if cap.clearance.can_access(s.output_policy)
+            if self.metadata_visible_to(s, cap.clearance, reader)
         ]
         chosen = select_relevant_targets(eligible, query=query, max_tools=max_tools, router=self.tool_router)
         return build_flat_tool_schemas(chosen, include_inspect=include_inspect)
@@ -1956,8 +2029,7 @@ class AgentKernel:
         return self.call(target, args, preview=preview, confirm_token=token)
 
     def branch(self, op: str, name: str, *, reason: str = "") -> Dict[str, Any]:
-        if self.projector.mode == "unified":
-            self._invalidate_prefix_cache()
+        self._invalidate_prefix_cache()  # the prefix names only what the active branch's clearance may learn, in every mode
         if op == "switch":
             if name not in self._branch_capabilities or name.startswith("_"):
                 raise SXPError("UNKNOWN_BRANCH", "Unknown host branch.")
@@ -1989,14 +2061,48 @@ class AgentKernel:
         cap = self._branch_capabilities[branch]
         return self._pre_taint_capabilities.get(branch, cap) if self._allows_human_ratified_tainted() else cap
 
+    @staticmethod
+    def _may_learn(output_policy: DataPolicy, metadata_policy: Optional[DataPolicy], clearance: Clearance, reader: Optional[Clearance] = None) -> bool:
+        return clearance.can_access(output_policy) and (clearance if reader is None else reader).can_access(metadata_policy or output_policy)
+
+    def metadata_visible_to(self, spec: TargetSpec, clearance: Clearance, reader: Optional[Clearance] = None) -> bool:
+        """The one rule for who may learn that a target exists: its name, effect, description and input schema.
+
+        The caller must be cleared for the target's output, and whoever reads the metadata for its `metadata_policy`,
+        which defaults to the output policy. `reader` is the narrower party when there is one (a model behind its
+        substrate) and defaults to the caller. The immutable prefix, flat export, catalog snapshots, inbound MCP and
+        the A2A card all apply this rule, so no listing shows what another one hides.
+        """
+        return self._may_learn(spec.output_policy, spec.metadata_policy, clearance, reader)
+
+    def catalog_visible_to(self, app_id: str, clearance: Clearance, reader: Optional[Clearance] = None) -> bool:
+        """A catalog snapshot is stored as PUBLIC, yet it names every action and resource of its app. It is visible only
+        to a caller cleared for all of them (and for the app's default policy), so it can never reveal what a listing
+        hides from the same caller. The stored snapshot and its content-addressed id never change."""
+        app = self.apps.get(app_id)
+        if app is None:
+            return True
+        view = clearance if reader is None else reader
+        return (
+            view.can_access(app.default_data_policy)
+            and all(self._may_learn(action.output_policy, action.metadata_policy, clearance, reader) for action in app.actions.values())
+            and all(view.can_access(resource.data_policy) for resource in app.resources.values())
+        )
+
+    def _catalog_withheld(self, ref: str, clearance: Clearance, reader: Optional[Clearance] = None) -> bool:
+        handle = self.store.get_handle(ref) if isinstance(ref, str) else None
+        return handle is not None and any(
+            catalog.ref_id == handle.ref_id and not self.catalog_visible_to(app_id, clearance, reader)
+            for app_id, catalog in self._app_catalog_refs.items()
+        )
+
     def _model_target_visible(self, spec: TargetSpec, branch: str) -> bool:
         cap = self._model_call_cap(branch)
         try:
             cap.permits(spec.name, spec.effect)
         except SXPError:
             return False
-        model = cap.clearance.intersect(self.substrate_clearance)
-        return cap.clearance.can_access(spec.output_policy) and model.can_access(spec.metadata_policy or spec.output_policy)
+        return self.metadata_visible_to(spec, cap.clearance, cap.clearance.intersect(self.substrate_clearance))
 
     def _ordered_model_targets(self, query: Optional[str], branch: str) -> list[TargetSpec]:
         eligible = [spec for spec in self.targets.values() if self._model_target_visible(spec, branch)]
@@ -2053,7 +2159,7 @@ class AgentKernel:
         handle = self.store.get_handle(ref)
         if handle is None:
             raise SXPError("UNKNOWN_REF", "Reference is unavailable.")
-        if not clearance.can_access(handle.policy):
+        if not clearance.can_access(handle.policy) or self._catalog_withheld(ref, cap.clearance, clearance):
             return {"ref": handle.short_id, "value": None, "truncated": False, "redacted": True}
         value, truncated = bounded_value(self.store.get_l2(ref, clearance=clearance), self.projector.preview_budget_chars)
         return {"ref": handle.short_id, "value": value, "truncated": truncated, "redacted": False}
@@ -2065,14 +2171,19 @@ class AgentKernel:
             if self._cached_prefix is None:
                 self._cached_prefix = "Call tools by target. Use inspect(catalog, query) to find other tools.\n" + "\n".join(self._catalog_view(branch=self.active_branch))
             return self._cached_prefix
+        cap = self._branch_capabilities[self.active_branch]
+        reader = cap.clearance.intersect(self.substrate_clearance)  # the prefix is read by the model, so it names only what the model may learn
         if self.projector.mode == "flat":
-            eligible = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description} for s in self.targets.values()]
+            eligible = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description}
+                        for s in self.targets.values() if self.metadata_visible_to(s, cap.clearance, reader)]
             chosen = select_relevant_targets(eligible, query=query, max_tools=max_tools, router=self.tool_router)
             return self.projector.build_immutable_prefix(rails=self.rails, available_targets=chosen, connected_apps=None)
         if self._cached_prefix is not None:
             return self._cached_prefix
-        targets = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description} for s in self.targets.values() if not s.hidden_from_flat_prefix]
-        apps = [{"app_id": aid, "catalog_ref": ref.short_id, "l0_summary": ref.l0_summary} for aid, ref in self._app_catalog_refs.items()]
+        targets = [{"name": s.name, "effect": s.effect.value, "supports_preview": s.supports_preview, "description": s.description}
+                   for s in self.targets.values() if not s.hidden_from_flat_prefix and self.metadata_visible_to(s, cap.clearance, reader)]
+        apps = [{"app_id": aid, "catalog_ref": ref.short_id, "l0_summary": ref.l0_summary}
+                for aid, ref in self._app_catalog_refs.items() if self.catalog_visible_to(aid, cap.clearance, reader)]
         self._cached_prefix = self.projector.build_immutable_prefix(rails=self.rails, available_targets=targets, connected_apps=apps)
         return self._cached_prefix
 
