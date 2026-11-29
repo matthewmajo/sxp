@@ -21,7 +21,7 @@ SXP sits between a model and its tools. The model proposes a call. Your runtime 
 
 - **150 tools → 10 catalog entries.** Give the model one line per server. It can inspect a reference when it needs the full schema.
 - **Read an untrusted document → shed write access.** A host can pass validated fields and their source reference to a separate context, or approve one exact preview under an opt-in rail.
-- **2,000 guarded reads in 380 ms.** A local Python run measured about 5,300 calls/sec with three rails configured. Model, storage on disk, and network latency are outside this measurement.
+- **2,000 guarded reads in about 0.4 seconds.** Local Python runs of `benchmarks/attack_and_token_bench.py` measured roughly 4,400 to 5,300 calls/sec with three rails configured, and it varies with the machine and its load. Model, storage on disk, and network latency are outside this measurement.
 
 ## Quickstarts
 
@@ -105,6 +105,8 @@ python3 -m sxp proxy --config .mcp.json --http 8765 --token-env SXP_PROXY_TOKEN
 
 The proxy is MCP in, SXP rails, MCP out. Callers start **untrusted and read-only**: they can list, read and preview, and no write runs until you raise `--max-effect` and say you vouch for the arguments with `--trusted-input`. Rails still apply after that, and the command line has no approval channel, so irreversible tools stay out of reach.
 
+**What the proxy does not do:** it decides each call on its own, so it does **not** track taint from one call to the next, in either mode. Its protection against a model steered by untrusted content is the read-only default, not a memory of what the model read, and `--trusted-input` means you vouch that the client is not steered. If a write must be refused because an earlier read was untrusted, embed `AgentKernel` instead (the Python recipe above) and keep the session on one branch. [SECURITY.md](SECURITY.md#mcp-guard-proxy-and-inbound-mcp) lists what the proxy enforces and what needs the embedded kernel. `sxp host-config` prints the same two reminders to stderr, so its JSON on stdout still pipes.
+
 A server never decides what its own tools may do. Every upstream tool counts as `unverified_write` until you pin it on the server's entry, so no upstream tool runs through the proxy until you do:
 
 ```json
@@ -170,7 +172,7 @@ Offline synthetic fixtures, CPython 3.13.3 on Windows, in-process memory backend
 | Measurement | Observed |
 | --- | ---: |
 | Full tool catalog → initial SXP prefix | 23,286 → 1,331 characters (94.3% smaller) |
-| Guarded read throughput, one local run | 5,261 calls/sec |
+| Guarded read throughput, local runs | about 4,400 to 5,300 calls/sec |
 | Scripted policy decisions | 4 of 4 requests blocked as expected |
 | Host-triggered rollback after a fixture failure | Both reservations released |
 
