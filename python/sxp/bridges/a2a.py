@@ -128,7 +128,7 @@ class A2ABridge:
         skills = [
             {"id": n, "name": n, "description": s.description or f"Execute {n}", "tags": [s.effect.value]}
             for n, s in sorted(self.kernel.targets.items())
-            if self.caller_clearance.can_access(s.output_policy)
+            if self.kernel.metadata_visible_to(s, self.caller_clearance)
         ]
         card = {
             "name": self.kernel.agent_id, "description": f"Run registered tools on {self.kernel.agent_id}.",

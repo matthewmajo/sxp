@@ -4,14 +4,19 @@ Every test here has a guard behind it that, if removed, makes the test fail. Spe
 MCP effect classification are covered next to the code they pin, in `test_call_parity.py` and `test_mcp_guard_proxy.py`.
 """
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError
 
 from sxp import AgentKernel, AppConnector, Capability, CoreEnvelope, DataClassification, DataPolicy, EffectClass, HardRail
+from sxp.__main__ import host_config_notes
 from sxp.bridges.mcp import connect_mcp_config, wrap_mcp_server
 from sxp.canonical import content_hash
 from sxp.state import MemoryStateStore, SQLiteStateStore
@@ -227,6 +232,232 @@ class ReceiptDurabilityTests(unittest.TestCase):
                 after.close()
 
 
+class HeldSpendRecoveryTests(unittest.TestCase):
+    """A host that lost every receipt id can still find and settle its holds.
+
+    A crash takes the in-memory audit log, and with it the `call.uncertain` event that carried the receipt id, so the
+    only thing left is the durable store. These tests deliberately never keep the id the failing call raised.
+    """
+
+    def build(self, store):
+        kernel = AgentKernel(capability=Capability(max_effect=EffectClass.IDEMPOTENT), rails=[HardRail.max_spend(100, "amount")], state_store=store)
+
+        def pay(args):
+            raise ConnectionResetError("closed after sending")
+
+        kernel.register_tool("pay", pay, effect=EffectClass.IDEMPOTENT)
+        return kernel
+
+    def crash_after_holds(self, path, amounts):
+        store = SQLiteStateStore(path)
+        try:
+            kernel = self.build(store)
+            for amount in amounts:
+                with self.assertRaises(SXPError) as caught:
+                    kernel.call("pay", {"amount": amount})
+                self.assertEqual(caught.exception.code, "OUTCOME_UNCERTAIN")  # the receipt on the exception is dropped here
+        finally:
+            store.close()
+
+    def test_holds_issued_in_the_same_millisecond_list_in_one_fixed_order(self):
+        # Receipt ids are random, so a tie on `created_ms` must not fall back on whatever order a store happened to return. A store that
+        # lists its keys returns them sorted, and one that cannot list keeps receipts in the order they were issued, so only the kernel's own
+        # tie-break makes the two agree.
+        class Opaque:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                if name == "scan_prefix":
+                    raise AttributeError(name)
+                return getattr(self._inner, name)
+
+        for label, store in (("a store that lists", MemoryStateStore()), ("a store that cannot list", Opaque(MemoryStateStore()))):
+            with self.subTest(label):
+                kernel = self.build(store)
+                with mock.patch("sxp.kernel.now_ms", return_value=1_700_000_000_000):  # a frozen clock puts every hold in one millisecond
+                    for _ in range(8):
+                        with self.assertRaises(SXPError):
+                            kernel.call("pay", {"amount": 5})  # 8 x 5 fits under the cap of 100
+                listed = kernel.uncertain_spend()
+                self.assertEqual(len(listed), 8)
+                self.assertEqual(len({record["created_ms"] for record in listed}), 1, "the clock really was frozen")
+                receipts = [record["receipt"] for record in listed]
+                self.assertEqual(receipts, sorted(receipts))
+                self.assertEqual(receipts, [record["receipt"] for record in kernel.uncertain_spend()])
+
+    def test_a_fresh_kernel_discovers_open_receipts_and_settles_each_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite"
+            self.crash_after_holds(path, [30, 50])
+            store_a, store_b = SQLiteStateStore(path), SQLiteStateStore(path)  # two workers restart on the same store
+            try:
+                a, b = self.build(store_a), self.build(store_b)
+                self.assertEqual(a.export_audit_log(), [])  # nothing survived in memory
+                found = a.uncertain_spend()
+                # Oldest first, but two holds issued in the same millisecond have no defined order between them, so identify them by amount.
+                self.assertEqual(sorted(record["held"]["max_amount_100"] for record in found), [30, 50])
+                self.assertEqual([record["created_ms"] for record in found], sorted(record["created_ms"] for record in found))
+                self.assertEqual([record["receipt"] for record in found], [record["receipt"] for record in a.uncertain_spend()])  # and the order is stable
+                self.assertEqual({record["target"] for record in found}, {"pay"})
+                self.assertTrue(all(record["receipt"].startswith("spd_") and record["args_hash"] for record in found))
+                with self.assertRaises(HardRailViolationError):
+                    a.call("pay", {"amount": 30})  # 80 is still held, so 30 more does not fit
+
+                by_amount = {record["held"]["max_amount_100"]: record["receipt"] for record in found}
+                first, second = by_amount[30], by_amount[50]
+                self.assertEqual(a.reconcile_spend(first, committed=False)["outcome"], "released")
+                with self.assertRaises(SXPError) as raced:
+                    b.reconcile_spend(first, committed=False)  # the other worker already settled it, so it cannot settle twice
+                self.assertEqual(raced.exception.code, "UNKNOWN_RECEIPT")
+                self.assertEqual([record["receipt"] for record in b.uncertain_spend()], [second])  # b sees a's settlement, not a stale copy
+                self.assertEqual(b.reconcile_spend(second, committed=True)["outcome"], "committed")
+                self.assertEqual((a.uncertain_spend(), b.uncertain_spend()), ([], []))
+
+                # 30 was released and 50 stays counted for good: 50 + 60 does not fit, 50 + 40 does.
+                with self.assertRaises(HardRailViolationError):
+                    a.call("pay", {"amount": 60})
+                with self.assertRaises(SXPError) as admitted:
+                    a.call("pay", {"amount": 40})  # admitted, so the budget really came back; the tool then fails as it always does
+                self.assertEqual(admitted.exception.code, "OUTCOME_UNCERTAIN")
+            finally:
+                store_a.close()
+                store_b.close()
+
+    def test_listing_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite"
+            self.crash_after_holds(path, [40])
+            store = SQLiteStateStore(path)
+            try:
+                kernel = self.build(store)
+                for _ in range(3):
+                    self.assertEqual(len(kernel.uncertain_spend()), 1)
+                with self.assertRaises(HardRailViolationError):
+                    kernel.call("pay", {"amount": 70})  # listing did not release anything
+            finally:
+                store.close()
+
+    def test_the_capacity_ceiling_counts_holds_that_survived_the_restart(self):
+        with mock.patch("sxp.kernel._MAX_UNCERTAIN", 2):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "state.sqlite"
+                self.crash_after_holds(path, [10, 10])
+                store = SQLiteStateStore(path)
+                try:
+                    kernel = self.build(store)
+                    with self.assertRaises(SXPError) as full:
+                        kernel.call("pay", {"amount": 5})  # a fresh process must not start at zero holds and drift past the ceiling
+                    self.assertEqual(full.exception.code, "UNCERTAIN_CAPACITY")
+                    kernel.reconcile_spend(kernel.uncertain_spend()[0]["receipt"], committed=False)
+                    with self.assertRaises(SXPError) as admitted:
+                        kernel.call("pay", {"amount": 5})
+                    self.assertEqual(admitted.exception.code, "OUTCOME_UNCERTAIN")  # room again once one is settled
+                finally:
+                    store.close()
+
+    def test_a_store_that_cannot_list_keeps_per_process_receipts_and_still_settles_a_known_id(self):
+        class Opaque:
+            """A custom store with only the required StateStore methods, as a third-party store written before `scan_prefix` would be."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                if name == "scan_prefix":
+                    raise AttributeError(name)
+                return getattr(self._inner, name)
+
+        shared = MemoryStateStore()
+        first, second = self.build(Opaque(shared)), self.build(Opaque(shared))
+        with self.assertRaises(SXPError) as caught:
+            first.call("pay", {"amount": 20})
+        receipt = caught.exception.receipt
+        self.assertEqual(len(first.uncertain_spend()), 1)  # this process issued it, so it lists it
+        self.assertEqual(second.uncertain_spend(), [])  # without scan_prefix another kernel cannot discover it: the documented limit
+        self.assertEqual(second.reconcile_spend(receipt, committed=False)["outcome"], "released")  # but a kept id still settles, once
+        with self.assertRaises(SXPError):
+            first.reconcile_spend(receipt, committed=False)
+
+
+class StateScanTests(unittest.TestCase):
+    def stores(self, tmp):
+        return {"memory": MemoryStateStore(), "sqlite": SQLiteStateStore(Path(tmp) / "scan.sqlite")}
+
+    def test_scan_prefix_is_exact_sorted_and_read_only_on_both_built_in_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, store in self.stores(tmp).items():
+                with self.subTest(name):
+                    for key, value in (("uncertain:b", {"n": 2}), ("uncertain:a", {"n": 1}), ("other:uncertain:x", 9), ("nonce:q", 1)):
+                        store.set(key, value)
+                    self.assertEqual(store.scan_prefix("uncertain:"), [("uncertain:a", {"n": 1}), ("uncertain:b", {"n": 2})])
+                    self.assertEqual(store.scan_prefix("nothing:"), [])
+                    self.assertEqual(store.scan_prefix("uncertain:"), [("uncertain:a", {"n": 1}), ("uncertain:b", {"n": 2})])  # scanning removes nothing
+                    if hasattr(store, "close"):
+                        store.close()
+
+    def test_a_prefix_is_text_not_a_pattern(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, store in self.stores(tmp).items():
+                with self.subTest(name):
+                    for key in ("a_b:1", "axb:2", "100%:1", "1005:2", "a%b:3"):
+                        store.set(key, key)
+                    self.assertEqual([key for key, _ in store.scan_prefix("a_b:")], ["a_b:1"])  # `_` is not a wildcard
+                    self.assertEqual([key for key, _ in store.scan_prefix("100%:")], ["100%:1"])  # nor is `%`
+                    if hasattr(store, "close"):
+                        store.close()
+
+    def test_an_expired_key_is_not_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, store in self.stores(tmp).items():
+                with self.subTest(name):
+                    store.set("lease:old", 1, ttl_ms=1)
+                    store.set("lease:live", 2)
+                    time.sleep(0.02)
+                    self.assertEqual(store.scan_prefix("lease:"), [("lease:live", 2)])
+                    if hasattr(store, "close"):
+                        store.close()
+
+
+class HostConfigGuidanceTests(unittest.TestCase):
+    def run_cli(self, *args):
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        return subprocess.run([sys.executable, "-m", "sxp", "host-config", *args], env=env, capture_output=True, text=True)
+
+    def test_the_pinning_note_goes_to_stderr_and_never_into_the_json_on_stdout(self):
+        proc = self.run_cli("--host", "cursor", "--config", ".mcp.json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        config = json.loads(proc.stdout)  # a piped config must still parse
+        self.assertEqual(config["mcpServers"]["sxp"]["args"][:3], ["-m", "sxp", "proxy"])
+        self.assertNotIn("note:", proc.stdout)
+        for needle in ("readOnlyTools", "toolEffects", "--trust-upstream-annotations", "unverified_write"):
+            self.assertIn(needle, proc.stderr)
+
+    def test_the_note_appears_for_every_host_that_gets_a_proxy_entry(self):
+        for host in ("cursor", "vscode", "vscode-legacy", "claude-desktop", "claude-code"):
+            with self.subTest(host):
+                proc = self.run_cli("--host", host)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                json.loads(proc.stdout)
+                self.assertIn("readOnlyTools", proc.stderr)
+
+    def test_serving_your_own_app_has_nothing_to_pin_so_it_prints_no_note(self):
+        proc = self.run_cli("--host", "cursor", "--target", "pkg.mod:app")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        json.loads(proc.stdout)
+        self.assertEqual(proc.stderr, "")
+
+    def test_trusted_input_adds_an_honest_note_about_taint(self):
+        proc = self.run_cli("--host", "cursor", "--config", ".mcp.json", "--trusted-input")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--trusted-input", json.loads(proc.stdout)["mcpServers"]["sxp"]["args"])
+        flowing = " ".join(proc.stderr.split())  # the note wraps lines, so compare the words
+        self.assertIn("taint from one call's result is not carried into the next", flowing)
+        self.assertIn("Embed AgentKernel directly", flowing)
+        self.assertEqual(host_config_notes(proxy=False, trusted_input=False), [])
+        self.assertEqual(len(host_config_notes(proxy=True, trusted_input=True)), 2)
+
+
 def _forge(entries, index):
     """What an attacker who can write the whole log does: change one entry and recompute every hash after it."""
     forged = [dict(entry) for entry in entries]
@@ -314,6 +545,101 @@ class AuditCheckpointTests(unittest.TestCase):
             with self.subTest(invalid):
                 with self.assertRaises(ValueError):
                     AgentKernel(on_checkpoint=lambda root, seq: None, checkpoint_every=invalid)
+
+    def anchored(self, calls=8, every=2, **options):
+        shipped = []
+        kernel = self.kernel(on_checkpoint=lambda root, seq: shipped.append((root, seq)), checkpoint_every=every, **options)
+        for n in range(calls):
+            kernel.call("ping", {"n": n})
+        return kernel.export_audit_log(), shipped
+
+    def test_deleting_the_head_of_a_log_cannot_hide_behind_anchors_that_predate_it(self):
+        log, shipped = self.anchored()
+        cut = log[len(log) // 2:]  # whoever can write the exported log deletes its early entries; what is left is still a chain
+        first = cut[0]["seq"]
+        older = sorted(seq for _, seq in shipped if seq < first)
+        self.assertTrue(older)  # the deleted entries were anchored, and those anchors are exactly what the attacker wants unchecked
+        self.assertTrue(AgentKernel.verify_audit_chain(cut))  # consistency alone cannot see the cut
+        self.assertFalse(AgentKernel.verify_audit_chain(cut, shipped))  # it used to pass: an anchor older than the log was skipped
+        report = AgentKernel.verify_audit_chain_report(cut, shipped)
+        self.assertEqual((report["ok"], report["reason"]), (False, "anchor_before_window"))
+        self.assertEqual(report["anchors_unverifiable"], older)
+        self.assertTrue(report["head_dropped"])
+        self.assertGreater(report["anchors_checked"], 0)  # the anchors inside the log were still checked
+        self.assertIn("allow_truncated", report["message"])
+
+    def test_a_ring_buffer_rollover_is_accepted_only_when_the_operator_says_so_and_is_reported_as_such(self):
+        log, shipped = self.anchored(calls=10, every=2, max_audit_entries=6)
+        self.assertGreater(log[0]["seq"], 1)  # the head really rolled off
+        older = sorted(seq for _, seq in shipped if seq < log[0]["seq"])
+        self.assertTrue(older)
+        self.assertTrue(AgentKernel.verify_audit_chain(log))  # unanchored verification is unchanged
+        self.assertFalse(AgentKernel.verify_audit_chain(log, shipped))
+        self.assertTrue(AgentKernel.verify_audit_chain(log, shipped, allow_truncated=True))
+        report = AgentKernel.verify_audit_chain_report(log, shipped, allow_truncated=True)
+        self.assertEqual((report["ok"], report["reason"]), (True, "ok_truncated"))
+        self.assertEqual(report["anchors_unverifiable"], older)
+        self.assertEqual(report["anchors_checked"], len(shipped) - len(older))
+        self.assertTrue(report["head_dropped"])
+
+    def test_allow_truncated_never_weakens_a_check_inside_the_window(self):
+        log, shipped = self.anchored(calls=10, every=2, max_audit_entries=6)
+        forged = _forge(log, 0)  # rewritten and fully re-hashed from the first retained entry
+        self.assertFalse(AgentKernel.verify_audit_chain(forged, shipped, allow_truncated=True))
+        self.assertEqual(AgentKernel.verify_audit_chain_report(forged, shipped, allow_truncated=True)["reason"], "anchor_mismatch")
+        last = max(seq for _, seq in shipped)
+        cut = [entry for entry in log if entry["seq"] < last]
+        report = AgentKernel.verify_audit_chain_report(cut, shipped, allow_truncated=True)
+        self.assertEqual((report["ok"], report["reason"]), (False, "tail_truncated"))  # a cut tail is never a rollover
+
+    def test_when_every_anchor_predates_the_log_the_report_says_nothing_authenticated_it(self):
+        log, shipped = self.anchored(calls=10, every=2, max_audit_entries=6)
+        first = log[0]["seq"]
+        old_only = [pair for pair in shipped if pair[1] < first]
+        report = AgentKernel.verify_audit_chain_report(log, old_only, allow_truncated=True)
+        self.assertEqual((report["ok"], report["reason"], report["anchors_checked"]), (True, "ok_truncated", 0))
+        self.assertIn("No anchor authenticated this log", report["message"])
+
+    def test_every_failure_has_its_own_reason_and_the_boolean_agrees_with_the_report(self):
+        log, shipped = self.anchored(calls=6, every=1)
+        head = shipped[-1]
+
+        def drop_and_rehash(index):
+            attacked = [dict(entry) for entry in log]
+            del attacked[index]
+            for i in range(index, len(attacked)):
+                if i > 0:
+                    attacked[i]["prev_hash"] = attacked[i - 1]["entry_hash"]
+                attacked[i]["entry_hash"] = content_hash({k: v for k, v in attacked[i].items() if k != "entry_hash"})
+            return attacked
+
+        edited = [dict(entry) for entry in log]
+        edited[2]["status"] = "edited"  # changed without recomputing its hash
+        unlinked = [entry for i, entry in enumerate(log) if i != 2]  # removed without re-linking the chain
+        no_hash = [dict(entry) for entry in log]
+        del no_hash[1]["entry_hash"]
+        bad_genesis = [dict(entry) for entry in log]
+        bad_genesis[0]["prev_hash"] = "sha256:not-genesis"
+        bad_genesis[0]["entry_hash"] = content_hash({k: v for k, v in bad_genesis[0].items() if k != "entry_hash"})
+        cases = {
+            "ok": (log, shipped),
+            "anchor_mismatch": (_forge(log, 1), shipped),
+            "tail_truncated": ([e for e in log if e["seq"] < head[1]], shipped),
+            "entry_missing": (drop_and_rehash(2), shipped),  # an attacker removed an entry and re-linked the chain around it
+            "hash_mismatch": (edited, None),
+            "chain_broken": (unlinked, None),
+            "malformed_entry": (no_hash, None),
+            "genesis_mismatch": (bad_genesis, None),
+            "malformed_anchor": (log, [("only-one",)]),
+        }
+        for reason, (entries, anchors) in cases.items():
+            with self.subTest(reason):
+                report = AgentKernel.verify_audit_chain_report(entries, anchors)
+                self.assertEqual(report["reason"], reason, report["message"])
+                self.assertEqual(report["ok"], reason == "ok")
+                self.assertEqual(AgentKernel.verify_audit_chain(entries, anchors), report["ok"])
+        self.assertEqual(AgentKernel.verify_audit_chain_report([], shipped)["reason"], "tail_truncated")
+        self.assertEqual(AgentKernel.verify_audit_chain_report([])["reason"], "ok")
 
 
 class CatalogTaintTests(unittest.TestCase):

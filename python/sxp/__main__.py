@@ -3,8 +3,9 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from .apps import AppConnector
 from .bridges.mcp import serve_mcp_stdio
 from .bridges.mcp_proxy import serve_cli
@@ -43,6 +44,24 @@ def build_host_config(
     if host in ("vscode", "vscode-legacy"):
         return {"servers": {server_name: {"type": "stdio", **entry}}}
     return {"mcpServers": {server_name: entry}}
+
+
+def host_config_notes(*, proxy: bool, trusted_input: bool) -> List[str]:
+    """First-run guidance for the config `host-config` prints. It goes to stderr, so piped JSON stays valid."""
+    notes: List[str] = []
+    if proxy:
+        notes.append(
+            "note: this gateway starts read-only, and every upstream tool counts as unverified_write until you pin it, so no upstream tool runs yet.\n"
+            '      On each server entry of your upstream config add "sxp": {"readOnlyTools": ["tool", ...]} for reads, or\n'
+            '      "sxp": {"toolEffects": {"tool": "idempotent"}} for another effect. Only for a server you operate yourself,\n'
+            "      add --trust-upstream-annotations to the args above so its own readOnlyHint/idempotentHint are believed."
+        )
+    if trusted_input:
+        notes.append(
+            "note: --trusted-input vouches for the arguments callers send. Each call runs in its own branch, so taint from one call's result is not\n"
+            "      carried into the next. Rails still apply. Embed AgentKernel directly if you need taint tracked across calls."
+        )
+    return notes
 
 
 def _load_object(spec: str) -> Any:
@@ -124,6 +143,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error(str(error))
     if args.cmd == "host-config":
         print(json.dumps(build_host_config(args.host, server_name=args.name, target=args.target, proxy_config=args.config, progressive=not args.flat, trusted_input=args.trusted_input, max_effect=args.max_effect or EffectClass.READ), indent=2))
+        for note in host_config_notes(proxy=args.target is None, trusted_input=args.trusted_input):
+            print(note, file=sys.stderr)
         return 0
     if args.cmd == "serve":
         obj = _load_object(args.target)
