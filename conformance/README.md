@@ -13,4 +13,4 @@ Both SDKs also run [result projection fixtures](result-projection.json) against 
 
 The `installed-packages` CI job builds the wheel, source distribution and npm tarball, then installs the wheel and tarball outside the checkout on Python 3.10 and Node 24. The `interop.py` and `interop.mjs` fixtures exercise signed HTTP in both directions, identical result REF IDs for ordinary and projected outputs, per-client rails, replay rejection, and the MCP reference server over stdio. The job uploads the tested archives as `sxp-distributions`.
 
-The installed milestone tests exercise reviewed tool contracts, grants, direct server annotations and internal REF piping from both distributions.
+The installed milestone tests exercise reviewed tool contracts, grants, direct server annotations, internal REF piping, branch checkpoints, skill activation and the sidecar CLI from both distributions. Shared fixtures also cover chained grants, signed leases and transfer descriptors, tool components and skill bundle hashes.

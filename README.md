@@ -57,7 +57,30 @@ finally:
 
 The TypeScript equivalents are `McpServer.tool` and `createMcpServerHandler`. For replicas, supply the same tenant signing key and atomic StateStore. A mutating call returns a preview. A second request echoes its signed state, exact arguments and approval. `TenantRouter` accepts a host authentication callback and builds a kernel per verified security context.
 
-Provider-side SXP enforces local budgets, effects, approval leases and data minimization. An embedded caller that sees the whole session carries taint across vendors.
+### Agent harness · activate a reviewed skill
+
+Create `skills/notes/SKILL.md`, review the whole directory, then run `sxp pin --skill skills/notes` from the workspace root. Store the pins outside the skill directory. Place workspace limits in `AGENTS.md` or `sxp.policy.json`.
+
+```python
+from sxp import AgentKernel
+root = AgentKernel.from_workspace(".")
+skill = root.activate_skill("skills/notes")
+worker = skill.fork(grant_caveat={"max_effect": "read"}, label="lookup")
+print(worker.compaction_manifest())
+```
+
+To use sidecars, put the following hooks in Claude Code settings and run the host from the workspace root. Generic integrations can pipe a JSON event to the same commands with `--format generic`. Include a stable session ID and authoritative tool name, arguments and cost. For MCP tools the hook also requires the current contract.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "sxp hook pre-tool --format claude-code --workspace ."}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "sxp hook post-tool --format claude-code --workspace ."}]}]
+  }
+}
+```
+
+Provider-side SXP enforces local budgets, effects, approval leases and data minimization. A caller or harness that sees the whole session carries taint across vendors. A local shell classifier can check a command and its file arguments before dispatch. Process isolation, executable provenance and operating-system permissions belong to the host.
 
 ### Delegate a bounded mission
 

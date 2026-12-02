@@ -16,3 +16,35 @@ declare module "node:process" {
   export const pid: number;
   export function kill(pid: number, signal: number): boolean;
 }
+declare module "node:fs/promises" {
+  export function realpath(path: string): Promise<string>;
+  export function lstat(path: string): Promise<{isSymbolicLink():boolean; isDirectory():boolean; isFile():boolean}>;
+  export function readFile(path: string): Promise<Uint8Array<ArrayBuffer>>;
+}
+declare module "node:path" {
+  export function resolve(...parts: string[]): string;
+  export function relative(from:string,to:string):string;
+  export function dirname(path:string):string;
+  export function basename(path:string):string;
+  export function join(...parts:string[]):string;
+  export function isAbsolute(path:string):boolean;
+  export const sep: string;
+}
+declare module "node:process" {
+  export const argv: string[];
+  export let exitCode: number;
+  export const stdin: AsyncIterable<Uint8Array> & {isTTY?:boolean};
+  export const stdout: {write(value:string):unknown};
+  export const stderr: {write(value:string):unknown};
+  export function cwd(): string;
+}
+declare module "node:crypto" {
+  export function createHash(algorithm:string): {update(s:string):{digest(format:"hex"):string}};
+}
+declare module "node:process" {
+  const process: {exitCode:number};
+  export default process;
+}
+declare module "node:readline/promises" {
+  export function createInterface(options:{input:unknown;output:unknown}):{question(prompt:string):Promise<string>;close():void};
+}

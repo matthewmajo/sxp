@@ -954,5 +954,79 @@
         "n": 7
       }
     }
+  ],
+  "skill_bundles": [
+    {
+      "contents": {
+        "SKILL.md": "# Notes\n\n```sxp-policy\n{\"max_effect\":\"read\"}\n```\n",
+        "resources/context.txt": "café\n"
+      },
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "40c3d95620d667e99921565660f55e43957d879108c56bb98eb18bca012abb81"
+        },
+        {
+          "path": "resources/context.txt",
+          "sha256": "7b49b9e063bd91a4f9252b413261f5557b9c570aa61516989499f64a62dbcdd6"
+        }
+      ],
+      "bundle_sha256": "58b201ca981d59b9803c223ac38a5375dee671c8f92e2eb0f74e5115a366d1d1"
+    }
+  ],
+  "context_digests": [
+    {
+      "payload": {
+        "domain": "sxp-grant-call-v1",
+        "grant": {
+          "grant_id": "fixture"
+        },
+        "namespace": "main",
+        "quoted_micros": 1000000
+      },
+      "sha256": "4f34ad2440f8dc0285d0ce9358bc975d838b3ea0cc2186118c92bac7c6e522c4"
+    },
+    {
+      "payload": {
+        "domain": "sxp-hook-output-v1",
+        "session": "demo",
+        "data": {
+          "name": "[REDACTED]"
+        }
+      },
+      "sha256": "366720898c5ed327dfcdb83deba0882768c47eac9d9177a5512cc43cdd8e0193"
+    },
+    {
+      "payload": {
+        "domain": "sxp-hook-audit-v1",
+        "prev": null,
+        "seq": 1,
+        "stage": "pre-tool",
+        "tool": "Read",
+        "decision": "allow",
+        "spent_micros": 0,
+        "tainted": false,
+        "ref": null
+      },
+      "sha256": "428071fbb844adfaa7d9fb7e051e9caf43f9f5f02a9fb15ea8f569c47e16dc3f"
+    },
+    {
+      "payload": {
+        "domain": "sxp-preview-binding-v1",
+        "tenant": "demo",
+        "grant": null,
+        "schema": {
+          "type": "object"
+        },
+        "policy": {
+          "classification": "public"
+        },
+        "summary": "preview",
+        "effect": "read",
+        "inputs": {},
+        "state": "fixture"
+      },
+      "sha256": "b91794a4b62617b90d09e8d0e2d4c4ed9e1f916641e841af6601952ab68efd78"
+    }
   ]
 }

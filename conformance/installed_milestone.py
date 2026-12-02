@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 import secrets
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from sxp import AgentKernel, Capability, Clearance, DataClassification
@@ -10,6 +12,7 @@ from sxp.bridges.mcp import McpServer, serve_mcp_http
 from sxp.bridges.mcp_proxy import McpGuardProxy
 from sxp.bridges.pins import contract_hashes
 from sxp.grants import attenuate, mint, verify
+from sxp.harness import load_skill
 from sxp.state import SQLiteStateStore
 from sxp.types import SXPError
 
@@ -82,6 +85,14 @@ def smoke(root):
         assert exc.code == "HARD_RAIL:mission_grant"
     else:
         raise AssertionError("Kernel exceeded the external grant reservation")
+    skill = root / "notes"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        'Task\n```sxp-policy\n{"max_effect":"read"}\n```\n', encoding="utf-8"
+    )
+    (root / "AGENTS.md").write_text(
+        '```sxp-policy\n{"allowed_tools":["Read"]}\n```\n', encoding="utf-8"
+    )
     reviewed = {
         t["name"]: {
             **contract_hashes(t),
@@ -92,7 +103,7 @@ def smoke(root):
     pins = {
         "version": 1,
         "servers": {"notes": reviewed},
-        "skills": {},
+        "skills": {"notes": {"bundle_sha256": load_skill(skill)["bundle_sha256"]}},
     }
     (root / "sxp.pins.json").write_text(json.dumps(pins))
     token = secrets.token_urlsafe(24)
@@ -119,6 +130,32 @@ def smoke(root):
         caller.teardown()
     finally:
         http.close()
+    parent = AgentKernel.from_workspace(root)
+    parent.register_tool("Read", lambda args: "ok")
+    child = parent.activate_skill(skill).fork()
+    checkpoint = child.snapshot()
+    assert child.branch_from(checkpoint).call("Read", {})["handle"]
+    (skill / "new").write_text("added")
+    try:
+        parent.activate_skill(skill)
+    except SXPError as exc:
+        assert exc.code == "SKILL_PIN_MISMATCH"
+    else:
+        raise AssertionError("Changed skill ran")
+    for tool, expected in [("Read", "allow"), ("Edit", "deny")]:
+        event = {
+            "session_id": "installed",
+            "tool_name": tool,
+            "tool_input": {"path": "notes"},
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", "sxp", "hook", "pre-tool", "--workspace", str(root)],
+            input=json.dumps(event),
+            text=True,
+            capture_output=True,
+        )
+        assert proc.returncode == (2 if expected == "deny" else 0), proc.stderr
+        assert json.loads(proc.stdout)["decision"] == expected
     store.close()
 
 

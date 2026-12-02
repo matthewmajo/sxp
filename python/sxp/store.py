@@ -192,6 +192,7 @@ class MemoryBackend:
         self.max_bytes = max_bytes
         self.max_items = max_items
         self._blobs: OrderedDict[str, bytes] = OrderedDict()
+        self._protected = set()
         self._objects: Dict[str, Any] = {}
         self._current_bytes: int = 0
         self.evictions: int = 0
@@ -202,7 +203,10 @@ class MemoryBackend:
             (self.max_items is not None and len(self._blobs) > self.max_items)
             or (self.max_bytes is not None and self._current_bytes > self.max_bytes)
         ):
-            old_id, old_raw = self._blobs.popitem(last=False)
+            old_id = next((ref for ref in self._blobs if ref not in self._protected), None)
+            if old_id is None:
+                break
+            old_raw = self._blobs.pop(old_id)
             self._current_bytes -= len(old_raw)
             self._objects.pop(old_id, None)
             self.evictions += 1
@@ -354,6 +358,18 @@ class HandleStore:
         self._counter = 0
         self._lock = RLock()
 
+    def _empty_sibling(self):
+        return HandleStore(MemoryBackend(max_items=getattr(self.backend, "max_items", None),
+                                         max_bytes=getattr(self.backend, "max_bytes", None)), pii_identity_key=self._pii_identity_key)
+
+    @_store_locked
+    def _reserve_alias(self, alias):
+        if alias in self._short_to_full or alias in self._reserved_shorts:
+            raise ValueError("Checkpoint alias already occupied")
+        self._counter = max(self._counter, int(alias.removeprefix("REF#")))
+        self._reserved_shorts.add(alias)
+        return alias
+
     @_store_locked
     def reserve_short_id(self) -> str:
         """Allocate a `REF#N` alias that stays unreadable until `put(short_id=...)` binds it to a real result."""
@@ -370,6 +386,12 @@ class HandleStore:
     def _refuse_pending(self, ref_or_short: str) -> None:
         if ref_or_short in self._reserved_shorts:
             raise SXPError("REF_PENDING", "This reference has no result yet.", "Inspect it for status and retry once it completes.")
+
+    @_store_locked
+    def _protect(self, refs):
+        for backend in (self.backend, self._ephemeral_ram, self._pipe_values):
+            if isinstance(backend, MemoryBackend):
+                backend._protected = set(refs)
 
     def _drop_index_entry(self, ref_id: str) -> None:
         self._pipe_values.delete(ref_id)
