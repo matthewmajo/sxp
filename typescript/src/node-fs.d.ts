@@ -9,3 +9,10 @@ declare module "node:fs/promises" {
   export function unlink(path: string): Promise<void>;
   export function stat(path: string): Promise<{ mtimeMs: number }>;
 }
+declare module "node:fs/promises" {
+  export function rename(from: string, to: string): Promise<void>;
+}
+declare module "node:process" {
+  export const pid: number;
+  export function kill(pid: number, signal: number): boolean;
+}

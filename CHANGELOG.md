@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Callers can review and pin full MCP contracts, generate IDE configuration with `sxp wrap`, and connect through a guarded facade. Live description, schema and annotation drift blocks dispatch.
+- Mission grants support offline attenuation, conjunctive caveats and atomic cumulative spend across replicas. SQLite and Node file stores retain consumed leases and held receipts across restarts.
+- Direct MCP servers emit explicit boolean hints, support preview on one replica and commit on another, isolate authenticated tenants, and pipe cleared references between tools. Transfer descriptor verification performs no network I/O.
+- The SDK package versions remain 2.0.0 during development.
+
 ## 2.0.0
 
 This is a major release because two behaviors that existing callers can observe change, both toward failing closed, and because the TypeScript package is renamed. Each is listed below with how to upgrade. The rest of this release is additive or documentation.

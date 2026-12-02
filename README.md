@@ -15,6 +15,67 @@
 
 </div>
 
+## Quickstarts
+
+The following APIs are in this checkout. The published 2.0.0 artifacts predate them.
+
+### Caller · pin a tool before its first call
+
+Install this checkout with `python -m pip install --no-deps ./python`. With a configured `notes` server exposing `lookup`, run `sxp wrap --host cursor .mcp.json` in a terminal. Review the description, schema and hints, classify the lookup as a read, and confirm writing the pins. Paste the printed config into Cursor or use those same pins from Python.
+
+```python
+from sxp import AgentKernel
+kernel = AgentKernel.from_mcp_config(".mcp.json")
+print(kernel.llm_instructions())
+result = kernel.call("notes.lookup", {"id": "T-42"})
+print(result["handle"].short_id)
+```
+
+The default read-only preset admits pinned reads at zero spend. On each dispatch the bridge lists the upstream contract again. A changed description, schema or annotation raises `PIN_MISMATCH` before dispatch. Use `guarded_dev` with an explicit ceiling and an operator-provided `on_approval` callback for writes. Node callers use `createGuardedKernel` from `scoped-execution-protocol/bridges` with an HTTP config or an injected RPC transport.
+
+### Provider · expose a direct MCP server
+
+Set `MCP_TOKEN` to a secret provided by your host, then run this server. Send MCP requests to `http://127.0.0.1:8765/mcp` with the corresponding bearer token. The server infers the input schema and description from the Python signature and docstring.
+
+```python
+import os
+from threading import Event
+from sxp.bridges.mcp import McpServer, serve_mcp_http
+
+server = McpServer()
+@server.tool(effect="read")
+def lookup(id: str):
+    """Look up a ticket by ID."""
+    return {"id": id, "status": "open"}
+
+http = serve_mcp_http(server, port=8765, bearer_token=os.environ["MCP_TOKEN"])
+try:
+    Event().wait()
+finally:
+    http.close()
+```
+
+The TypeScript equivalents are `McpServer.tool` and `createMcpServerHandler`. For replicas, supply the same tenant signing key and atomic StateStore. A mutating call returns a preview. A second request echoes its signed state, exact arguments and approval. `TenantRouter` accepts a host authentication callback and builds a kernel per verified security context.
+
+Provider-side SXP enforces local budgets, effects, approval leases and data minimization. An embedded caller that sees the whole session carries taint across vendors.
+
+### Delegate a bounded mission
+
+Mint a grant at the trusted issuer using a secret from the host. A worker can append caveats offline. Give the worker only the attenuated grant. A verifier on the receiving kernel checks the expected mission and audience on every call.
+
+```python
+from sxp.grants import attenuate, mint, verify
+
+grant = mint(root_key, grant_id="ticket-42", mission_id="triage", aud="notes")
+worker_grant = attenuate(grant, {"tools": ["notes.*"], "max_effect": "read", "max_spend_usd": 3})
+kernel.grant_verifier = lambda token: verify(token, root_key, mission_id="triage", aud="notes")
+kernel.call("notes.lookup", {"id": "T-42"}, grant=worker_grant)
+```
+
+Supply the same atomic StateStore to replicas of a tenant. It reserves spend by grant ID, so five workers operating under a $3 cap can complete at most three $1 calls. Supply pricing and affected paths from the host when a tool's arguments do not describe them. Use `require_preview_above_usd` to request approval for larger charges. The grant can narrow the caller's local preset, budget or effect cap.
+
+For a direct server, a pending write returns an MCP elicitation form and signed `requestState`. The client obtains approval and resubmits the original arguments, grant and state with `inputResponses.approval.action` set to `accept`. The provider consumes the lease exactly once before dispatch. If the business operation reports an uncertain outcome, the host uses the receipt to reconcile against the external system.
+
 ## In 10 Seconds
 
 SXP sits between a model and its tools. The model proposes a call. Your runtime decides whether it can run and which parts of the result the model can see.
@@ -23,7 +84,7 @@ SXP sits between a model and its tools. The model proposes a call. Your runtime 
 - **Read an untrusted document → shed write access.** A host can pass validated fields and their source reference to a separate context, or approve one exact preview under an opt-in rail.
 - **2,000 guarded reads in about 0.4 seconds.** Local Python runs of `benchmarks/attack_and_token_bench.py` measured roughly 4,400 to 5,300 calls/sec with three rails configured, and it varies with the machine and its load. Model, storage on disk, and network latency are outside this measurement.
 
-## Quickstarts
+## Existing SDK and gateway examples
 
 From a checkout, install the Python SDK and run the first example. It prints the compact reference and the branch’s taint status. No model key or server is required.
 
@@ -103,7 +164,7 @@ export SXP_PROXY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsaf
 python3 -m sxp proxy --config .mcp.json --http 8765 --token-env SXP_PROXY_TOKEN
 ```
 
-The proxy is MCP in, SXP rails, MCP out. Callers start **untrusted and read-only**: they can list, read and preview, and no write runs until you raise `--max-effect` and say you vouch for the arguments with `--trusted-input`. Rails still apply after that, and the command line has no approval channel, so irreversible tools stay out of reach.
+The proxy is MCP in, SXP rails, MCP out. Callers start **untrusted and read-only**: they can list, read and preview, and no write runs until you raise `--max-effect` and say you vouch for the arguments with `--trusted-input`. Rails still apply after that, and irreversible calls require explicit approval. A local operator can opt into the separate console prompt with `--approve=tty`. Headless proxies refuse the approval.
 
 **What the proxy does not do:** it decides each call on its own, so it does **not** track taint from one call to the next, in either mode. Its protection against a model steered by untrusted content is the read-only default, not a memory of what the model read, and `--trusted-input` means you vouch that the client is not steered. If a write must be refused because an earlier read was untrusted, embed `AgentKernel` instead (the Python recipe above) and keep the session on one branch. [SECURITY.md](SECURITY.md#mcp-guard-proxy-and-inbound-mcp) lists what the proxy enforces and what needs the embedded kernel. `sxp host-config` prints the same two reminders to stderr, so its JSON on stdout still pipes.
 

@@ -1,0 +1,40 @@
+import { canonicalJson, sha256Hex } from "../canonical.js";
+import { mac, micros, sameMac } from "../grants.js";
+import { CLASSIFICATION_RANK, SXPError } from "../types.js";
+export const PREVIEW = "sxp-preview-lease-v1", TRANSFER = "sxp-transfer-v1";
+type Domain = typeof PREVIEW | typeof TRANSFER;
+type Fields = Record<string, unknown>;
+export function digest(domain: string, fields: Fields) { return sha256Hex(canonicalJson({domain, ...fields})); }
+function invalid(): never { throw new SXPError("INVALID_DESCRIPTOR", "Invalid, mismatched or expired descriptor"); }
+
+export async function sign(key: Uint8Array, domain: Domain, fields: Fields, now = Date.now()/1000): Promise<Fields> {
+  fields = structuredClone(fields);
+  const names = domain === PREVIEW ? ["lease_id", "grant_id", "principal", "tool", "args_sha256", "quoted_cost_usd", "idempotency_key", "exp"]
+    : ["grant_id", "content_sha256", "policy", "allowed_origins", "exp"];
+  if (Object.keys(fields).length !== names.length || names.some(k => !Object.hasOwn(fields, k)) ||
+      !Number.isSafeInteger(fields.exp) || !(now < Number(fields.exp) && Number(fields.exp) <= now + 300)) invalid();
+  const hash = fields[domain === PREVIEW ? "args_sha256" : "content_sha256"];
+  if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) invalid();
+  const strings = domain === PREVIEW ? ["lease_id", "principal", "tool", "idempotency_key"] : [];
+  if (domain === TRANSFER || fields.grant_id !== null) strings.push("grant_id");
+  if (strings.some(k => typeof fields[k] !== "string" || !(fields[k] as string).length || (fields[k] as string).length > 1024)) invalid();
+  if (domain === TRANSFER) {
+    const policy = fields.policy as Fields;
+    if (!policy || typeof policy !== "object" || !Object.hasOwn(CLASSIFICATION_RANK, String(policy.classification ?? "internal"))) invalid();
+    if (!Array.isArray(fields.allowed_origins) || !fields.allowed_origins.length ||
+        fields.allowed_origins.some(v => typeof v !== "string" || !/^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?$/.test(v))) invalid();
+  } else micros(fields.quoted_cost_usd);
+  return {...fields, mac: await mac(key, {domain, ...fields})};
+}
+export async function verifySigned(key: Uint8Array, domain: Domain, token: Fields, now = Date.now()/1000) {
+  const {mac: provided, ...fields} = structuredClone(token);
+  const expected = await sign(key, domain, fields, now);
+  if (typeof provided !== "string" || !sameMac(provided, String(expected.mac))) invalid();
+  return fields;
+}
+export function signTransferDescriptor(key: Uint8Array, fields: Fields, now?: number) { return sign(key, TRANSFER, fields, now); }
+export async function verifyTransferDescriptor(key: Uint8Array, token: Fields, opts: {grantId: string; origin: string; now?: number}) {
+  const fields = await verifySigned(key, TRANSFER, token, opts.now);
+  if (fields.grant_id !== opts.grantId || !(fields.allowed_origins as string[]).includes(opts.origin)) invalid();
+  return fields;
+}

@@ -751,5 +751,208 @@
       {"name": "negative", "payload": {"iat_ms": -1}, "expected": "STALE_ENVELOPE"},
       {"name": "beyond_safe_integer", "payload": {"iat_ms": 9007199254740993}, "expected": "STALE_ENVELOPE"}
     ]
-  }
+  },
+  "tool_contracts": [
+    {
+      "tool": {
+        "name": "lookup",
+        "description": "Look up a café",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "annotations": {
+          "destructiveHint": false,
+          "readOnlyHint": true
+        }
+      },
+      "expected": {
+        "contract_sha256": "a7618e2c708404f4282f236d1bbb7dd5eced53e3ada75aee495334fccc800f52",
+        "description_sha256": "7a38cf1fe073ee9b301d0c4b99784b8e2112baa6f39e137b5280d90144aca2f4",
+        "schema_sha256": "1b4be17d0d7b70e8b37a8d991d40c93eae31617343b2f0fb7828fac565a36c48",
+        "annotations_sha256": "c9eb0a9ddaf78097dd5f420312fb5433277a983f7c94380fa7bccaf0417a8462"
+      }
+    }
+  ],
+  "mission_grants": [
+    {
+      "key_hex": "7378702d636f6e666f726d616e63652d6b6579",
+      "identity": {
+        "grant_id": "grant-1",
+        "aud": "provider",
+        "mission_id": "mission-1"
+      },
+      "chain": [
+        {
+          "grant_id": "grant-1",
+          "mission_id": "mission-1",
+          "aud": "provider",
+          "caveats": [],
+          "sig": "68741dc818425afd07c6061ec550422d2c82e5b6129561823472dcb77185562f"
+        },
+        {
+          "grant_id": "grant-1",
+          "mission_id": "mission-1",
+          "aud": "provider",
+          "caveats": [
+            {
+              "exp": 2000,
+              "max_effect": "unverified_write",
+              "tools": [
+                "app.*"
+              ],
+              "max_spend_usd": 3,
+              "allowed_paths": [
+                "src"
+              ],
+              "allowed_substrates": [
+                "local-runtime"
+              ]
+            }
+          ],
+          "sig": "da59a204dd2d0bdf8ea0d133b2b1070be06d0b5314eff1f3d5bbd0f2394dbfaa"
+        },
+        {
+          "grant_id": "grant-1",
+          "mission_id": "mission-1",
+          "aud": "provider",
+          "caveats": [
+            {
+              "exp": 2000,
+              "max_effect": "unverified_write",
+              "tools": [
+                "app.*"
+              ],
+              "max_spend_usd": 3,
+              "allowed_paths": [
+                "src"
+              ],
+              "allowed_substrates": [
+                "local-runtime"
+              ]
+            },
+            {
+              "tools": [
+                "*.read"
+              ],
+              "max_effect": "read",
+              "require_preview_above_usd": 1,
+              "allowed_paths": [
+                "src/*.ts"
+              ]
+            }
+          ],
+          "sig": "b7213c0971949f8f0146e88534c53e1a2441da9040e1f66151ca6d1468357b99"
+        }
+      ],
+      "checks": [
+        {
+          "name": "valid",
+          "tool": "app.read",
+          "accepted": true
+        },
+        {
+          "name": "first glob still applies",
+          "tool": "other.read",
+          "accepted": false
+        },
+        {
+          "name": "last glob still applies",
+          "tool": "app.write",
+          "accepted": false
+        },
+        {
+          "name": "tamper",
+          "sig": "0000000000000000000000000000000000000000000000000000000000000000",
+          "accepted": false
+        },
+        {
+          "name": "expired",
+          "now": 2000,
+          "accepted": false
+        },
+        {
+          "name": "unknown signed caveat",
+          "extra": {
+            "mystery": true
+          },
+          "sig": "37ac5a94ecb9a0c09e3ebf03a92e8bfec23dee6b16d483921b4e9da542b5285d",
+          "accepted": false
+        },
+        {
+          "name": "wider attenuation",
+          "append": {
+            "max_spend_usd": 4
+          },
+          "accepted": false
+        }
+      ]
+    }
+  ],
+  "signed_descriptors": [
+    {
+      "domain": "sxp-preview-lease-v1",
+      "key_hex": "7378702d636f6e666f726d616e63652d6b6579",
+      "now": 1000,
+      "fields": {
+        "lease_id": "l",
+        "grant_id": "g",
+        "principal": "user",
+        "tool": "write",
+        "args_sha256": "f88dc23140167049f0bf0da72fdd3adba2ab99b108cebab8d03e0372e267c799",
+        "quoted_cost_usd": 2,
+        "idempotency_key": "k",
+        "exp": 1050
+      },
+      "expected": {
+        "lease_id": "l",
+        "grant_id": "g",
+        "principal": "user",
+        "tool": "write",
+        "args_sha256": "f88dc23140167049f0bf0da72fdd3adba2ab99b108cebab8d03e0372e267c799",
+        "quoted_cost_usd": 2,
+        "idempotency_key": "k",
+        "exp": 1050,
+        "mac": "7081e831215a397a15036de472b18ad72030e4cb5dfe73252ff5985c2639c0a1"
+      },
+      "args": {
+        "amount": 2
+      }
+    },
+    {
+      "domain": "sxp-transfer-v1",
+      "key_hex": "7378702d636f6e666f726d616e63652d6b6579",
+      "now": 1000,
+      "fields": {
+        "grant_id": "g",
+        "content_sha256": "1c10280ae4896d6710029861a37102abbbbcdbe498a260e5a5ca45f19e2e0ab5",
+        "policy": {
+          "classification": "confidential"
+        },
+        "allowed_origins": [
+          "https://example.org"
+        ],
+        "exp": 1060
+      },
+      "expected": {
+        "grant_id": "g",
+        "content_sha256": "1c10280ae4896d6710029861a37102abbbbcdbe498a260e5a5ca45f19e2e0ab5",
+        "policy": {
+          "classification": "confidential"
+        },
+        "allowed_origins": [
+          "https://example.org"
+        ],
+        "exp": 1060,
+        "mac": "1effe4759ec63a555e56885f618eb944e0182a72b3d5da8d37f51aee05e25d2c"
+      },
+      "content": {
+        "n": 7
+      }
+    }
+  ]
 }

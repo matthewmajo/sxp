@@ -11,4 +11,6 @@ Run `PYTHONPATH=python python conformance/tool_host_adapter.py` for the optional
 
 Both SDKs also run [result projection fixtures](result-projection.json) against the same [policy](../examples/ticket-projection.json). Run `sxp test examples/ticket-projection.json conformance/result-projection.json` to check the policy from the CLI.
 
-The `installed-packages` CI job builds the wheel, source distribution and npm tarball, then installs the wheel and tarball outside the checkout on Python 3.10 and Node 20. The `interop.py` and `interop.mjs` fixtures exercise signed HTTP in both directions, identical result REF IDs for ordinary and projected outputs, per-client rails, replay rejection, and the MCP reference server over stdio. The job uploads the tested archives as `sxp-distributions`.
+The `installed-packages` CI job builds the wheel, source distribution and npm tarball, then installs the wheel and tarball outside the checkout on Python 3.10 and Node 24. The `interop.py` and `interop.mjs` fixtures exercise signed HTTP in both directions, identical result REF IDs for ordinary and projected outputs, per-client rails, replay rejection, and the MCP reference server over stdio. The job uploads the tested archives as `sxp-distributions`.
+
+The installed milestone tests exercise reviewed tool contracts, grants, direct server annotations and internal REF piping from both distributions.

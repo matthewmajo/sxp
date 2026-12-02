@@ -13,6 +13,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import sys
 import threading
 import urllib.parse
@@ -22,7 +23,8 @@ from ..kernel import AgentKernel
 from ..privacy import Clearance
 from ..security import Capability
 from ..transport import MAX_FRAME_BYTES
-from ..types import DataClassification, EffectClass
+from ..types import DataClassification, EffectClass, SXPError
+from .pins import read_pins, tty_approval
 from .mcp import connect_mcp_config, handle_inbound_mcp_jsonrpc
 
 _HTTP_CALLER_ID = "mcp-http"
@@ -84,6 +86,7 @@ class McpGuardProxy:
         progressive_facade: bool = True,
         trusted_input: bool = False,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        pins_path=None,
         **kernel_options: Any,
     ) -> "McpGuardProxy":
         """Mount every server of an `.mcp.json` (a path or a parsed object) behind a guarded kernel.
@@ -104,7 +107,7 @@ class McpGuardProxy:
         )
         mounted = connect_mcp_config(
             kernel, config, mutating_tools=mutating_tools, rpc_factory=rpc_factory, env_source=env_source,
-            trust_upstream_annotations=trust_upstream_annotations,
+            trust_upstream_annotations=trust_upstream_annotations, pins=read_pins(pins_path) if pins_path else None,
         )
         return cls(
             kernel, clients=mounted["clients"], rejected=mounted["rejected"], caller_clearance=caller_clearance,
@@ -225,9 +228,10 @@ class McpGuardHttpServer:
         allowed_hosts: tuple,
         timeout_s: float,
     ) -> None:
-        if bearer_token == "" or (bearer_token is None and not allow_unauthenticated):
+        delegated = getattr(proxy, "authenticates", False)
+        if bearer_token == "" or (bearer_token is None and not allow_unauthenticated and not delegated):
             raise ValueError("Provide a bearer token or explicitly allow unauthenticated requests.")
-        if not _is_loopback(host) and (bearer_token is None or not allowed_hosts):
+        if not _is_loopback(host) and ((bearer_token is None and not delegated) or not allowed_hosts):
             raise ValueError("A non-loopback bind requires a bearer token and explicit allowed_hosts.")
         if not path.startswith("/") or any(ord(c) < 0x21 for c in path):
             raise ValueError("Invalid endpoint path.")
@@ -288,7 +292,9 @@ class McpGuardHttpServer:
                     if origin is not None and origin not in parent._origins:  # a browser page, not an MCP client
                         return self._refuse(403, "Origin not allowed.")
                     if parent._token is not None and not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8"), parent._token):
-                        return self._refuse(401, "Unauthorized.", WWW_Authenticate="Bearer")
+                        metadata = getattr(parent.proxy, "resource_metadata", None)
+                        challenge = f'Bearer resource_metadata="{metadata}"' if metadata else "Bearer"
+                        return self._refuse(401, "Unauthorized.", WWW_Authenticate=challenge)
                     if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                         return self._refuse(415, "Content-Type must be application/json.")
                     if self.headers.get("Transfer-Encoding") is not None:
@@ -309,6 +315,21 @@ class McpGuardHttpServer:
                     if response is None:
                         return self._reply(202)
                     self._reply(200, parent.proxy.frame(response))
+                except SXPError as exc:
+                    if exc.code not in ("AUTH_REQUIRED", "INSUFFICIENT_SCOPE"):
+                        return self._refuse(400, "Request refused.")
+                    challenge = "Bearer"
+                    metadata = getattr(parent.proxy, "resource_metadata", None)
+                    scopes = [s for s in getattr(exc, "required_scopes", ()) if re.fullmatch(r"[A-Za-z0-9:._/-]+", s)]
+                    attrs = []
+                    if metadata:
+                        attrs.append(f'resource_metadata="{metadata}"')
+                    if scopes:
+                        attrs.append('scope="' + " ".join(scopes) + '"')
+                    if exc.code == "INSUFFICIENT_SCOPE":
+                        attrs.append('error="insufficient_scope"')
+                    self._refuse(401 if exc.code == "AUTH_REQUIRED" else 403, exc.code,
+                                 WWW_Authenticate=challenge + (" " + ", ".join(attrs) if attrs else ""))
                 except (TimeoutError, ConnectionError, OSError):
                     self.close_connection = True
                 except Exception:
@@ -362,6 +383,7 @@ def serve_cli(args: Any) -> int:
     try:
         with McpGuardProxy.from_config(
             args.config, max_effect=args.max_effect or EffectClass.READ, progressive_facade=not args.flat,
+            pins_path=args.pins, on_approval=tty_approval if args.approve else None,
             trusted_input=args.trusted_input, trust_upstream_annotations=args.trust_upstream_annotations,
         ) as proxy:
             for where, names in proxy.rejected.items():

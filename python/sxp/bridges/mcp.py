@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from typing import Any, Callable, Dict, IO, Iterable, List, Mapping, Optional
 import urllib.parse
 import urllib.request
+from .pins import PinMismatch, contract_hashes, read_pins, verify_contract
 from .. import __version__
 from ..apps import AppConnector, ElicitationNeeded
 from ..canonical import content_hash
@@ -187,15 +188,16 @@ def _classify_upstream_tool(tool: Dict[str, Any], *, trust_upstream_annotations:
     return effect
 
 
-def effect_to_mcp_annotations(effect: EffectClass) -> Dict[str, bool]:
-    """Emit MCP 2025-06-18 ToolAnnotations from an SXP EffectClass."""
-    if effect == EffectClass.READ:
-        return {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    if effect == EffectClass.IDEMPOTENT:
-        return {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    if effect == EffectClass.IRREVERSIBLE:
-        return {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True}
-    return {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+def effect_to_mcp_annotations(effect: EffectClass = EffectClass.UNVERIFIED_WRITE, *, open_world: Optional[bool] = None) -> Dict[str, bool]:
+    if open_world is not None and type(open_world) is not bool:
+        raise ValueError("open_world must be a boolean")
+    read = effect == EffectClass.READ
+    return {
+        "readOnlyHint": read,
+        "destructiveHint": effect not in (EffectClass.READ, EffectClass.IDEMPOTENT, EffectClass.SOFT_HOLD, EffectClass.BEST_EFFORT_UNDO),
+        "idempotentHint": read or effect == EffectClass.IDEMPOTENT,
+        "openWorldHint": not read if open_world is None else open_world,
+    }
 
 
 def _sse_messages(lines: Iterable[str]) -> Iterable[Dict[str, Any]]:
@@ -267,6 +269,8 @@ def wrap_mcp_server(
     trust_upstream_annotations: bool = False,
     tool_effects: Optional[Mapping[str, Any]] = None,
     taint_on_catalog_read: bool = False,
+    contract_pins: Optional[Dict[str, Any]] = None,
+    on_pin=None,
 ) -> AppConnector:
     """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector.
 
@@ -302,16 +306,36 @@ def wrap_mcp_server(
             raise TypeError("Expected a compiled ResultProjection.")
     unseen_projections = set(projections)
     connector.rejected = []
+    catalog_names = set()
     for t in _list_mcp(rpc_fn, "tools", optional=False):
         tname = t.get("name") if isinstance(t, dict) else None
         if not _safe_identifier(tname):
             connector.rejected.append("tool " + ascii(tname)[:80])
             continue
+        if contract_pins is not None:
+            if tname in catalog_names:
+                raise PinMismatch("duplicate name")
+            pin = contract_pins.get(tname)
+            if pin is None:
+                candidate = {**contract_hashes(t), "effect": host_effects.get(tname, EffectClass.UNVERIFIED_WRITE).value}
+                if on_pin is None or on_pin(app_id, t, candidate.copy()) is not True:
+                    raise PinMismatch("unpinned tool")
+                contract_pins[tname] = pin = candidate
+            verify_contract(t, pin)
+            host_effects[tname] = EffectClass(pin["effect"])
+        catalog_names.add(tname)
         unseen_projections.discard(tname)
         is_mut = tname in mut_set
 
-        def _make_action(tool_name: str, projected: bool):
+        def _make_action(tool_name: str, projected: bool, metadata):
             def _run(args: Dict[str, Any]) -> Dict[str, Any]:
+                if contract_pins is not None:
+                    matches = [entry for entry in _list_mcp(rpc_fn, "tools", optional=False) if entry.get("name") == tool_name]
+                    if len(matches) != 1:
+                        raise PinMismatch("name")
+                    verify_contract(matches[0], contract_pins[tool_name])
+                    if matches[0].get("_meta") != metadata:
+                        raise PinMismatch("metadata")
                 resp = rpc_fn({"jsonrpc": "2.0", "id": f"sxp-call-{tool_name}", "method": "tools/call", "params": {"name": tool_name, "arguments": args}})
                 if "error" in resp:
                     if projected:
@@ -346,7 +370,7 @@ def wrap_mcp_server(
             raise ValueError("MCP result projections require a read tool: pin it in read_only_tools or tool_effects, or opt in to trust_upstream_annotations.")
         connector.action(
             tname,
-            _make_action(tname, tname in projections),
+            _make_action(tname, tname in projections, t.get("_meta")),
             description=_untrusted_text(t.get("description", "")),
             effect=eff,
             input_schema=_clean_schema(t["inputSchema"]) if isinstance(t.get("inputSchema"), dict) and t["inputSchema"] else {"type": "object"},
@@ -358,6 +382,11 @@ def wrap_mcp_server(
 
     if unseen_projections:
         raise ValueError("Result projections must name tools advertised by the MCP server.")
+
+    if contract_pins is not None:
+        if set(contract_pins) - catalog_names:
+            raise PinMismatch("missing tool")
+        return connector
 
     for r in _list_mcp(rpc_fn, "resources", optional=True):
         uri = r.get("uri") if isinstance(r, dict) else None
@@ -602,6 +631,9 @@ def connect_mcp_config(
     env_source: Optional[Dict[str, str]] = None,
     trust_upstream_annotations: bool = False,
     taint_on_catalog_read: bool = False,
+    pins=None,
+    on_pin=None,
+    inspect_catalog=None,
 ) -> Dict[str, Any]:
     raw_cfg = json.loads(pathlib.Path(config_or_path).read_text(encoding="utf-8")) if isinstance(config_or_path, (str, os.PathLike)) else config_or_path
     cfg = _expand_env_vars(raw_cfg, env_source=env_source)
@@ -643,12 +675,16 @@ def connect_mcp_config(
             else:
                 raise ValueError(f"MCP config entry '{server_id}' requires 'command' or 'url'.")
 
+            if inspect_catalog is not None:
+                inspect_catalog(server_id, list(_list_mcp(rpc_fn, "tools", optional=False)), sxp_options)
+                continue
             app = wrap_mcp_server(
                 server_id, server_origin=str(origin), rpc_fn=rpc_fn,
                 mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
                 summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
                 result_projections=projections, trust_upstream_annotations=trust_upstream_annotations, tool_effects=tool_effects,
                 taint_on_catalog_read=taint_on_catalog_read,
+                contract_pins=None if pins is None else pins["servers"].setdefault(server_id, {}), on_pin=on_pin,
             )
             connected[server_id] = kernel.connect_app(app)
             if app.rejected:
@@ -755,12 +791,12 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             ]
             note = (f" Apps: {'; '.join(app_lines)}." if app_lines else "") + (f" Direct targets: {', '.join(flat_targets)}." if flat_targets else "")
             tools = [
-                {"name": "sxp_inspect", "description": "Inspect a REF# catalog/result or app:// URI (view='fields' or 'raw')." + note, "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}, "view": {"type": "string", "enum": ["fields", "raw"]}, "keys": {"type": "array", "items": {"type": "string"}}}, "required": ["ref", "view"]}},
-                {"name": "sxp_call", "description": "Invoke any target/app action with optional preview=true and confirm_token." + note, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "args": {"type": "object"}, "preview": {"type": "boolean"}, "confirm_token": {"type": "string"}}, "required": ["target", "args"]}},
+                {"name": "sxp_inspect", "annotations": effect_to_mcp_annotations(EffectClass.READ), "description": "Inspect a REF# catalog/result or app:// URI (view='fields' or 'raw')." + note, "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}, "view": {"type": "string", "enum": ["fields", "raw"]}, "keys": {"type": "array", "items": {"type": "string"}}}, "required": ["ref", "view"]}},
+                {"name": "sxp_call", "annotations": effect_to_mcp_annotations(), "description": "Invoke any target/app action with optional preview=true and confirm_token." + note, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "args": {"type": "object"}, "preview": {"type": "boolean"}, "confirm_token": {"type": "string"}}, "required": ["target", "args"]}},
             ]
         else:
             tools = [
-                {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect),
+                {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect, open_world=s.open_world),
                  "_meta": {"io.sxp/effect": s.effect.value, "io.sxp/policy": s.output_policy.to_dict()}}
                 for n, s in kernel.targets.items()
                 if kernel.metadata_visible_to(s, clearance)
@@ -813,7 +849,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
                         or not kernel.state_store.replace_if_equal(key, form, None)):
                     raise ValueError("Invalid or expired input response.")
                 call_args = {**call_args, **fields}
-            res = kernel._call_inbound("mcp", namespace, name, call_args, preview=preview, confirm_token=confirm_token, capability=cap)
+            res = kernel._call_inbound("mcp", namespace, name, call_args, preview=preview, confirm_token=confirm_token, capability=cap, grant=params.get("grant"))
             if res.get("paused_for_elicitation") and modern:
                 caps = params.get("_meta", {}).get(_META + "clientCapabilities", {})
                 elicitation = caps.get("elicitation") if isinstance(caps, dict) else None
@@ -943,3 +979,6 @@ def serve_mcp_stdio(
             out.flush()
             handled += 1
     return handled
+
+from .provider import McpServer, TenantRouter, serve_mcp_http
+from .descriptors import sign_transfer_descriptor, verify_transfer_descriptor

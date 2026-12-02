@@ -61,6 +61,8 @@ export function buildL1View(payload: unknown, piiFields: string[] = []): Record<
 }
 
 export class HandleStore {
+  private pipeValues = new Map<string, string>();
+  private pipeBytes = 0;
   private blobs = new Map<string, { value: unknown; bytes: number }>();
   private handles = new Map<string, RefHandle>();
   private shortToFull = new Map<string, string>();
@@ -112,7 +114,7 @@ export class HandleStore {
 
   async put(
     payload: unknown,
-    opts?: { label?: string; taint?: TaintLevel; policy?: DataPolicy; provenance?: Provenance | null; senderL0Hint?: string; expiresAtMs?: number | null; schemaKeys?: string[]; l1Override?: Record<string, unknown>; shortId?: string }
+    opts?: { retainForPipe?: boolean; label?: string; taint?: TaintLevel; policy?: DataPolicy; provenance?: Provenance | null; senderL0Hint?: string; expiresAtMs?: number | null; schemaKeys?: string[]; l1Override?: Record<string, unknown>; shortId?: string }
   ): Promise<RefHandle> {
     if (opts?.shortId !== undefined && !this.reservedShorts.has(opts.shortId)) {
       throw new Error("shortId must be an alias reserved by reserveShortId().");
@@ -155,6 +157,12 @@ export class HandleStore {
       this.evictIfNeeded();
     }
 
+    if (opts?.retainForPipe && piiFields.size && this.blobs.has(refId) && !this.pipeValues.has(refId)) {
+      const value = canonicalJson(original);
+      this.pipeValues.set(refId, value);
+      this.pipeBytes += value.length * 2;
+      while (this.pipeBytes > 16 * 1024 * 1024 || this.pipeValues.size > 256) this.dropPipe(this.pipeValues.keys().next().value!);
+    }
     const trustHint = taint !== "untrusted_data";
     const senderHint = piiFields.size ? undefined : opts?.senderL0Hint;
     const l1Override = piiFields.size ? undefined : opts?.l1Override;
@@ -242,9 +250,24 @@ export class HandleStore {
     return { view: "l0", ...structuredClone(handle ?? { ref_id: refId }) };
   }
 
+  private dropPipe(ref: string) {
+    const stored = this.pipeValues.get(ref);
+    if (stored !== undefined) { this.pipeValues.delete(ref); this.pipeBytes -= stored.length * 2; }
+  }
+  pipeInput(ref: string, clearance: Clearance): unknown {
+    const handle = this.getHandle(ref);
+    if (!handle) throw new SXPError("UNKNOWN_REF", "Unknown reference");
+    const projected = this.inspect(ref, "raw", {clearance});
+    if (!handle.policy.pii_fields?.length) return projected.data;
+    const raw = this.pipeValues.get(handle.ref_id);
+    if (!raw) throw new SXPError("UNKNOWN_REF", "Private payload unavailable");
+    return JSON.parse(raw);
+  }
+
   purge(refOrShort: string): boolean {
     const refId = this.shortToFull.get(refOrShort) ?? refOrShort;
     const h = this.handles.get(refId);
+    this.dropPipe(refId);
     for (const alias of this.refShorts.get(refId) ?? []) this.dropAlias(alias);
     this.refShorts.delete(refId);
     this.handles.delete(refId);

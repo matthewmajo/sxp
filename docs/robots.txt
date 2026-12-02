@@ -1,4 +1,4 @@
 User-agent: *
-Allow: /
+Allow: /sxp/
 
 Sitemap: https://matthewmajo.github.io/sxp/sitemap.xml

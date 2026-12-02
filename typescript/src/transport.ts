@@ -306,6 +306,7 @@ export async function readFrame(message: FetchLikeRequest, limit: number, decomp
 }
 
 export interface EnvelopeKernelLike {
+  stateStore?: StateStore;
   readonly supportedProfiles: string[];
   handleEnvelope(
     envelopeOrLine: CoreEnvelope | string,
@@ -323,6 +324,7 @@ export interface EnvelopeKernelLike {
 export function createSxpFetchHandler(
   kernel: EnvelopeKernelLike,
   opts?: {
+    serverProfile?: boolean;
     signingSecret?: string | Uint8Array;
     replayGuard?: ReplayGuard;
     callerClearance?: Clearance;
@@ -342,7 +344,7 @@ export function createSxpFetchHandler(
   if (windowMs !== undefined && (!Number.isSafeInteger(windowMs) || windowMs < 1)) {
     throw new RangeError("freshnessWindowMs must be a positive integer.");
   }
-  const guard = opts?.replayGuard ?? new ReplayGuard(windowMs === undefined ? undefined : { ttlMs: Math.max(300_000, 2 * windowMs) });
+  const guard = opts?.replayGuard ?? new ReplayGuard({ store: opts?.serverProfile ? kernel.stateStore : undefined, ttlMs: Math.max(300_000, 2 * (windowMs ?? 0)) });
   if (windowMs !== undefined && guard.ttlMs < 2 * windowMs) {
     throw new RangeError("The ReplayGuard must remember IDs for at least twice the freshness window.");
   }

@@ -344,6 +344,7 @@ class HandleStore:
             self.backend._on_evict = self._drop_index_entry
         self._ephemeral_ram = MemoryBackend(max_items=getattr(self.backend, "max_items", None), max_bytes=getattr(self.backend, "max_bytes", None))
         self._ephemeral_ram._on_evict = self._drop_index_entry
+        self._pipe_values = MemoryBackend(max_bytes=16 * 1024 * 1024, max_items=256)
         self._handles: Dict[str, RefHandle] = {}
         self._short_to_full: Dict[str, str] = {}
         self._l1_cache: Dict[str, Dict[str, Any]] = {}
@@ -371,6 +372,7 @@ class HandleStore:
             raise SXPError("REF_PENDING", "This reference has no result yet.", "Inspect it for status and retry once it completes.")
 
     def _drop_index_entry(self, ref_id: str) -> None:
+        self._pipe_values.delete(ref_id)
         self._handles.pop(ref_id, None)
         for alias in self._ref_shorts.pop(ref_id, {}):
             self._drop_alias(alias)
@@ -397,6 +399,7 @@ class HandleStore:
         sender_l0_hint: Optional[str] = None,
         schema_keys: Optional[List[str]] = None,
         l1_override: Optional[Dict[str, Any]] = None,
+        retain_for_pipe: bool = False,
         short_id: Optional[str] = None,
     ) -> RefHandle:
         eff_policy = DataPolicy.from_dict((DEFAULT_POLICY if policy is None else policy).to_dict())
@@ -411,6 +414,7 @@ class HandleStore:
             "taint": taint.value, "expires_at_ms": expires_at_ms,
         }
         prefix = _REF_RECORD_PREFIX
+        original = payload if pii_fields and retain_for_pipe else None
         if pii_fields:
             prefix = _PII_REF_RECORD_PREFIX
             record["pii_tag"] = hmac.digest(self._pii_identity_key, prefix + canonical_bytes(record), "sha256").hex()
@@ -446,6 +450,8 @@ class HandleStore:
         with self._lock:
             if short_id is not None and short_id not in self._reserved_shorts:
                 raise ValueError("short_id must be an alias reserved by reserve_short_id().")
+            if original is not None:
+                self._pipe_values.put_raw(ref_id, canonical_bytes(original))
             if eff_policy.ephemeral:
                 self._ephemeral_ram.put_object(ref_id, payload, raw)
             elif isinstance(self.backend, MemoryBackend):
@@ -616,6 +622,18 @@ class HandleStore:
             summary, _, _ = extract_l0(raw_obj)
             return {"ref_id": ref_id, "view": "l0", "summary": summary}
         return {"view": "l0", **deepcopy(handle.to_metadata())}
+
+    @_store_locked
+    def _pipe_input(self, ref, clearance):
+        handle = self._check_acl(ref, clearance, "reference sink")
+        if handle is None:
+            raise SXPError("UNKNOWN_REF", "Missing reference")
+        if handle.policy.pii_fields:
+            raw = self._pipe_values.get_raw(handle.ref_id)
+            if raw is None:
+                raise SXPError("UNKNOWN_REF", "Private payload unavailable")
+            return json.loads(raw)
+        return self.get_l2(ref, clearance=clearance)
 
     @_store_locked
     def get_l2(self, ref_or_short: str, *, clearance: Optional[Clearance] = None) -> Any:
