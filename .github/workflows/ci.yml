@@ -83,7 +83,7 @@ jobs:
       - name: Install and exercise the archives outside the checkout
         run: |
           mkdir "$RUNNER_TEMP/consumer"
-          cp conformance/interop.{py,mjs} conformance/tool_host_adapter.py conformance/result-projection.json examples/ticket-projection.json "$RUNNER_TEMP/consumer/"
+          cp conformance/installed_milestone.{py,mjs} conformance/interop.{py,mjs} conformance/tool_host_adapter.py conformance/result-projection.json examples/ticket-projection.json "$RUNNER_TEMP/consumer/"
           cd "$RUNNER_TEMP/consumer"
           python -m pip install --no-deps "$RUNNER_TEMP"/packages/*.whl
           sxp host-config --host cursor --config .mcp.json
@@ -91,6 +91,8 @@ jobs:
           sxp test ticket-projection.json result-projection.json
           python tool_host_adapter.py
           node interop.mjs
+          python -W error installed_milestone.py
+          node installed_milestone.mjs
       - uses: actions/upload-artifact@v6
         with:
           name: sxp-distributions

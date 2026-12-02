@@ -23,7 +23,8 @@ const a = make(), b = make();
 const req = {method:"tools/call",id:1,params:{name:"send",arguments:{count:1}}};
 const paused = (await a.dispatch(req, "u")).result;
 assert.equal(paused.resultType, "input_required");
-Object.assign(req.params, {requestState:paused.requestState, inputResponses:{approval:{action:"accept"}}});
+assert.equal(paused.inputRequests.approval.method, "elicitation/create");
+Object.assign(req.params, {requestState:paused.requestState, inputResponses:{approval:{action:"accept", content:{}}}});
 for (const part of ["mac","args","principal"]) {
   const changed = structuredClone(req);
   if (part === "mac") changed.params.requestState.mac = "0".repeat(64);

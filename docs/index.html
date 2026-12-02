@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SXP (Scoped Execution Protocol) — Zero-Dependency Protocol for AI Agents</title>
-  <meta name="description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
+  <title>SXP (Scoped Execution Protocol) — Guarded MCP callers and providers</title>
+  <meta name="description" content="Pin MCP contracts, scope tool authority and carry policy across agent sessions with the zero-dependency Python and TypeScript SDKs.">
   <meta name="keywords" content="SXP, Scoped Execution Protocol, MCP, Model Context Protocol, A2A, Agent2Agent, AG-UI, AI agents, agent security, prompt injection defense, zero-dependency, Python, TypeScript">
   <link rel="canonical" href="https://matthewmajo.github.io/sxp/">
   <link rel="alternate" type="text/plain" title="LLM Summary" href="https://matthewmajo.github.io/sxp/llms.txt">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="SXP (Scoped Execution Protocol) v1.0.0">
-  <meta property="og:description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
+  <meta property="og:title" content="SXP (Scoped Execution Protocol) SDK 2.0.0">
+  <meta property="og:description" content="Pin MCP contracts, scope tool authority and carry policy across agent sessions with the zero-dependency Python and TypeScript SDKs.">
   <meta property="og:url" content="https://matthewmajo.github.io/sxp/">
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) v1.0.0">
-  <meta name="twitter:description" content="Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.">
+  <meta name="twitter:title" content="SXP (Scoped Execution Protocol) SDK 2.0.0">
+  <meta name="twitter:description" content="Pin MCP contracts, scope tool authority and carry policy across agent sessions with the zero-dependency Python and TypeScript SDKs.">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -23,8 +23,8 @@
         "@type": "SoftwareSourceCode",
         "name": "SXP (Scoped Execution Protocol)",
         "alternateName": "SXP",
-        "description": "Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.",
-        "version": "1.0.0",
+        "description": "Pin MCP contracts, scope tool authority and carry policy across agent sessions with the zero-dependency Python and TypeScript SDKs.",
+        "version": "2.0.0",
         "license": "https://opensource.org/licenses/MIT",
         "codeRepository": "https://github.com/matthewmajo/sxp",
         "url": "https://matthewmajo.github.io/sxp/",
@@ -102,7 +102,7 @@
   <main>
     <header>
       <h1>SXP — Scoped Execution Protocol</h1>
-      <p class="lead">Guarded tool execution with Python and TypeScript SDKs and adapters for MCP, A2A, and AG-UI.</p>
+      <p class="lead">Pin MCP contracts, scope tool authority and carry policy across agent sessions with the zero-dependency Python and TypeScript SDKs.</p>
       <div class="cta-row">
         <a class="btn primary" href="https://github.com/matthewmajo/sxp">View on GitHub</a>
         <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/spec/SPEC.md">Specification (v1.0)</a>
@@ -110,6 +110,48 @@
         <a class="btn" href="https://github.com/matthewmajo/sxp/blob/main/AGENTS.md">AGENTS.md</a>
       </div>
     </header>
+
+    <section>
+      <h2>Quickstarts for the development checkout</h2>
+      <p>These APIs follow SDK 2.0.0. Install from the checkout to run these examples.</p>
+      <h3>Caller · pin a tool before its first call</h3>
+      <p>Install this checkout with <code>python -m pip install --no-deps ./python</code>. With a configured <code>notes</code> server exposing <code>lookup</code>, run <code>sxp wrap --host cursor .mcp.json</code> in a terminal. Review the description, schema and hints, classify the lookup as a read, and confirm writing the pins. Paste the printed config into Cursor or use those same pins from Python.</p>
+      <pre><code>from sxp import AgentKernel
+kernel = AgentKernel.from_mcp_config(&quot;.mcp.json&quot;)
+print(kernel.llm_instructions())
+result = kernel.call(&quot;notes.lookup&quot;, {&quot;id&quot;: &quot;T-42&quot;})
+print(result[&quot;handle&quot;].short_id)</code></pre>
+      <p>The default read-only preset admits pinned reads at zero spend. On each dispatch the bridge lists the upstream contract again. A changed description, schema or annotation raises <code>PIN_MISMATCH</code> before dispatch. Use <code>guarded_dev</code> with an explicit ceiling and an operator-provided <code>on_approval</code> callback for writes. Node callers use <code>createGuardedKernel</code> from <code>scoped-execution-protocol/bridges</code> with an HTTP config or an injected RPC transport.</p>
+      <h3>Provider · expose a direct MCP server</h3>
+      <p>Set <code>MCP_TOKEN</code> to a secret provided by your host, then run this server. Send MCP requests to <code>http://127.0.0.1:8765/mcp</code> with the corresponding bearer token. The server infers the input schema and description from the Python signature and docstring.</p>
+      <pre><code>import os
+from threading import Event
+from sxp.bridges.mcp import McpServer, serve_mcp_http
+
+server = McpServer()
+@server.tool(effect=&quot;read&quot;)
+def lookup(id: str):
+    &quot;&quot;&quot;Look up a ticket by ID.&quot;&quot;&quot;
+    return {&quot;id&quot;: id, &quot;status&quot;: &quot;open&quot;}
+
+http = serve_mcp_http(server, port=8765, bearer_token=os.environ[&quot;MCP_TOKEN&quot;])
+try:
+    Event().wait()
+finally:
+    http.close()</code></pre>
+      <p>The TypeScript equivalents are <code>McpServer.tool</code> and <code>createMcpServerHandler</code>. For replicas, supply the same tenant signing key and atomic StateStore. A mutating call returns a preview. A second request echoes its signed state, exact arguments and approval. <code>TenantRouter</code> accepts a host authentication callback and builds a kernel per verified security context.</p>
+    </section>
+    <section>
+      <h2>Where each policy runs</h2>
+      <table><thead><tr><th scope="col">Surface</th><th scope="col">Enforcement</th><th scope="col">Host responsibility</th></tr></thead>
+      <tbody><tr><th scope="row">Caller</th><td>Contract hashes, branch taint, spend and effect limits</td><td>Review pins and obtain human approval</td></tr>
+      <tr><th scope="row">Provider</th><td>Signed two-phase execution, single-use leases, REF clearance</td><td>Authenticate principals, supply quotes and share tenant state across replicas</td></tr>
+      </tbody></table>
+      <h3>Mission grants and pending writes</h3>
+      <p>A grant binds an audience and mission to a grant ID. Each appended HMAC caveat narrows its authority. A shared spend ledger prevents parallel workers from each spending the full ceiling. A provider sends an HTTP 200 input_required result when approval is needed. A verified resume consumes its lease before the side effect. Reconciliation of an uncertain result requires evidence of the outcome.</p>
+      <h3>Reference piping</h3>
+      <p>Pass an sxp-ref:// handle to a tool that accepts references. The runtime checks the data policy, sink and substrate before resolving it. Transfer descriptors authenticate metadata. The host owns transport.</p>
+    </section>
 
     <section>
       <h2>Three-Primitive Thin Waist</h2>
@@ -135,21 +177,7 @@
       <p><a href="https://github.com/matthewmajo/sxp/blob/main/examples/04_small_system1_and_benchmarks.py">Run the benchmark example</a></p>
     </section>
 
-    <section>
-      <h2>Quickstart</h2>
-      <pre><code>python -m pip install "https://github.com/matthewmajo/sxp/releases/download/v2.0.0/scoped_execution_protocol-2.0.0-py3-none-any.whl"
-python3 -m sxp host-config --host cursor --config upstream.mcp.json</code></pre>
-      <pre><code>from sxp import AgentKernel, AppConnector, EffectClass, HardRail
 
-app = AppConnector("notes", summary="Local markdown notes", untrusted=False)
-
-@app.tool(effect=EffectClass.READ)
-def search_notes(query: str, limit: int = 5):
-    return {"query": query, "limit": limit}
-
-kernel = AgentKernel(rails=[HardRail.require_preview_for_writes(), HardRail.block_tainted_egress()])
-kernel.connect_app(app)</code></pre>
-    </section>
 
     <section>
       <h2>Resources</h2>

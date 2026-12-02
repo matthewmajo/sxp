@@ -1,6 +1,7 @@
 import { AgentKernel, type CallResult } from "../kernel.js";
 import { micros, type Grant } from "../grants.js";
-import { canonicalJson } from "../canonical.js";
+import {DEFAULT_POLICY} from "../privacy.js";
+import { canonicalJson, contentHash } from "../canonical.js";
 import { NotCommittedError, OutcomeUncertainError, SXPError, type DataPolicy, type EffectClass, type Clearance, AuthRequiredError } from "../types.js";
 import { effectToMcpAnnotations, handleInboundMcpJsonRpc } from "./mcp.js";
 import { createMcpGuardHandler, type McpGuardOptions } from "./mcp-proxy.js";
@@ -12,6 +13,23 @@ type Identity = { tenant_id: string; subject: string; capabilities: unknown };
 type Tool = { effect: EffectClass; inputSchema: Obj; description: string; policy: DataPolicy; openWorld?: boolean;
   quote?: (args: Obj) => number; preview?: (args: Obj) => string };
 
+// Reject unsupported constraints at registration so the advertised schema matches execution.
+function checkSchema(schema: Obj): void {
+  const keys = ["type", "properties", "required", "additionalProperties", "items", "enum", "description", "title", "default"];
+  if (!schema || typeof schema !== "object" || Array.isArray(schema) ||
+      !["object", "array", "integer", "number", "string", "boolean", "null"].includes(String(schema.type)) ||
+      Object.keys(schema).some(k => !keys.includes(k))) throw TypeError("Unsupported provider input schema");
+  if (schema.required !== undefined && (!Array.isArray(schema.required) || !schema.required.every(k => typeof k === "string")))
+    throw TypeError("Invalid required fields");
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.length)) throw TypeError("Invalid enum");
+  if (schema.properties !== undefined) {
+    if (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties)) throw TypeError("Invalid properties");
+    Object.values(schema.properties).forEach(checkSchema);
+  }
+  if (schema.items !== undefined) checkSchema(schema.items as Obj);
+  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean") checkSchema(schema.additionalProperties as Obj);
+}
+
 function check(value: unknown, schema: Obj): void {
   const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
   if (schema.type === "integer" ? !Number.isSafeInteger(value) : schema.type !== type)
@@ -22,6 +40,7 @@ function check(value: unknown, schema: Obj): void {
     if (((schema.required ?? []) as string[]).some(k => !Object.hasOwn(args, k))) throw new NotCommittedError("Missing tool argument");
     for (const k of Object.keys(args)) {
       if (Object.hasOwn(props, k)) check(args[k], props[k]);
+      else if (typeof schema.additionalProperties === "object") check(args[k], schema.additionalProperties as Obj);
       else if (schema.additionalProperties === false) throw new NotCommittedError("Unexpected tool argument");
     }
   }
@@ -56,6 +75,7 @@ export class McpServer {
     sinkClearance?: Clearance; validate?: (args: A) => boolean | void; preview?: (args: A) => string; quote?: (args: A) => number },
     fn: (args: A) => unknown) {
     if (this.tools.has(name)) throw Error("Duplicate tool");
+    checkSchema(options.inputSchema);
     const effect = options.effect === "write" ? "unverified_write" : options.effect ?? "unverified_write";
     const policy = typeof options.policy === "object" ? structuredClone(options.policy) : {classification: options.policy ?? (options.redactFields?.length ? "confidential" : "internal")};
     if (options.redactFields) policy.pii_fields = [...new Set([...(policy.pii_fields ?? []), ...options.redactFields])];
@@ -102,14 +122,16 @@ export class McpServer {
       confirmToken = preview.confirmToken!;
       try {
         const summary = (spec.preview?.(structuredClone(args)) ?? ("Preview " + name + " with effect " + spec.effect + ".")).slice(0, 512);
-        const binding = await digest("sxp-preview-binding-v1", {tenant, grant: grant ?? null, effect: spec.effect, schema: spec.inputSchema, policy: spec.policy, summary, inputs: this.kernel.targets.get(name)?.acceptsRef ? refIds(this.kernel, args) : args});
+        const binding = await digest("sxp-preview-binding-v1", {tenant, grant: grant ?? null, effect: spec.effect, schema: spec.inputSchema, policy: {...DEFAULT_POLICY,...spec.policy}, state: await contentHash({args}), summary, inputs: this.kernel.targets.get(name)?.acceptsRef ? refIds(this.kernel, args) : args});
         if (!resume) {
           const lease = await sign(this.key, PREVIEW, {...fields, lease_id: crypto.randomUUID(), idempotency_key: crypto.randomUUID(), exp: Math.floor(Date.now()/1000) + 60});
           await this.kernel.stateStore.issuePreview(String(lease.lease_id), binding, Number(lease.exp));
-          return {...reply, result: {resultType: "input_required", inputRequests: {approval: {message: summary, tool: name, quoted_cost_usd: amount}}, requestState: lease}};
+          const form = {mode: "form", message: ("Approve " + name + " for USD " + amount + "? " + summary).slice(0, 768),
+            requestedSchema: {type: "object", properties: {}}};
+          return {...reply, result: {resultType: "input_required", inputRequests: {approval: {method: "elicitation/create", params: form}}, requestState: lease}};
         }
         const lease = await verifySigned(this.key, PREVIEW, params.requestState as Obj);
-        if (Object.entries(fields).some(([k,v]) => lease[k] !== v) || canonicalJson(params.inputResponses) !== '{"approval":{"action":"accept"}}' ||
+        if (Object.entries(fields).some(([k,v]) => lease[k] !== v) || !['{"approval":{"action":"accept"}}', '{"approval":{"action":"accept","content":{}}}'].includes(canonicalJson(params.inputResponses ?? null)) ||
             !await this.kernel.stateStore.replaceIfEqual("mrtr:" + lease.lease_id, {binding, exp:lease.exp}, null)) throw new SXPError("INVALID_PREVIEW", "Invalid or consumed preview");
         this.kernel.approvePreview(confirmToken);
         idem = String(lease.idempotency_key);

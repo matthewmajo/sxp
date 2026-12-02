@@ -15,8 +15,8 @@ class PinMismatch(NotCommittedError):
 
 def contract_hashes(tool):
     contract = {
-        "name": tool["name"], "description": tool.get("description") or "",
-        "inputSchema": tool["inputSchema"], "annotations": tool.get("annotations") or {},
+        "name": tool["name"], "description": "" if tool.get("description") is None else tool["description"],
+        "inputSchema": tool["inputSchema"], "annotations": {} if tool.get("annotations") is None else tool["annotations"],
     }
     if not isinstance(contract["description"], str) or not all(isinstance(contract[k], dict) for k in ("inputSchema", "annotations")):
         raise PinMismatch("invalid contract")
@@ -111,6 +111,8 @@ def pin_command(args):
         choice = sys.stdin.readline().strip()
         if choice:
             pin["effect"] = _classify_upstream_tool(tool, trust_upstream_annotations=False, host_effect=EffectClass(choice)).value
+    if args.cmd == "wrap" and not any(pins["servers"][server][name]["effect"] == "read" for _,server,name,_,_ in rows):
+        raise ValueError("This read-only host config needs a reviewed read tool. Run pin to review a write-only service.")
     print("Write reviewed contracts? Type yes: ", file=sys.stderr, end="", flush=True)
     if sys.stdin.readline().strip() != "yes":
         return 1

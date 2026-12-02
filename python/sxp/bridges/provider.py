@@ -7,19 +7,68 @@ import re
 import secrets
 import threading
 import time
-from ..apps import _schema_from_callable
+from types import UnionType
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 from ..canonical import canonical_json
 from ..grants import micros
 from ..kernel import AgentKernel
 from ..privacy import Clearance, DataPolicy
 from ..security import Capability
 from ..types import (AuthRequiredError, DataClassification, EffectClass, NotCommittedError,
-                     OutcomeUncertainError, SXPError)
+                     SXPError)
 from .descriptors import PREVIEW, digest, sign, verify_signed
 
 
+def _type_schema(hint):
+    primitive = {str: "string", int: "integer", float: "number", bool: "boolean", type(None): "null"}
+    if hint is Any:
+        return {}
+    if hint is inspect.Parameter.empty:
+        return {"type": "string"}
+    origin, items = get_origin(hint), get_args(hint)
+    if hint in primitive:
+        return {"type": primitive[hint]}
+    if origin in (Union, UnionType):
+        return {"anyOf": [_type_schema(item) for item in items]}
+    if origin is Literal:
+        return {"enum": list(items)}
+    if hint is list or origin is list:
+        return {"type": "array", **({"items": _type_schema(items[0])} if items else {})}
+    if hint is dict or origin is dict:
+        if items and items[0] is not str:
+            raise TypeError("JSON object keys must be strings")
+        return {"type": "object", **({"additionalProperties": _type_schema(items[1])} if items else {})}
+    raise TypeError("Unsupported provider parameter annotation")
+
+
+def _input_schema(fn):
+    hints = get_type_hints(fn)
+    props, required = {}, []
+    for name, param in inspect.signature(fn).parameters.items():
+        if param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+            raise TypeError("Provider tools require named parameters")
+        props[name] = _type_schema(hints.get(name, param.annotation))
+        if param.default is inspect.Parameter.empty:
+            required.append(name)
+    return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+
+
 def _validate(args, schema):
-    kinds = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "boolean": bool}
+    if not schema:
+        return
+    if "enum" in schema:
+        if not any(canonical_json(args) == canonical_json(v) for v in schema["enum"]):
+            raise NotCommittedError("Invalid enum value")
+        return
+    if "anyOf" in schema:
+        for option in schema["anyOf"]:
+            try:
+                _validate(args, option)
+                return
+            except NotCommittedError:
+                continue
+        raise NotCommittedError("Invalid union value")
+    kinds = {"null": type(None), "object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "boolean": bool}
     kind = schema.get("type")
     if kind not in kinds or not isinstance(args, kinds[kind]) or (kind in ("integer", "number") and isinstance(args, bool)):
         raise NotCommittedError("Invalid tool input type")
@@ -29,6 +78,9 @@ def _validate(args, schema):
             raise NotCommittedError("Missing or unexpected tool argument")
         for name in args.keys() & props.keys():
             _validate(args[name], props[name])
+        if isinstance(schema.get("additionalProperties"), dict):
+            for name in args.keys() - props.keys():
+                _validate(args[name], schema["additionalProperties"])
     if kind == "array" and "items" in schema:
         for value in args:
             _validate(value, schema["items"])
@@ -67,7 +119,7 @@ class McpServer:
             name = fn.__name__
             if name in self._tools:
                 raise ValueError("Duplicate MCP tool")
-            schema = {**_schema_from_callable(fn), "additionalProperties": False}
+            schema = _input_schema(fn)
             def run(args):
                 _validate(args, schema)
                 try:
@@ -141,10 +193,13 @@ class McpServer:
                     lease = sign(self.signing_key, PREVIEW, {**fields, "lease_id": secrets.token_hex(16),
                         "idempotency_key": secrets.token_hex(16), "exp": int(time.time()) + 60})
                     self.kernel.state_store.set("mrtr:" + lease["lease_id"], binding, ttl_ms=60_000)
-                    return {**reply, "result": {"resultType": "input_required", "inputRequests": {"approval": {
-                        "message": summary, "tool": name, "quoted_cost_usd": amount}}, "requestState": lease}}
+                    form = {"mode": "form", "message": f"Approve {name} for USD {amount}? {summary}"[:768],
+                            "requestedSchema": {"type": "object", "properties": {}}}
+                    return {**reply, "result": {"resultType": "input_required", "inputRequests": {
+                        "approval": {"method": "elicitation/create", "params": form}}, "requestState": lease}}
                 lease = verify_signed(self.signing_key, PREVIEW, params.get("requestState"))
-                if (any(lease[k] != v for k, v in fields.items()) or params.get("inputResponses") != {"approval": {"action": "accept"}}
+                if (any(lease[k] != v for k, v in fields.items()) or params.get("inputResponses") not in (
+                        {"approval": {"action": "accept"}}, {"approval": {"action": "accept", "content": {}}})
                         or not self.kernel.state_store.replace_if_equal("mrtr:" + lease["lease_id"], binding, None)):
                     raise SXPError("INVALID_PREVIEW", "Invalid, changed or consumed preview")
                 self.kernel.approve_preview(confirm)

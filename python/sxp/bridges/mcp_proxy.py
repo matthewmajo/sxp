@@ -292,7 +292,9 @@ class McpGuardHttpServer:
                     if origin is not None and origin not in parent._origins:  # a browser page, not an MCP client
                         return self._refuse(403, "Origin not allowed.")
                     if parent._token is not None and not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8"), parent._token):
-                        return self._refuse(401, "Unauthorized.", WWW_Authenticate="Bearer")
+                        metadata = getattr(parent.proxy, "resource_metadata", None)
+                        challenge = f'Bearer resource_metadata="{metadata}"' if metadata else "Bearer"
+                        return self._refuse(401, "Unauthorized.", WWW_Authenticate=challenge)
                     if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                         return self._refuse(415, "Content-Type must be application/json.")
                     if self.headers.get("Transfer-Encoding") is not None:

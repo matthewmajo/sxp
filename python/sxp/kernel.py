@@ -1502,7 +1502,7 @@ class AgentKernel:
                 caller_subject=cap.subject, caller_branch=lease_scope, current_ms=ctx.current_ms,
             )
         if ctx.bounds and ctx.quoted_micros:
-            rail_increments["mission_grant"] = ("grant-micros:" + ctx.bounds.grant_id, ctx.quoted_micros, ctx.bounds.ceiling_micros, None)
+            rail_increments["mission_grant"] = ("grant-spend:" + ctx.bounds.grant_id, ctx.quoted_micros, ctx.bounds.ceiling_micros, None)
         if ctx.provider_hold and ctx.provider_hold[1]:
             rail_increments["provider_micros"] = (*ctx.provider_hold[:3], None)
         ctx.rail_increments = rail_increments
@@ -1640,11 +1640,17 @@ class AgentKernel:
         ctx.handler_returned = True
         if ctx.credential is not None:
             raw_result = self._scrub_result(raw_result, ctx.credential)
-        out = self._postflight(
-            ctx.spec, ctx.args, raw_result, branch=ctx.branch, cap=ctx.cap, branch_policy=ctx.branch_policy,
-            sender_l0_hint=ctx.sender_l0_hint, args_hash=ctx.args_hash, publish=not ctx.internal,
-            reservations=ctx.reservations,
-        )
+        try:
+            out = self._postflight(
+                ctx.spec, ctx.args, raw_result, branch=ctx.branch, cap=ctx.cap, branch_policy=ctx.branch_policy,
+                sender_l0_hint=ctx.sender_l0_hint, args_hash=ctx.args_hash, publish=not ctx.internal,
+                reservations=ctx.reservations,
+            )
+        except Exception as exc:
+            if ctx.provider_hold and ctx.provider_hold[3]:
+                receipt = self._hold_uncertain(ctx, self._failure_code(exc))
+                raise OutcomeUncertainError("Provider result could not be recorded", receipt=receipt) from exc
+            raise
         if ctx.idem_key is not None:
             ctx.cached = deepcopy(out)
         return out

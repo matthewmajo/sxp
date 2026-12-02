@@ -1018,7 +1018,7 @@ export class AgentKernel {
       receipt, target: call.target, effect: call.effect, subject: call.subject, branch: call.branch,
       args_hash: call.argsHash, code: call.code, created_ms: Date.now(), holds,
     });
-    if (holds.some(h => h.rail.startsWith("grant-micros:") || h.rail.startsWith("provider-micros:"))) await this.stateStore.set("uncertain:" + receipt, this.uncertain.get(receipt));
+    if (holds.some(h => h.rail.startsWith("grant-spend:") || h.rail.startsWith("provider-micros:"))) await this.stateStore.set("uncertain:" + receipt, this.uncertain.get(receipt));
     await this.recordAudit("call.uncertain", { branch: call.branch, target: call.target, effect: call.effect, status: "OUTCOME_UNCERTAIN", details: { receipt, args_hash: call.argsHash, code: call.code } });
     return receipt;
   }
@@ -1040,13 +1040,13 @@ export class AgentKernel {
     const key = "uncertain:" + receipt;
     const local = this.uncertain.get(receipt);
     const record = local ?? await this.stateStore.get(key) as UncertainSpend | undefined;
-    if (record && (!local || record.holds.some(h => h.rail.startsWith("grant-micros:") || h.rail.startsWith("provider-micros:"))) && !await this.stateStore.replaceIfEqual(key, record, null))
+    if (record && (!local || record.holds.some(h => h.rail.startsWith("grant-spend:") || h.rail.startsWith("provider-micros:"))) && !await this.stateStore.replaceIfEqual(key, record, null))
       throw new SXPError("UNKNOWN_RECEIPT", "Receipt already resolved");
     if (record === undefined) throw new SXPError("UNKNOWN_RECEIPT", "That receipt is unknown or was already reconciled.");
     this.uncertain.delete(receipt); // claimed before anything awaits, so a second caller finds nothing
     if (!opts.committed) {
       for (const { rail, amount } of record.holds) {
-        if (rail.startsWith("grant-micros:") || rail.startsWith("provider-micros:")) await this.stateStore.incrAtomic(rail, -amount);
+        if (rail.startsWith("grant-spend:") || rail.startsWith("provider-micros:")) await this.stateStore.incrAtomic(rail, -amount);
         else this.railTotals.set(rail, Math.max(0, (this.railTotals.get(rail) ?? 0) - amount));
       }
     }
@@ -1344,7 +1344,7 @@ export class AgentKernel {
           await this.grantVerifier!(grant!);
           if (quote > 0) {
             if (spec.longRunning) throw new SXPError("PENDING_UNSUPPORTED", "A paid grant call requires synchronous settlement");
-            if (!(await this.stateStore.reserveIfUnder("grant-micros:" + bounds.grantId, quote, bounds.ceilingMicros))[0])
+            if (!(await this.stateStore.reserveIfUnder("grant-spend:" + bounds.grantId, quote, bounds.ceilingMicros))[0])
               throw new SXPError("HARD_RAIL:mission_grant", "Cumulative grant spend exceeds ceiling");
             grantReserved = true;
           }
@@ -1411,7 +1411,7 @@ export class AgentKernel {
               if (this.elicitations.size >= 4096) throw new SXPError("ELICIT_CAPACITY", "Too many pending elicitations.");
             }
             this.refundRails(pendingRailInc);
-            if (grantReserved) await this.stateStore.incrAtomic("grant-micros:" + bounds!.grantId, -quote);
+            if (grantReserved) await this.stateStore.incrAtomic("grant-spend:" + bounds!.grantId, -quote);
             if (providerReserved) await this.stateStore.incrAtomic(provider!.key, -provider!.cost);
             this.elicitations.set(req.elicit_id, req);
             if (!opts?.branch && this.activeBranch === branch) this.pendingWarnings.push(`Paused for user elicitation [${req.elicit_id}] from '${req.source_id}': ${req.prompt}`);
@@ -1426,7 +1426,7 @@ export class AgentKernel {
               held = true;
             }
             if (grantReserved) {
-              holds.set("grant-micros:" + bounds!.grantId, quote);
+              holds.set("grant-spend:" + bounds!.grantId, quote);
               held = true;
             }
             const receipt = await this.holdUncertain({ target, effect, subject: cap.subject, branch, argsHash: argsHash!, code: failureCode(err, false), holds });
@@ -1461,9 +1461,18 @@ export class AgentKernel {
         else if (!committed) {
           this.refundRails(pendingRailInc);
           if (providerReserved) await this.stateStore.incrAtomic(provider!.key, -provider!.cost);
-          if (grantReserved) await this.stateStore.incrAtomic("grant-micros:" + bounds!.grantId, -quote);
+          if (grantReserved) await this.stateStore.incrAtomic("grant-spend:" + bounds!.grantId, -quote);
         }
-        else if (reservedKey) this.idempotencyCache.set(reservedKey, { expiresAtMs: Date.now() + 300_000, argsHash });
+        else {
+          if (reservedKey) this.idempotencyCache.set(reservedKey, { expiresAtMs: Date.now() + 300_000, argsHash });
+          if (provider?.trackOutcome) {
+            const holds = new Map(pendingRailInc);
+            holds.set(provider.key,provider.cost);
+            if (grantReserved) holds.set("grant-spend:" + bounds!.grantId,quote);
+            const receipt = await this.holdUncertain({target,effect,subject:cap.subject,branch,argsHash:argsHash!,code:"RESULT_UNAVAILABLE",holds});
+            throw new OutcomeUncertainError("Provider result could not be recorded",undefined,{receipt:receipt!});
+          }
+        }
         throw err;
       }
     } catch (err) {

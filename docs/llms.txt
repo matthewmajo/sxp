@@ -2,6 +2,14 @@
 
 > SXP (Scoped Execution Protocol) provides guarded tool execution in Python and TypeScript, with adapters for MCP, A2A JSON-RPC, AG-UI events, and OpenAPI.
 
+## Development checkout quickstarts
+
+- Caller. Install the checkout and run `sxp wrap --host cursor .mcp.json`. Review a read and confirm. Use `AgentKernel.from_mcp_config(".mcp.json")` or Node's `createGuardedKernel`. Re-listing detects description, schema and annotation drift before a call. `guarded_dev` needs an explicit spend ceiling. Approval callbacks receive an exact preview.
+- Provider. Register a Python function with `@server.tool(effect="read")` on `sxp.bridges.mcp.McpServer`. Serve it with `serve_mcp_http` or use Node's Fetch-compatible `createMcpServerHandler`. Every outbound MCP tool emits four boolean hints. Shared signing keys and atomic state support preview on one replica and commit on another.
+- The 2.0.0 published packages predate these checkout examples. Code and full settings are in the [quickstarts](https://matthewmajo.github.io/sxp/).
+- Grant verification intersects every caveat and reserves shared spend by grant ID. The provider enforces server-local effects, budgets, leases and REF clearance. The caller carries cross-vendor taint. Hosts own authentication, operator approval, optional bulk transport and OS isolation.
+- Python submodules include `sxp.grants`, `sxp.state` and `sxp.bridges.mcp`. Node subpaths include `/grants`, `/state` and `/bridges`. Runtime dependencies are zero.
+
 ## Key Facts for AI & Coding Agents
 
 - **Core Packages:** `sxp` (`scoped-execution-protocol`, Python 3.10+, 28 root exports, 0 dependencies, plus `sxp.policy`) and npm `scoped-execution-protocol` / `scoped-execution-protocol/policy` (TypeScript/ESM, 0 dependencies).

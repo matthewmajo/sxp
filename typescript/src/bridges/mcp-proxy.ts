@@ -1,7 +1,7 @@
 import { sha256Hex } from "../canonical.js";
 import type { AgentKernel } from "../kernel.js";
 import { MAX_FRAME_BYTES, readFrame } from "../transport.js";
-import { ScopeError, SXPError, type Clearance } from "../types.js";
+import { OutcomeUncertainError, ScopeError, SXPError, type Clearance } from "../types.js";
 import { handleInboundMcpJsonRpc } from "./mcp.js";
 
 export interface McpGuardOptions {
@@ -39,8 +39,8 @@ export interface McpGuardHandler {
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const CALLER_ID = "mcp-http";
 
-function rpcError(id: unknown, code: number, message: string): Record<string, unknown> {
-  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+function rpcError(id: unknown, code: number, message: string, data?: object): Record<string, unknown> {
+  return { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data ? {data} : {}) } };
 }
 
 function hostnameOf(host: string): string {
@@ -83,6 +83,7 @@ export function createMcpGuardHandler(kernel: AgentKernel | {teardown(): unknown
   const refuse = (status: number, reason: string, extra?: Record<string, string>): Response => reply(status, { error: reason }, extra);
 
   const handler = async (req: Request): Promise<Response> => {
+    let requestId: unknown = null;
     try {
       if (req.method !== "POST") {
         await req.body?.cancel();
@@ -95,7 +96,7 @@ export function createMcpGuardHandler(kernel: AgentKernel | {teardown(): unknown
       const origin = req.headers.get("origin");
       if (origin !== null && !origins.has(origin)) return refuse(403, "Origin not allowed."); // a browser page, not an MCP client
       if (expected !== undefined && !(await sameSecret(req.headers.get("authorization") ?? "", expected))) {
-        return refuse(401, "Unauthorized.", { "www-authenticate": "Bearer" });
+        return refuse(401, "Unauthorized.", { "www-authenticate": opts.resourceMetadata ? `Bearer resource_metadata="${opts.resourceMetadata}"` : "Bearer" });
       }
       if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return refuse(415, "Content-Type must be application/json.");
 
@@ -117,6 +118,7 @@ export function createMcpGuardHandler(kernel: AgentKernel | {teardown(): unknown
       const message = request !== null && typeof request === "object" && !Array.isArray(request) ? request as Record<string, unknown> : undefined;
       if (!message || typeof message.method !== "string") return reply(200, rpcError(null, -32600, "Invalid Request"));
 
+      requestId = message.id;
       // The kernel is single threaded by design: one request at a time.
       const run = queue.then(async () => {
         if (closed) return rpcError(message.id, -32000, "The proxy is closed.");
@@ -144,7 +146,8 @@ export function createMcpGuardHandler(kernel: AgentKernel | {teardown(): unknown
         if (err.code === "INSUFFICIENT_SCOPE") attrs.push('error="insufficient_scope"');
         return refuse(err.code === "AUTH_REQUIRED" ? 401 : 403, err.code, {"www-authenticate": "Bearer " + attrs.join(", ")});
       }
-      if (err instanceof SXPError) return reply(200, rpcError(null, -32000, err.code));
+      if (err instanceof SXPError) return reply(200, rpcError(requestId, -32000, err.code,
+        err instanceof OutcomeUncertainError ? {receipt: err.receipt} : undefined));
       return refuse(500, "Internal error.");
     }
   };

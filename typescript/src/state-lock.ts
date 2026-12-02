@@ -37,7 +37,27 @@ export async function withStateLock<T>(directory: string, run: () => Promise<T>)
       if (Date.now() >= deadline) throw new Error("StateStore lock timed out");
       await new Promise(resolve => setTimeout(resolve, 5));
     }
-    return await run();
+    // The shared wx lock is the final exclusion point. Election serializes
+    // stale-owner recovery, including a crash between create and writing its PID.
+    const lock = directory + "/state.lock";
+    while (true) {
+      try {
+        await fs.writeFile(lock, owner, {flag:"wx"});
+        break;
+      } catch (err) {
+        if ((err as {code?: string}).code !== "EEXIST") throw err;
+      }
+      let previous: string;
+      try { previous = await fs.readFile(lock,"utf8"); }
+      catch (err) { if ((err as {code?:string}).code === "ENOENT") continue; throw err; }
+      if (previous === "" || !(await tickets()).some(t => t.id === previous)) {
+        await fs.unlink(lock);
+        continue;
+      }
+      if (Date.now() >= deadline) throw Error("StateStore lock timed out");
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    try { return await run(); } finally { await fs.unlink(lock); }
   } finally {
     await fs.unlink(path);
   }

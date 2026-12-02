@@ -24,6 +24,18 @@ class ProviderTests(unittest.TestCase):
             else:
                 self.assertEqual(digest("sxp-content-v1", content=v["content"]), token["content_sha256"])
 
+    def test_nested_provider_types(self):
+        server = McpServer()
+        @server.tool(effect="read")
+        def total(rows: dict[str, list[int]], label: str | None = None):
+            return sum(sum(values) for values in rows.values())
+        request = {"id": 1, "method": "tools/call", "params": {"name": "total", "arguments": {"rows": {"a": [1, 2]}}}}
+        server.dispatch(request, principal="u")
+        request["params"]["arguments"]["rows"]["a"] = [True]
+        from sxp.types import NotCommittedError
+        with self.assertRaises(NotCommittedError):
+            server.dispatch(request, principal="u")
+
     def test_two_instances(self):
         with TemporaryDirectory() as tmp:
             stores = [SQLiteStateStore(Path(tmp)/"db") for _ in range(2)]
@@ -77,7 +89,8 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 return json.load(response)
         paused = post(a)["result"]
-        params.update(requestState=paused["requestState"], inputResponses={"approval":{"action":"accept"}})
+        self.assertEqual(paused["inputRequests"]["approval"]["method"], "elicitation/create")
+        params.update(requestState=paused["requestState"], inputResponses={"approval":{"action":"accept","content":{}}})
         self.assertIn("structuredContent", post(b)["result"])
         self.assertIn("error", post(a))
 
