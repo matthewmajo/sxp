@@ -30,6 +30,12 @@ class StateStore(Protocol):
     def check_and_mark_nonce(self, nonce: str, *, ttl_ms: int = 300_000, current_ms: Optional[int] = None) -> bool: ...
 
 
+class LedgerStateStore(StateStore, Protocol):
+    """Extended store contract. Kernel integrations can also use the v2 generic CAS and reservation methods."""
+    def reserve_grant_spend(self, grant_id: str, delta: float, ceiling: float) -> Tuple[bool, float]: ...
+    def consume_preview_lease(self, lease_id: str, expected: Any) -> bool: ...
+
+
 class ScannableStateStore(StateStore, Protocol):
     """A `StateStore` that can also list live keys by prefix. This is optional, so a custom store need not have it.
 
@@ -284,6 +290,20 @@ class SQLiteStateStore(LedgerStore):
                 self._conn.execute("COMMIT")
                 return True
             except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def update_document(self, key, change):
+        """Atomically replace a session document and return a derived decision."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+                value, result = change(json.loads(row[0]) if row else None)
+                self._conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (key,json.dumps(value, allow_nan=False)))
+                self._conn.execute("COMMIT")
+                return result
+            except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
 

@@ -104,10 +104,19 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     for action in ("pin", "wrap"):
         cmd = sub.add_parser(action, help="Review and pin upstream MCP tool contracts")
-        cmd.add_argument("config")
+        cmd.add_argument("config", nargs="?" if action == "pin" else None)
+        if action == "pin":
+            cmd.add_argument("--skill", type=Path)
         cmd.add_argument("--pins")
         if action == "wrap":
             cmd.add_argument("--host", choices=["cursor", "claude"], required=True)
+
+    hook = sub.add_parser("hook", help="Evaluate a harness pre- or post-tool event")
+    hook.add_argument("stage", choices=["pre-tool", "post-tool"])
+    hook.add_argument("--workspace", default=".")
+    hook.add_argument("--state")
+    hook.add_argument("--pins")
+    hook.add_argument("--format", choices=["generic", "claude-code"], default="generic")
 
     p_cfg = sub.add_parser("host-config", help="Print drop-in JSON config for Cursor, VS Code, Claude Desktop, or Claude Code")
     p_cfg.add_argument("--host", choices=["cursor", "vscode", "vscode-legacy", "claude-desktop", "claude-code"], default="cursor")
@@ -145,9 +154,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         command.add_argument("input", type=Path)
 
     args = parser.parse_args(argv)
+    if args.cmd == "hook":
+        from .harness import hook_cli
+        return hook_cli(args)
     if args.cmd in {"pin", "wrap"}:
         from .bridges.pins import pin_command
         try:
+            if args.cmd == "pin" and args.skill:
+                from .harness import pin_skill
+                return pin_skill(args.skill, Path(args.pins or "sxp.pins.json"))
+            if not args.config:
+                parser.error("Provide a configuration, command, or --skill")
             return pin_command(args)
         except (ValueError, OSError, SXPError) as exc:
             parser.error(str(exc))

@@ -188,11 +188,22 @@ class AgentKernel:
         catalog_budget_chars: int = 4096,
         preview_budget_chars: int = 512,
         enable_branching: bool = True,
+        active_grant: Optional[dict] = None,
         grant_verifier: Optional[GrantVerifier] = None,
         grant_context: Optional[Callable[[str, dict], dict]] = None,
         on_approval: Optional[Callable[[Dict[str, Any]], bool]] = None,
         catalog_ttl_ms: Optional[int] = None,
     ) -> None:
+        self._grant_preapproved = True
+        self._lifecycle_lock = threading.RLock()
+        self.active_grant = deepcopy(active_grant)
+        self._workspace = None
+        self._pins_path = None
+        self._policies = []
+        self._pinned = set()
+        self._checkpoints = {}
+        self._harness_parent = None
+        self._audit_owner = None
         self.grant_verifier = grant_verifier
         self.grant_context = grant_context
         self.on_approval = on_approval
@@ -291,41 +302,48 @@ class AgentKernel:
         ref_id: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        self._audit_seq += 1
-        body: Dict[str, Any] = {
-            "seq": self._audit_seq,
-            "ts_ms": now_ms(),
-            "event": event,
-            "branch": branch or self.active_branch,
-            "target": target,
-            "effect": effect,
-            "status": status,
-            "ref_id": ref_id,
-            "prev_hash": self._audit_prev_hash,
-        }
-        if details is not None:
-            body["details"] = details
-        entry_hash = content_hash(body)
-        entry = {**body, "entry_hash": entry_hash}
-        self._audit_prev_hash = entry_hash
-        self._audit_log.append(entry)
-        if self.max_audit_entries > 0 and len(self._audit_log) > self.max_audit_entries:
-            del self._audit_log[:-self.max_audit_entries]
-        if self.on_event is not None:
-            try:
-                self.on_event(deepcopy(entry))
-            except Exception:
-                pass
-        if self.on_checkpoint is not None and self._audit_seq % self.checkpoint_every == 0:
-            try:
-                self.on_checkpoint(self._audit_prev_hash, self._audit_seq)
-            except Exception:
-                self.audit_checkpoint_failures += 1
-        return entry
+        if self._audit_owner is not None:
+            return self._audit_owner._record_audit(event, branch=branch or self.active_branch, target=target, effect=effect,
+                                                  status=status, ref_id=ref_id, details=details)
+        with self._lifecycle_lock:
+            self._audit_seq += 1
+            body: Dict[str, Any] = {
+                "seq": self._audit_seq,
+                "ts_ms": now_ms(),
+                "event": event,
+                "branch": branch or self.active_branch,
+                "target": target,
+                "effect": effect,
+                "status": status,
+                "ref_id": ref_id,
+                "prev_hash": self._audit_prev_hash,
+            }
+            if details is not None:
+                body["details"] = details
+            entry_hash = content_hash(body)
+            entry = {**body, "entry_hash": entry_hash}
+            self._audit_prev_hash = entry_hash
+            self._audit_log.append(entry)
+            if self.max_audit_entries > 0 and len(self._audit_log) > self.max_audit_entries:
+                del self._audit_log[:-self.max_audit_entries]
+            if self.on_event is not None:
+                try:
+                    self.on_event(deepcopy(entry))
+                except Exception:
+                    pass
+            if self.on_checkpoint is not None and self._audit_seq % self.checkpoint_every == 0:
+                try:
+                    self.on_checkpoint(self._audit_prev_hash, self._audit_seq)
+                except Exception:
+                    self.audit_checkpoint_failures += 1
+            return entry
 
     def export_audit_log(self) -> List[Dict[str, Any]]:
         """Return a copy of the tamper-evident hash-chained audit ledger."""
-        return deepcopy(self._audit_log)
+        if self._audit_owner is not None:
+            return self._audit_owner.export_audit_log()
+        with self._lifecycle_lock:
+            return deepcopy(self._audit_log)
 
     def checkpoint(self) -> Optional[Tuple[str, int]]:
         """Ship the current chain head `(root_hash, seq)` to `on_checkpoint` now, for a timer or at shutdown.
@@ -334,6 +352,8 @@ class AgentKernel:
         up to `seq`. Returns None when nothing has been logged. Unlike the automatic checkpoints, a failure in
         the sink is raised to the caller.
         """
+        if self._audit_owner is not None:
+            return self._audit_owner.checkpoint()
         if self._audit_seq == 0:
             return None
         head = (self._audit_prev_hash, self._audit_seq)
@@ -910,6 +930,175 @@ class AgentKernel:
     # Internal MAS Spawning & Zero-Copy System 1 -> System 2 Escalation
     # ------------------------------------------------------------------
 
+    def _ensure_local_grant(self):
+        with self._lifecycle_lock:
+            from .grants import mint, verify
+            if self.active_grant is None:
+                key = secrets.token_bytes(32)
+                root = mint(key, grant_id=secrets.token_hex(16), mission_id=self.agent_id, aud="embedded")
+                self._grant_preapproved = False
+                self.active_grant = root
+                previous = self.grant_verifier
+                def check(token):
+                    if token.get("grant_id") == root["grant_id"]:
+                        return verify(token, key, aud="embedded", mission_id=root["mission_id"])
+                    if previous:
+                        return previous(token)
+                    raise SXPError("INVALID_GRANT", "Unknown grant")
+                self.grant_verifier = check
+            return self.active_grant
+
+    def _fork_with(self, cap, policy, grant, label):
+        child = AgentKernel(agent_id=label, capability=cap.attenuate(subject=label), rails=deepcopy(self.rails),
+            substrate=self.substrate, substrate_clearance=self.substrate_clearance, state_store=self.state_store,
+            signing_secret=self.signing_secret, signature_verifier=self.signature_verifier, vault=self.vault,
+            on_approval=self.on_approval, grant_verifier=self.grant_verifier, grant_context=self.grant_context,
+            active_grant=grant, mode=self.projector.mode)
+        child.budget = self.budget
+        child._budget_per_inbound_call = False
+        child._branch_policies["main"] = deepcopy(policy)
+        child.dag.branch_taint["main"] = cap.taint == TaintLevel.UNTRUSTED_DATA
+        child._grant_preapproved = self._grant_preapproved
+        child._harness_parent = self
+        child._workspace = self._workspace
+        child._policies = deepcopy(self._policies)
+        child._pins_path = self._pins_path
+        child._audit_owner = self._audit_owner or self
+        child.store = self.store._empty_sibling()
+        for spec in self.targets.values():
+            child.targets[spec.name] = spec
+            child._flat_to_target[flatten_tool_name(spec.name)] = spec.name
+        return child
+
+    def fork(self, *, grant_caveat=None, label=None):
+        from .grants import attenuate
+        grant = self._ensure_local_grant()
+        cap = self._branch_capabilities[self.active_branch]
+        if self.dag.branch_taint.get(self.active_branch):
+            cap = cap.shed_for_taint()
+        grant = attenuate(grant, grant_caveat or self._narrow({"max_effect":cap.max_effect.value}))
+        return self._fork_with(cap, self._branch_policies[self.active_branch], grant, label or "child-" + secrets.token_hex(6))
+
+    def _import_ref(self, source, ref, preserve_alias=False):
+        h = source.store.get_handle(ref)
+        if h is None or h.is_expired():
+            raise SXPError("UNKNOWN_REF", "Reference unavailable")
+        clearance = self._branch_capabilities[self.active_branch].clearance.intersect(self.substrate_clearance)
+        raw = source.store._pipe_input(ref, clearance) if h.policy.pii_fields else source.store.get_l2(ref, clearance=clearance)
+        return self.store.put(raw, label=h.label, policy=h.policy, taint=h.taint, provenance=h.provenance,
+                              retain_for_pipe=bool(h.policy.pii_fields), expires_at_ms=h.expires_at_ms,
+                              short_id=self.store._reserve_alias(h.short_id) if preserve_alias else None)
+
+    def join(self, child, *, import_refs=(), propagate_taint=True):
+        if child._harness_parent is not self:
+            raise ValueError("Only a direct child can be joined")
+        handles = [self._import_ref(child, ref) for ref in import_refs]
+        if (propagate_taint and child._branch_capabilities[child.active_branch].taint == TaintLevel.UNTRUSTED_DATA
+                or any(h.taint == TaintLevel.UNTRUSTED_DATA for h in handles)):
+            self._shed_branch_taint(self.active_branch)
+            self.dag.branch_taint[self.active_branch] = True
+        for h in handles:
+            self._branch_policies[self.active_branch] = self._branch_policies[self.active_branch].merge_watermark(h.policy)
+        child._harness_parent = None
+        child.teardown()
+        self._record_audit("harness.join", details={"child":child.agent_id})
+        return handles
+
+    def pin_ref(self, ref_id):
+        h = self.store.get_handle(ref_id)
+        if h is None or h.is_expired():
+            raise SXPError("UNKNOWN_REF", "Cannot pin an unknown reference")
+        self._branch_capabilities[self.active_branch].clearance.intersect(self.substrate_clearance).permits(h.policy)
+        self._pinned.add(h.ref_id)
+        self.store._protect(self._pinned | self._checkpoint_pins())
+        return h.ref_id
+
+    def _checkpoint_pins(self):
+        return {ref for _, _, _, pins in self._checkpoints.values() for ref in pins}
+
+    def unpin_ref(self, ref_id):
+        self._pinned.discard(self.store.resolve_id(ref_id))
+        self.store._protect(self._pinned | self._checkpoint_pins())
+
+    def compaction_manifest(self):
+        remaining = self.budget.remaining()["cost_micros"]
+        if self.active_grant:
+            bounds = self.grant_verifier(self.active_grant)
+            if bounds.ceiling_micros < 2**53 - 1:
+                rem = max(0, bounds.ceiling_micros - (self.state_store.get("grant-spend:" + bounds.grant_id) or 0))
+                remaining = rem if remaining is None else min(rem, remaining)
+        refs = []
+        for ref in sorted(self._pinned):
+            h = self.store.get_handle(ref)
+            if h and not h.is_expired():
+                refs.append({"ref":h.short_id, "policy":h.policy.classification.value})
+        return {"refs":refs, "remaining_usd":None if remaining is None else remaining / 1e6,
+                "taint":self._branch_capabilities[self.active_branch].taint.value}
+
+    def snapshot(self):
+        checkpoint = "chk_" + secrets.token_hex(16)
+        if len(self._checkpoints) >= 64:
+            del self._checkpoints[next(iter(self._checkpoints))]
+        self._checkpoints[checkpoint] = deepcopy((self._branch_capabilities[self.active_branch],
+            self._branch_policies[self.active_branch], self._ensure_local_grant(), sorted(self._pinned)))
+        self.store._protect(self._pinned | self._checkpoint_pins())
+        return checkpoint
+
+    def branch_from(self, checkpoint_id):
+        cap, policy, grant, refs = self._checkpoints[checkpoint_id]
+        branch = self._fork_with(cap, policy, grant, "branch-" + secrets.token_hex(6))
+        for ref in refs:
+            branch.pin_ref(branch._import_ref(self, ref, preserve_alias=True).ref_id)
+        self._record_audit("harness.branch", details={"checkpoint":checkpoint_id})
+        return branch
+
+    @classmethod
+    def from_workspace(cls, repo_root, *, pins_path=None, **options):
+        from pathlib import Path
+        from .bridges.pins import read_pins
+        from .harness import workspace_policies, policy_caveat
+        from .grants import attenuate
+        k = cls(**options)
+        k._workspace = Path(repo_root).resolve(strict=True)
+        k._pins_path = Path(pins_path or k._workspace / "sxp.pins.json")
+        if k._pins_path.exists():
+            read_pins(k._pins_path)
+        k._policies = workspace_policies(k._workspace)
+        for policy in k._policies:
+            if caveat := policy_caveat(policy):
+                k.active_grant = attenuate(k._ensure_local_grant(), k._narrow(caveat))
+        return k
+
+    def _narrow(self, c):
+        bounds = self.grant_verifier(self.active_grant)
+        c = dict(c)
+        if "max_spend_usd" in c:
+            c["max_spend_usd"] = min(c["max_spend_usd"], bounds.ceiling_micros / 1e6)
+        if "max_effect" in c:
+            c["max_effect"] = min(bounds.max_effect, EffectClass(c["max_effect"]), key=lambda e:e.rank).value
+        return c
+
+    def activate_skill(self, path, *, pins_path=None):
+        from pathlib import Path
+        from .bridges.pins import read_pins
+        from .harness import load_skill, skill_key, policy_caveat
+        from .grants import attenuate
+        location = Path(pins_path or self._pins_path or "sxp.pins.json")
+        try:
+            skill = load_skill(path)
+            pin = read_pins(location)["skills"][skill_key(skill, location)]
+            if pin["bundle_sha256"] != skill["bundle_sha256"]:
+                raise ValueError("changed")
+        except (OSError, ValueError, KeyError, SXPError) as exc:
+            raise SXPError("SKILL_PIN_MISMATCH", "Unpinned or modified skill bundle") from exc
+        child = self.fork(label="skill-" + skill["bundle_sha256"][:12])
+        child._workspace = self._workspace or Path(skill["path"])
+        child._policies.extend(skill["policies"])
+        for p in skill["policies"]:
+            if caveat := policy_caveat(p):
+                child.active_grant = attenuate(child.active_grant, child._narrow(caveat))
+        return child
+
     def spawn_internal_agent(
         self,
         agent_id: str,
@@ -960,6 +1149,13 @@ class AgentKernel:
         child._branch_policies["main"] = self._branch_policies[self.active_branch]
         if self.dag.branch_taint.get(self.active_branch, False) and child_cap.taint != TaintLevel.UNTRUSTED_DATA:
             child._branch_capabilities["main"] = child_cap.shed_for_taint()
+        child._grant_preapproved = self._grant_preapproved
+        child.active_grant = self.active_grant
+        child.grant_verifier = self.grant_verifier
+        child.grant_context = self.grant_context
+        child._workspace = self._workspace
+        child._policies = self._policies
+        child._pins_path = self._pins_path
         return child
 
     def spawn_system2_escalation(
@@ -1007,6 +1203,13 @@ class AgentKernel:
         sys2._idempotency_cache = self._idempotency_cache
         sys2._idempotency_inflight = self._idempotency_inflight
         sys2.on_event = self.on_event
+        sys2._grant_preapproved = self._grant_preapproved
+        sys2.active_grant = self.active_grant
+        sys2.grant_verifier = self.grant_verifier
+        sys2.grant_context = self.grant_context
+        sys2._workspace = self._workspace
+        sys2._policies = self._policies
+        sys2._pins_path = self._pins_path
         return sys2
 
     # ------------------------------------------------------------------
@@ -1252,6 +1455,9 @@ class AgentKernel:
         if spec.output_policy != branch_policy:
             self._branch_policies[branch] = self._branch_policies[branch].merge_watermark(spec.output_policy)
 
+        if self._policies:
+            from .harness import redact
+            data = redact(data, {key for p in self._policies for key in p.get("redact_fields", [])})
         handle = self.store.put(
             data,
             label=spec.name,
@@ -1427,6 +1633,15 @@ class AgentKernel:
         spec = self.targets.get(ctx.target)
         if spec and spec.accepts_ref:
             ctx.resolved_args = self._resolve_refs(ctx.args, spec, ctx.branch)
+        if self.active_grant is not None:
+            if ctx.grant is not None and ctx.grant != self.active_grant:
+                raise SXPError("INVALID_GRANT", "Cannot replace an active scoped grant")
+            ctx.grant = deepcopy(self.active_grant)
+        if self._workspace and spec:
+            from .harness import enforce
+            effective = enforce(self._workspace, self._policies, ctx.target, ctx.resolved_args or ctx.args, spec.effect)
+            if effective.rank > spec.effect.rank:
+                raise SXPError("WORKSPACE_POLICY", "Tool registration understates the classified effect")
         if ctx.grant is not None:
             if self.grant_verifier is None:
                 raise SXPError("INVALID_GRANT", "No verifier configured")
@@ -1436,7 +1651,11 @@ class AgentKernel:
                 raise SXPError("UNKNOWN_TARGET", "Unknown target")
             inputs = ctx.resolved_args if ctx.resolved_args is not None else ctx.args
             context = self.grant_context(ctx.target, deepcopy(inputs)) if self.grant_context else {}
-            ctx.bounds.authorize(ctx.target, spec.effect, self.substrate, context.get("paths"))
+            paths = context.get("paths")
+            if paths is None and self._workspace:
+                from .harness import paths_in_args
+                paths = paths_in_args(self._workspace, inputs)
+            ctx.bounds.authorize(ctx.target, spec.effect, self.substrate, paths)
             ctx.quoted_micros = max(ctx.quoted_micros, ctx.cost_micros, micros(context.get("quoted_cost_usd", inputs.get("amount", 0))))
             ctx.namespace = content_hash({"domain": "sxp-grant-call-v1", "grant": ctx.grant, "namespace": ctx.namespace or ctx.branch,
                                           "quoted_micros": ctx.quoted_micros})
@@ -1458,7 +1677,7 @@ class AgentKernel:
         spec = self.targets.get(ctx.target)
         threshold = ctx.bounds is not None and ctx.quoted_micros > ctx.bounds.preview_micros
         if not ctx.preview and not ctx.confirm_token and spec and (threshold or self._confirmation_required(spec, ctx.branch)):
-            covered = (ctx.bounds is not None and not threshold and not spec.requires_human_approval
+            covered = (self._grant_preapproved and ctx.bounds is not None and not threshold and not spec.requires_human_approval
                        and not self._rail_requires_human_approval(spec.effect) and not self.dag.branch_taint.get(ctx.branch))
             if threshold and not self.on_approval:
                 raise SXPError("PREVIEW_REQUIRED", "Grant requires an approved preview for this quote.")

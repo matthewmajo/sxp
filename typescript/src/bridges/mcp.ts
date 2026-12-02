@@ -116,7 +116,7 @@ function hostEffectMap(toolEffects: Record<string, unknown> | undefined): Map<st
  * says that makes the tool more dangerous is believed: `destructiveHint: true` is `irreversible`, and `readOnlyHint: false`
  * is at least `unverified_write`. `readOnlyHint: true` and `idempotentHint: true` never lower it.
  */
-function classifyUpstreamTool(tool: Record<string, unknown>, trustUpstreamAnnotations: boolean, hostEffect: EffectClass | undefined): EffectClass {
+export function classifyUpstreamTool(tool: Record<string, unknown>, trustUpstreamAnnotations: boolean, hostEffect: EffectClass | undefined): EffectClass {
   const annotations = object(tool.annotations);
   let effect: EffectClass = hostEffect ?? (trustUpstreamAnnotations ? mapMcpAnnotationsToEffect(annotations, true) : "unverified_write");
   if (annotations.readOnlyHint === false && EFFECT_RANK[effect] < EFFECT_RANK.unverified_write) effect = "unverified_write";
@@ -650,7 +650,7 @@ export async function createGuardedKernel(config: Parameters<typeof connectMcpCo
     }
   }
   if (pins?.version !== 1 || object(pins.servers) !== pins.servers || object(pins.skills) !== pins.skills) throw new PinMismatch("invalid pins file");
-  const kernel = new AgentKernel({ onApproval: opts.onApproval, rails: [
+  const kernel = new AgentKernel({ onApproval: opts.onApproval, budget: {cost_micros:Math.floor(ceiling*1e6), reserve_ratio:0}, rails: [
     { id: "max_spend", kind: "max_numeric_arg", description: "Cumulative USD", params: { field: "amount", max: ceiling, min_effect_rank: 0 } },
     { id: "human", kind: "require_human_approval", description: "Approve irreversible calls", params: {} },
     { id: "taint", kind: "block_tainted_egress", description: "Block tainted egress", params: {} },

@@ -44,6 +44,13 @@ export abstract class LedgerStore {
       return true;
     }, true);
   }
+  updateDocument<T>(key: string, update: (prior: unknown) => [unknown, T]): Promise<T> {
+    return this.transaction(entries => {
+      const [value, result] = update(structuredClone(entries.get(key)));
+      entries.set(key, value);
+      return result;
+    }, true);
+  }
   get(key: string) { return this.transaction(entries => entries.get(key), false); }
   set(key: string, value: unknown) {
     return this.transaction(entries => { entries.set(key, structuredClone(value)); }, true);
@@ -91,6 +98,34 @@ export abstract class LedgerStore {
       }
       if (live >= 4096 || entries.has("mrtr:" + id)) throw new SXPError("LEASE_CAPACITY", "Too many outstanding previews");
       entries.set("mrtr:" + id, {binding, exp});
+    }, true);
+  }
+  reserveBatch(requests: Array<{key:string; delta:number; limit:number}>) {
+    return this.transaction(entries => {
+      const totals = new Map<string, number>();
+      for (const {key,delta,limit} of requests) {
+        const current = totals.get(key) ?? entries.get(key) ?? 0;
+        if (typeof current !== "number" || !Number.isFinite(current) || !Number.isFinite(delta) || delta < 0 || !Number.isFinite(limit))
+          throw Error("Invalid reservation");
+        if (current + delta > limit) return {key,projected:current+delta,limit};
+        totals.set(key,current + delta);
+      }
+      for (const [key,value] of totals) entries.set(key,value);
+      return null;
+    }, true);
+  }
+  releaseBatch(holds: Array<{key:string; amount:number}>, receipt?: {key:string; expected:unknown}) {
+    return this.transaction(entries => {
+      if (receipt && (!entries.has(receipt.key) || canonicalJson(entries.get(receipt.key)) !== canonicalJson(receipt.expected))) return false;
+      const totals = new Map<string,number>();
+      for (const {key,amount} of holds) {
+        const current = totals.get(key) ?? entries.get(key) ?? 0;
+        if (typeof current !== "number" || !Number.isFinite(amount) || amount < 0 || current < amount) throw Error("Invalid spend release");
+        totals.set(key,current-amount);
+      }
+      for (const [key,total] of totals) entries.set(key,total);
+      if (receipt) entries.delete(receipt.key);
+      return true;
     }, true);
   }
   reserveGrantSpend(grantId: string, delta: number, ceiling: number) {
@@ -180,6 +215,8 @@ export class FileStateStore extends LedgerStore implements StateStore {
   constructor(readonly directory: string, private readonly opts: { sweepEvery?: number; maxEntries?: number } = {}) {
     super();
     if (!directory) throw new RangeError("A state directory is required.");
+    if (opts.maxEntries !== undefined && (!Number.isSafeInteger(opts.maxEntries) || opts.maxEntries < 1))
+      throw new RangeError("maxEntries must be a positive integer");
   }
 
   async checkAndMarkNonce(nonce: string, { ttlMs, nowMs }: { ttlMs: number; nowMs: number }): Promise<boolean> {

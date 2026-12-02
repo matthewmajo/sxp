@@ -61,6 +61,8 @@ export function buildL1View(payload: unknown, piiFields: string[] = []): Record<
 }
 
 export class HandleStore {
+  private protectedRefs = new Set<string>();
+  protect(refs: Set<string>) { this.protectedRefs = new Set(refs); }
   private pipeValues = new Map<string, string>();
   private pipeBytes = 0;
   private blobs = new Map<string, { value: unknown; bytes: number }>();
@@ -72,6 +74,15 @@ export class HandleStore {
   private counter = 0;
   private reservedShorts = new Set<string>();
 
+  emptySibling() {
+    return new HandleStore({maxItems:this.maxItems ?? undefined,maxBytes:this.maxBytes ?? undefined,piiIdentityKey:this.piiIdentityKey});
+  }
+  reserveAlias(alias:string) {
+    if (!/^REF#\d+$/.test(alias) || this.byShort.has(alias) || this.reservedShorts.has(alias)) throw Error("Invalid checkpoint alias");
+    this.counter=Math.max(this.counter,Number(alias.slice(4)));
+    this.reservedShorts.add(alias);
+    return alias;
+  }
   /** Allocate a `REF#N` alias that stays unreadable until `put({ shortId })` binds it to a real result. */
   reserveShortId(): string {
     const shortId = `REF#${++this.counter}`;
@@ -108,7 +119,7 @@ export class HandleStore {
   private evictIfNeeded(): void {
     for (const [refId, entry] of this.blobs) {
       if ((this.maxItems === null || this.blobs.size <= this.maxItems) && (this.maxBytes === null || this.totalBytes <= this.maxBytes)) break;
-      this.purge(refId);
+      if (!this.protectedRefs.has(refId)) this.purge(refId);
     }
   }
 
@@ -161,7 +172,11 @@ export class HandleStore {
       const value = canonicalJson(original);
       this.pipeValues.set(refId, value);
       this.pipeBytes += value.length * 2;
-      while (this.pipeBytes > 16 * 1024 * 1024 || this.pipeValues.size > 256) this.dropPipe(this.pipeValues.keys().next().value!);
+      while (this.pipeBytes > 16 * 1024 * 1024 || this.pipeValues.size > 256) {
+        const victim = [...this.pipeValues.keys()].find(key => !this.protectedRefs.has(key));
+        if (!victim) break;
+        this.dropPipe(victim);
+      }
     }
     const trustHint = taint !== "untrusted_data";
     const senderHint = piiFields.size ? undefined : opts?.senderL0Hint;

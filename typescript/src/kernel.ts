@@ -1,4 +1,5 @@
-import { authorize as authorizeGrant, micros, type Grant, type GrantVerifier } from "./grants.js";
+import type {WorkspacePolicy} from "./harness.js";
+import { attenuate, mint, verify, type Caveat, authorize as authorizeGrant, micros, type Grant, type GrantVerifier } from "./grants.js";
 import { LedgerStore, MemoryStateStore } from "./state.js";
 import { AppConnector, CredentialVault, ElicitationNeeded } from "./apps.js";
 import { canonicalJson, contentHash } from "./canonical.js";
@@ -268,6 +269,10 @@ export class BudgetAccount {
   private readonly startedAtMs: number;
   readonly limit: BudgetLimit;
   constructor(limit: BudgetLimit, startedAtMs = Date.now()) { this.limit = { reserve_ratio: 0.1, ...limit }; this.startedAtMs = startedAtMs; }
+  remainingCostMicros() {
+    const limit = this.limit.cost_micros;
+    return limit == null ? null : Math.max(0, Math.floor(limit * (1 - (this.limit.reserve_ratio ?? 0.1))) - this.usedCostMicros);
+  }
   checkAndConsume(opts: { tokens?: number; costMicros?: number; teardown?: boolean; nowMs?: number }): void {
     if ((opts.tokens ?? 0) < 0 || (opts.costMicros ?? 0) < 0) throw new SXPError("BUDGET_INVALID", "Budget deltas must be non-negative.");
     const ratio = this.limit.reserve_ratio ?? 0.1;
@@ -386,7 +391,9 @@ export class AgentKernel {
   private uncertain = new Map<string, UncertainSpend>();
 
   readonly stateStore: LedgerStore;
-  private readonly grantVerifier?: GrantVerifier;
+  private readonly sharedRails: boolean;
+  private pendingRefund: Promise<unknown> = Promise.resolve();
+  private grantVerifier?: GrantVerifier;
   private readonly grantContext?: (target: string, args: Record<string, unknown>) => { paths?: string[]; quotedCostUsd?: number };
   private readonly onApproval?: (preview: Record<string, unknown>) => boolean | Promise<boolean>;
   verifyGrant(grant: Grant) {
@@ -399,6 +406,7 @@ export class AgentKernel {
 
   constructor(opts?: {
     stateStore?: LedgerStore;
+    activeGrant?: Grant;
     grantVerifier?: GrantVerifier;
     grantContext?: (target: string, args: Record<string, unknown>) => { paths?: string[]; quotedCostUsd?: number };
     onApproval?: (preview: Record<string, unknown>) => boolean | Promise<boolean>;
@@ -429,8 +437,10 @@ export class AgentKernel {
     onCheckpoint?: (rootHash: string, seq: number) => void;
     checkpointEvery?: number;
   }) {
+    this.sharedRails = !!opts?.stateStore || !opts?.railTotals;
     this.stateStore = opts?.stateStore ?? new MemoryStateStore();
     this.grantVerifier = opts?.grantVerifier;
+    this.activeGrant = structuredClone(opts?.activeGrant);
     this.grantContext = opts?.grantContext;
     this.onApproval = opts?.onApproval;
     this.agentId = opts?.agentId ?? "root-agent";
@@ -505,6 +515,7 @@ export class AgentKernel {
     event: string,
     opts?: { branch?: string; target?: string | null; effect?: string | null; status?: string; refId?: string | null; details?: Record<string, unknown> }
   ): Promise<AuditEntry> {
+    if (this.auditOwner) return this.auditOwner.recordAudit(event,{branch:this.activeBranch,...opts});
     const snapshot = structuredClone({ branch: this.activeBranch, ...opts });
     const next = this.auditTail.then(() => this.appendAudit(event, snapshot));
     this.auditTail = next.catch(() => {});
@@ -549,7 +560,7 @@ export class AgentKernel {
   }
 
   exportAuditLog(): AuditEntry[] {
-    return structuredClone(this.auditLog);
+    return this.auditOwner ? this.auditOwner.exportAuditLog() : structuredClone(this.auditLog);
   }
 
   /**
@@ -558,6 +569,7 @@ export class AgentKernel {
    * when nothing has been logged. Unlike the automatic checkpoints, a failure in the sink is raised to the caller.
    */
   async checkpoint(): Promise<[string, number] | null> {
+    if (this.auditOwner) return this.auditOwner.checkpoint();
     await this.auditTail; // let queued entries land first, so the pair is the real head
     if (this.auditSeq === 0) return null;
     const head: [string, number] = [this.auditPrevHash, this.auditSeq];
@@ -997,12 +1009,27 @@ export class AgentKernel {
     throw new SXPError("INVALID_BRANCH_OP", `Unsupported branch op '${String(op)}'.`);
   }
 
-  private reserveRails(inc: Map<string, number>): void {
-    for (const [rid, v] of inc) this.railTotals.set(rid, (this.railTotals.get(rid) ?? 0) + v);
+  private async reserveRails(inc: Map<string, number>): Promise<void> {
+    if (inc.size && this.sharedRails) {
+      await this.pendingRefund;
+      const requests = [...inc].map(([id,delta]) => ({
+        key:"rail:"+id, delta, limit:Number(this.rails.find(r=>r.id===id)!.params.max),
+      }));
+      const denied = await this.stateStore.reserveBatch(requests);
+      if (denied) {
+        const rail = this.rails.find(r => r.id === denied.key.slice(5))!;
+        throw new SXPError("HARD_RAIL:" + rail.id, `Cumulative '${rail.params.field ?? "amount"}' (${denied.projected}) exceeds limit ${denied.limit}.`);
+      }
+    }
+    for (const [id, amount] of inc) this.railTotals.set(id, (this.railTotals.get(id) ?? 0) + amount);
   }
 
-  private refundRails(inc: Map<string, number>): void {
-    for (const [rid, v] of inc) this.railTotals.set(rid, Math.max(0, (this.railTotals.get(rid) ?? 0) - v));
+  private refundRails(inc: Map<string, number>) {
+    for (const [id,amount] of inc) this.railTotals.set(id,Math.max(0,(this.railTotals.get(id) ?? 0)-amount));
+    if (inc.size && this.sharedRails) {
+      this.pendingRefund=this.pendingRefund.then(()=>this.stateStore.releaseBatch([...inc].map(([id,amount])=>({key:"rail:"+id,amount}))));
+    }
+    return this.pendingRefund;
   }
 
   /**
@@ -1018,12 +1045,17 @@ export class AgentKernel {
       receipt, target: call.target, effect: call.effect, subject: call.subject, branch: call.branch,
       args_hash: call.argsHash, code: call.code, created_ms: Date.now(), holds,
     });
-    if (holds.some(h => h.rail.startsWith("grant-spend:") || h.rail.startsWith("provider-micros:"))) await this.stateStore.set("uncertain:" + receipt, this.uncertain.get(receipt));
+    if (this.sharedRails || holds.some(h => h.rail.startsWith("grant-spend:") || h.rail.startsWith("provider-micros:"))) await this.stateStore.set("uncertain:" + receipt, this.uncertain.get(receipt));
     await this.recordAudit("call.uncertain", { branch: call.branch, target: call.target, effect: call.effect, status: "OUTCOME_UNCERTAIN", details: { receipt, args_hash: call.argsHash, code: call.code } });
     return receipt;
   }
 
   /** Receipts for calls whose outcome is unknown, oldest first. Hold amounts are per spend rail. In memory, like the TypeScript spend ledger. */
+  async loadUncertainSpend() {
+    const records = await this.stateStore.scanPrefix("uncertain:");
+    this.uncertain = new Map(records.map(([key,record]) => [key.slice("uncertain:".length),record as UncertainSpend]));
+    return this.uncertainSpend();
+  }
   uncertainSpend(): Array<Record<string, unknown>> {
     return [...this.uncertain.values()]
       .sort((a, b) => a.created_ms - b.created_ms)
@@ -1040,15 +1072,17 @@ export class AgentKernel {
     const key = "uncertain:" + receipt;
     const local = this.uncertain.get(receipt);
     const record = local ?? await this.stateStore.get(key) as UncertainSpend | undefined;
-    if (record && (!local || record.holds.some(h => h.rail.startsWith("grant-spend:") || h.rail.startsWith("provider-micros:"))) && !await this.stateStore.replaceIfEqual(key, record, null))
-      throw new SXPError("UNKNOWN_RECEIPT", "Receipt already resolved");
-    if (record === undefined) throw new SXPError("UNKNOWN_RECEIPT", "That receipt is unknown or was already reconciled.");
-    this.uncertain.delete(receipt); // claimed before anything awaits, so a second caller finds nothing
-    if (!opts.committed) {
-      for (const { rail, amount } of record.holds) {
-        if (rail.startsWith("grant-spend:") || rail.startsWith("provider-micros:")) await this.stateStore.incrAtomic(rail, -amount);
-        else this.railTotals.set(rail, Math.max(0, (this.railTotals.get(rail) ?? 0) - amount));
-      }
+    if (!record) throw new SXPError("UNKNOWN_RECEIPT", "That receipt is unknown or was already reconciled.");
+    const isLedger = (rail:string) => rail.startsWith("grant-spend:") || rail.startsWith("provider-micros:");
+    if (this.sharedRails || !local || record.holds.some(h=>isLedger(h.rail))) {
+      const releases = opts.committed ? [] : record.holds.filter(h=>this.sharedRails || isLedger(h.rail)).map(h=>({
+        key:isLedger(h.rail)?h.rail:"rail:"+h.rail, amount:h.amount,
+      }));
+      if (!await this.stateStore.releaseBatch(releases,{key,expected:record})) throw new SXPError("UNKNOWN_RECEIPT","Receipt already resolved");
+    }
+    this.uncertain.delete(receipt);
+    if (!opts.committed) for (const h of record.holds) {
+      if (!isLedger(h.rail)) this.railTotals.set(h.rail,Math.max(0,(this.railTotals.get(h.rail) ?? 0)-h.amount));
     }
     const outcome = opts.committed ? "committed" : "released";
     await this.recordAudit("spend.reconciled", { branch: record.branch, target: record.target, effect: record.effect, status: outcome, details: { receipt } });
@@ -1073,7 +1107,7 @@ export class AgentKernel {
 
   async call(
     target: string, args: Record<string, unknown>,
-    opts?: { providerHold?: {key: string; cost: number; limit: number; trackOutcome: boolean}; quotedCostUsd?: number; grant?: Grant; preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean; inboundTaint?: "instruction" | "trusted_data" | "untrusted_data"; idempotencyKey?: string; scope?: string; branch?: string; namespace?: string }
+    opts?: { costMicros?: number; providerHold?: {key: string; cost: number; limit: number; trackOutcome: boolean}; quotedCostUsd?: number; grant?: Grant; preview?: boolean; confirmToken?: string; tokensCost?: number; teardown?: boolean; inboundTaint?: "instruction" | "trusted_data" | "untrusted_data"; idempotencyKey?: string; scope?: string; branch?: string; namespace?: string }
   ): Promise<CallResult> {
     const branch = opts?.branch ?? this.activeBranch;
     let namespace = opts?.namespace ?? branch;
@@ -1092,13 +1126,21 @@ export class AgentKernel {
     }
     const inputs = spec.acceptsRef ? this.resolveRefs(args, spec, branch) as Record<string, unknown> : args;
     const effect = spec.effect ?? "read";
-    const grant = opts?.grant === undefined ? undefined : structuredClone(opts.grant);
+    if (this.workspace) {
+      const { enforce } = await import("./harness.js");
+      if (await enforce(this.workspace,this.policies,target,inputs,effect) !== effect)
+        throw new SXPError("WORKSPACE_POLICY","Tool registration understates the classified effect");
+    }
+    if (this.activeGrant && opts?.grant !== undefined && canonicalJson(this.activeGrant) !== canonicalJson(opts.grant))
+      throw new SXPError("INVALID_GRANT","Cannot replace an active scoped grant");
+    const grant = structuredClone(this.activeGrant ?? opts?.grant);
     if (grant !== undefined && !this.grantVerifier) throw new SXPError("INVALID_GRANT", "No verifier configured");
     const bounds = grant !== undefined ? await this.grantVerifier!(grant) : undefined;
     const context = bounds ? this.grantContext?.(target, structuredClone(inputs)) : undefined;
-    const quote = bounds ? Math.max(micros(opts?.quotedCostUsd ?? 0), micros(context?.quotedCostUsd ?? inputs.amount ?? 0)) : 0;
+    const quote = bounds ? Math.max(opts?.costMicros ?? 0, micros(opts?.quotedCostUsd ?? 0), micros(context?.quotedCostUsd ?? inputs.amount ?? 0)) : 0;
     if (bounds) {
-      authorizeGrant(bounds, target, effect, this.substrate, context?.paths);
+      const paths = context?.paths ?? (this.workspace ? await (await import("./harness.js")).pathsInArgs(this.workspace, inputs) : undefined);
+      authorizeGrant(bounds, target, effect, this.substrate, paths);
       namespace = await contentHash({domain: "sxp-grant-call-v1", grant, namespace, quoted_micros: quote});
     }
     const threshold = bounds !== undefined && quote > bounds.previewMicros;
@@ -1161,7 +1203,7 @@ export class AgentKernel {
       }
 
       if (!opts?.preview && !opts?.confirmToken && (threshold || this.confirmationRequired(spec)) && (bounds || this.onApproval)) {
-        const covered = bounds && !threshold && !branchTainted && !spec.requiresHumanApproval &&
+        const covered = this.grantPreapproved && bounds && !threshold && !branchTainted && !spec.requiresHumanApproval &&
           !this.rails.some(r => r.kind === "require_human_approval" && EFFECT_RANK[effect] >= Number(r.params.min_effect_rank ?? EFFECT_RANK.irreversible));
         if (!covered && !this.onApproval) throw new SXPError("PREVIEW_REQUIRED", "Operator approval required");
         const preview = await this.call(target, args, { ...opts, preview: true });
@@ -1184,7 +1226,7 @@ export class AgentKernel {
         reservedKey = keyToReserve;
       }
       const account = this.requestBudgets.get(branch) ?? this.budget;
-      account.checkAndConsume({ tokens: opts?.tokensCost ?? 0, teardown: opts?.teardown });
+      account.checkAndConsume({ tokens: opts?.tokensCost ?? 0, costMicros: opts?.costMicros ?? 0, teardown: opts?.teardown });
 
       if (spec.requiresHumanApproval && !opts?.preview && !opts?.confirmToken) {
         throw new SXPError("HUMAN_APPROVAL_REQUIRED", "Preview and approve the action before committing.");
@@ -1243,7 +1285,7 @@ export class AgentKernel {
               if (num > limit) throw new SXPError(`HARD_RAIL:${rail.id}`, `Argument '${fname}'=${num} exceeds limit ${limit}.`);
               callSum += Math.max(0, num);
             }
-            const prior = cumulative ? (this.railTotals.get(rail.id) ?? 0) : 0;
+            const prior = cumulative && !this.sharedRails ? (this.railTotals.get(rail.id) ?? 0) : 0;
             if (!Number.isFinite(limit) || prior + callSum > limit) throw new SXPError(`HARD_RAIL:${rail.id}`, `Cumulative '${fname}' (${prior + callSum}) exceeds limit ${limit}.`);
             if (cumulative && !opts?.preview) pendingRailInc.set(rail.id, callSum);
           }
@@ -1299,7 +1341,7 @@ export class AgentKernel {
       if (pendingRailInc.size > 0 && this.uncertain.size >= MAX_UNCERTAIN) {
         throw new SXPError("UNCERTAIN_CAPACITY", "Too many calls have an unreconciled outcome.", "Check the external system, then reconcileSpend() each receipt.");
       }
-      this.reserveRails(pendingRailInc);
+      await this.reserveRails(pendingRailInc);
       let committed = false;
       const provider = opts?.providerHold;
       let providerReserved = false;
@@ -1370,6 +1412,10 @@ export class AgentKernel {
             } });
           }
 
+          if (this.policies.length) {
+            const {redact} = await import("./harness.js");
+            value = redact(value,new Set(this.policies.flatMap(p=>p.redact_fields ?? [])));
+          }
           if (spec.resultProjection) value = spec.resultProjection.project(value);
           const branchReadUntrusted = branchTainted || this.dag.branchTaint.get(branch);
           const taint = branchReadUntrusted || (spec.untrusted && !spec.resultProjection?.declassify) ? "untrusted_data" : "trusted_data";
@@ -1410,7 +1456,7 @@ export class AgentKernel {
               }
               if (this.elicitations.size >= 4096) throw new SXPError("ELICIT_CAPACITY", "Too many pending elicitations.");
             }
-            this.refundRails(pendingRailInc);
+            await this.refundRails(pendingRailInc);
             if (grantReserved) await this.stateStore.incrAtomic("grant-spend:" + bounds!.grantId, -quote);
             if (providerReserved) await this.stateStore.incrAtomic(provider!.key, -provider!.cost);
             this.elicitations.set(req.elicit_id, req);
@@ -1459,7 +1505,7 @@ export class AgentKernel {
       } catch (err) {
         if (held) { /* the reservation stays counted against the cap until the host reconciles the receipt */ }
         else if (!committed) {
-          this.refundRails(pendingRailInc);
+          await this.refundRails(pendingRailInc);
           if (providerReserved) await this.stateStore.incrAtomic(provider!.key, -provider!.cost);
           if (grantReserved) await this.stateStore.incrAtomic("grant-spend:" + bounds!.grantId, -quote);
         }
@@ -1557,7 +1603,7 @@ export class AgentKernel {
     }
     if (!outcome.ok) {
       let code = failureCode(outcome.error, outcome.error instanceof ElicitationNeeded);
-      if (outcome.error instanceof ElicitationNeeded || outcome.error instanceof NotCommittedError) record.refund?.();
+      if (outcome.error instanceof ElicitationNeeded || outcome.error instanceof NotCommittedError) await record.refund?.();
       else if (record.hold && (await record.hold(code)) !== null) code = "OUTCOME_UNCERTAIN"; // a code only: the receipt is for the host
       record.end("failed", code);
       await this.recordAudit("call.failed", { ...audit, status: code });
@@ -1721,6 +1767,139 @@ export class AgentKernel {
     return this.call(target, args, opts);
   }
 
+  private grantPreapproved=true;
+  private activeGrant?: Grant;
+  private localGrant?: Promise<Grant>;
+  private harnessParent?: AgentKernel;
+  private auditOwner?: AgentKernel;
+  private workspace?: string;
+  private pinsPath?: string;
+  private policies: WorkspacePolicy[] = [];
+  private pinned = new Set<string>();
+  private checkpoints = new Map<string, {cap:CapabilityToken; policy:DataPolicy; grant:Grant; pins:string[]}>();
+  private async ensureLocalGrant():Promise<Grant> {
+    if (this.activeGrant) return this.activeGrant;
+    if (!this.localGrant) {
+      const key=crypto.getRandomValues(new Uint8Array(32)), id={grant_id:crypto.randomUUID(),mission_id:this.agentId,aud:"embedded"};
+      const previous=this.grantVerifier;
+      this.localGrant=mint(key,id).then(grant=>{
+        this.grantVerifier=g=>{
+          if (g.grant_id===id.grant_id) return verify(g,key,id);
+          if (previous) return previous(g);
+          throw new SXPError("INVALID_GRANT","Unknown grant");
+        };
+        this.grantPreapproved=false;
+        this.activeGrant=grant;
+        return grant;
+      });
+    }
+    return this.localGrant;
+  }
+  private forkWith(cap:CapabilityToken, policy:DataPolicy, grant:Grant, label:string) {
+    const child=new AgentKernel({agentId:label, capability:attenuateCapability(cap,{subject:label}), rails:this.rails,
+      substrate:this.substrate, substrateClearance:this.substrateClearance, stateStore:this.stateStore, budget:this.budget,
+      vault:this.vault, store:this.store.emptySibling(), onApproval:this.onApproval, grantVerifier:this.grantVerifier, activeGrant:grant, grantContext:this.grantContext,
+      mode:this.mode, railTotals:this.railTotals});
+    child.grantPreapproved=this.grantPreapproved;
+    child.harnessParent=this;
+    child.workspace=this.workspace; child.pinsPath=this.pinsPath; child.policies=structuredClone(this.policies);
+    child.branchPolicies.set("main",structuredClone(policy));
+    child.dag.branchTaint.set("main",cap.taint==="untrusted_data");
+    child.auditOwner=this.auditOwner ?? this;
+    for (const spec of this.targets.values()) child.registerTool(spec);
+    return child;
+  }
+  async fork(opts:{grantCaveat?:Caveat;label?:string}={}) {
+    const cap=this.branchTainted ? shedForTaint(this.capability) : this.capability;
+    const parent = await this.ensureLocalGrant(), bounds = await this.verifyGrant(parent);
+    const maximum = EFFECT_RANK[cap.max_effect] < EFFECT_RANK[bounds.maxEffect] ? cap.max_effect : bounds.maxEffect;
+    const grant=await attenuate(parent,opts.grantCaveat ?? {max_effect:maximum});
+    return this.forkWith(cap,this.branchPolicy,grant,opts.label ?? "child-"+crypto.randomUUID());
+  }
+  private async importRef(source:AgentKernel,ref:string,preserveAlias=false) {
+    const h=source.store.getHandle(ref);
+    if (!h) throw new SXPError("UNKNOWN_REF","Reference unavailable");
+    const clearance=intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE,this.substrateClearance);
+    const raw=h.policy.pii_fields?.length ? source.store.pipeInput(ref,clearance) : source.store.inspect(ref,"raw",{clearance}).data;
+    return this.store.put(raw,{label:h.label,policy:h.policy,taint:h.taint,provenance:h.provenance,
+      shortId:preserveAlias?this.store.reserveAlias(h.short_id):undefined,retainForPipe:!!h.policy.pii_fields?.length,expiresAtMs:h.expires_at_ms});
+  }
+  async join(child:AgentKernel,opts:{importRefs?:string[];propagateTaint?:boolean}={}) {
+    if(child.harnessParent!==this) throw Error("Only a direct child can be joined");
+    const handles=[];
+    for(const ref of opts.importRefs ?? []) handles.push(await this.importRef(child,ref));
+    if ((opts.propagateTaint!==false && child.branchTainted) || handles.some(h=>h.taint==="untrusted_data")) this.taintBranch();
+    for(const h of handles) this.branchPolicies.set(this.activeBranch,mergePolicyWatermark(this.branchPolicy,h.policy));
+    child.harnessParent=undefined; child.teardown();
+    await this.recordAudit("harness.join",{details:{child:child.agentId}});
+    return handles;
+  }
+  private protectPins() {
+    this.store.protect(new Set([...this.pinned,...[...this.checkpoints.values()].flatMap(c=>c.pins)]));
+  }
+  pinRef(ref:string) {
+    const h=this.store.getHandle(ref);
+    if(!h || (h.expires_at_ms!=null && Date.now()>h.expires_at_ms)) throw new SXPError("UNKNOWN_REF","Cannot pin missing reference");
+    checkClearance(intersectClearance(this.capability.clearance ?? DEFAULT_CLEARANCE,this.substrateClearance),h.policy,"pin");
+    this.pinned.add(h.ref_id); this.protectPins(); return h.ref_id;
+  }
+  unpinRef(ref:string) { this.pinned.delete(this.store.getHandle(ref)?.ref_id ?? ref); this.protectPins(); }
+  async compactionManifest() {
+    let remaining=this.budget.remainingCostMicros();
+    if(this.activeGrant) {
+      const b=await this.verifyGrant(this.activeGrant);
+      if(b.ceilingMicros<Number.MAX_SAFE_INTEGER)
+        remaining=Math.min(remaining ?? Infinity, Math.max(0,b.ceilingMicros-Number(await this.stateStore.get("grant-spend:"+b.grantId) ?? 0)));
+    }
+    const refs=[...this.pinned].sort().flatMap(ref=>{
+      const h=this.store.getHandle(ref);
+      return h && (h.expires_at_ms==null || Date.now()<=h.expires_at_ms) ? [{ref:h.short_id,policy:h.policy.classification}]:[];
+    });
+    return {refs,remaining_usd:remaining===null?null:remaining/1e6,taint:this.capability.taint};
+  }
+  async snapshot() {
+    const id="chk_"+crypto.randomUUID();
+    if(this.checkpoints.size>=64)this.checkpoints.delete(this.checkpoints.keys().next().value!);
+    this.checkpoints.set(id,structuredClone({cap:this.capability,policy:this.branchPolicy,grant:await this.ensureLocalGrant(),pins:[...this.pinned]}));
+    this.protectPins(); return id;
+  }
+  async branchFrom(id:string) {
+    const c=this.checkpoints.get(id);
+    if(!c)throw Error("Unknown checkpoint");
+    const branch=this.forkWith(c.cap,c.policy,c.grant,"branch-"+crypto.randomUUID());
+    for(const ref of c.pins) branch.pinRef((await branch.importRef(this,ref,true)).ref_id);
+    await this.recordAudit("harness.branch",{details:{checkpoint:id}});
+    return branch;
+  }
+  private async applyPolicies(policies:WorkspacePolicy[]) {
+    const {policyCaveat}=await import("./harness.js");
+    this.policies.push(...structuredClone(policies));
+    for(const p of policies) {
+      const c=policyCaveat(p);
+      if(!Object.keys(c).length)continue;
+      const g=await this.ensureLocalGrant(), b=await this.verifyGrant(g);
+      if(c.max_spend_usd!==undefined)c.max_spend_usd=Math.min(c.max_spend_usd,b.ceilingMicros/1e6);
+      if(c.max_effect && EFFECT_RANK[c.max_effect]>EFFECT_RANK[b.maxEffect])c.max_effect=b.maxEffect;
+      this.activeGrant=await attenuate(g,c);
+    }
+  }
+  static async fromWorkspace(root:string,opts:NonNullable<ConstructorParameters<typeof AgentKernel>[0]> & {pinsPath?:string}={}) {
+    const {workspacePolicies,readPins}=await import("./harness.js");
+    const path=await import("node:path");
+    const k=new AgentKernel(opts);
+    k.workspace=path.resolve(root); k.pinsPath=opts.pinsPath ?? path.join(root,"sxp.pins.json");
+    await readPins(k.pinsPath);
+    await k.applyPolicies(await workspacePolicies(root));
+    return k;
+  }
+  async activateSkill(input:string,opts:{pinsPath?:string}={}) {
+    const {pinnedSkill}=await import("./harness.js");
+    const skill=await pinnedSkill(input,opts.pinsPath ?? this.pinsPath ?? "sxp.pins.json");
+    const child=await this.fork({label:"skill-"+skill.bundle_sha256.slice(0,12)});
+    child.workspace=this.workspace ?? skill.path;
+    await child.applyPolicies(skill.policies);
+    return child;
+  }
   spawnInternalAgent(
     agentId: string,
     opts?: {
@@ -1743,6 +1922,7 @@ export class AgentKernel {
       clearance: opts?.clearance,
     });
     const child = new AgentKernel({
+      activeGrant:this.activeGrant, grantVerifier:this.grantVerifier, grantContext:this.grantContext, stateStore:this.stateStore,
       agentId,
       mode: opts?.mode ?? this.mode,
       budget: this.budget,
@@ -1762,11 +1942,14 @@ export class AgentKernel {
     if (this.branchTainted && child.capability.taint !== "untrusted_data") {
       child.taintBranch();
     }
+    child.grantPreapproved=this.grantPreapproved;
+    child.workspace=this.workspace; child.policies=structuredClone(this.policies); child.pinsPath=this.pinsPath;
     return child;
   }
 
   spawnSystem2Escalation(mode: "standard" | "compact" = "standard"): AgentKernel {
     const sys2 = new AgentKernel({
+      activeGrant:this.activeGrant, grantVerifier:this.grantVerifier, grantContext:this.grantContext, stateStore:this.stateStore,
       agentId: "system2-planner",
       mode,
       budget: this.budget,
@@ -1790,6 +1973,8 @@ export class AgentKernel {
     for (const [k, v] of this.branchPolicies) sys2.branchPolicies.set(k, v);
     sys2.idempotencyCache = this.idempotencyCache;
     sys2.idempotencyInFlight = this.idempotencyInFlight;
+    sys2.grantPreapproved=this.grantPreapproved;
+    sys2.workspace=this.workspace; sys2.policies=structuredClone(this.policies); sys2.pinsPath=this.pinsPath;
     return sys2;
   }
 

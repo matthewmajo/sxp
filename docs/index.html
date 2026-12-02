@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SXP (Scoped Execution Protocol) — Guarded MCP callers and providers</title>
+  <title>SXP (Scoped Execution Protocol) — Guarded MCP tools, providers and agent harnesses</title>
   <meta name="description" content="Pin MCP contracts, scope tool authority and carry policy across agent sessions with the zero-dependency Python and TypeScript SDKs.">
   <meta name="keywords" content="SXP, Scoped Execution Protocol, MCP, Model Context Protocol, A2A, Agent2Agent, AG-UI, AI agents, agent security, prompt injection defense, zero-dependency, Python, TypeScript">
   <link rel="canonical" href="https://matthewmajo.github.io/sxp/">
@@ -140,17 +140,33 @@ try:
 finally:
     http.close()</code></pre>
       <p>The TypeScript equivalents are <code>McpServer.tool</code> and <code>createMcpServerHandler</code>. For replicas, supply the same tenant signing key and atomic StateStore. A mutating call returns a preview. A second request echoes its signed state, exact arguments and approval. <code>TenantRouter</code> accepts a host authentication callback and builds a kernel per verified security context.</p>
+      <h3>Agent harness · activate a reviewed skill</h3>
+      <p>Create <code>skills/notes/SKILL.md</code>, review the whole directory, then run <code>sxp pin --skill skills/notes</code> from the workspace root. Store the pins outside the skill directory. Place workspace limits in <code>AGENTS.md</code> or <code>sxp.policy.json</code>.</p>
+      <pre><code>from sxp import AgentKernel
+root = AgentKernel.from_workspace(&quot;.&quot;)
+skill = root.activate_skill(&quot;skills/notes&quot;)
+worker = skill.fork(grant_caveat={&quot;max_effect&quot;: &quot;read&quot;}, label=&quot;lookup&quot;)
+print(worker.compaction_manifest())</code></pre>
+      <p>To use sidecars, put the following hooks in Claude Code settings and run the host from the workspace root. Generic integrations can pipe a JSON event to the same commands with <code>--format generic</code>. Include a stable session ID and authoritative tool name, arguments and cost. For MCP tools the hook also requires the current contract.</p>
+      <pre><code>{
+  &quot;hooks&quot;: {
+    &quot;PreToolUse&quot;: [{&quot;hooks&quot;: [{&quot;type&quot;: &quot;command&quot;, &quot;command&quot;: &quot;sxp hook pre-tool --format claude-code --workspace .&quot;}]}],
+    &quot;PostToolUse&quot;: [{&quot;hooks&quot;: [{&quot;type&quot;: &quot;command&quot;, &quot;command&quot;: &quot;sxp hook post-tool --format claude-code --workspace .&quot;}]}]
+  }
+}</code></pre>
     </section>
     <section>
       <h2>Where each policy runs</h2>
       <table><thead><tr><th scope="col">Surface</th><th scope="col">Enforcement</th><th scope="col">Host responsibility</th></tr></thead>
       <tbody><tr><th scope="row">Caller</th><td>Contract hashes, branch taint, spend and effect limits</td><td>Review pins and obtain human approval</td></tr>
       <tr><th scope="row">Provider</th><td>Signed two-phase execution, single-use leases, REF clearance</td><td>Authenticate principals, supply quotes and share tenant state across replicas</td></tr>
-      </tbody></table>
+      <tr><th scope="row">Harness</th><td>Skill bundle verification, workspace JSON policy, fork and checkpoint boundaries</td><td>Install hooks on every execution path and enforce their decisions</td></tr></tbody></table>
       <h3>Mission grants and pending writes</h3>
       <p>A grant binds an audience and mission to a grant ID. Each appended HMAC caveat narrows its authority. A shared spend ledger prevents parallel workers from each spending the full ceiling. A provider sends an HTTP 200 input_required result when approval is needed. A verified resume consumes its lease before the side effect. Reconciliation of an uncertain result requires evidence of the outcome.</p>
-      <h3>Reference piping</h3>
-      <p>Pass an sxp-ref:// handle to a tool that accepts references. The runtime checks the data policy, sink and substrate before resolving it. Transfer descriptors authenticate metadata. The host owns transport.</p>
+      <h3>References and checkpoints</h3>
+      <p>Pass an sxp-ref:// handle to a tool that accepts references. The runtime checks the data policy, sink and substrate before resolving it. Transfer descriptors authenticate metadata. The host owns transport. A checkpoint restores branch-local grants, taint and pinned handles. Spend, held receipts, replay protection and audit history continue forward.</p>
+      <h3>Workspace and skill policy</h3>
+      <p>Use a fenced sxp-policy JSON object in AGENTS.md or SKILL.md, or a companion sxp.policy.json or sxp.skill.json. All sources must admit the operation. Skill pins cover every file in the bundle. Shell classification is defense in depth. The host owns operating-system isolation and cross-vendor session tracking.</p>
     </section>
 
     <section>

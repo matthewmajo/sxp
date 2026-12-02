@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { AgentKernel } from "scoped-execution-protocol";
 import {
   contractHashes,
@@ -11,6 +12,7 @@ import {
   McpServer,
 } from "scoped-execution-protocol/bridges";
 import { mint, attenuate, verify } from "scoped-execution-protocol/grants";
+import { loadSkill } from "scoped-execution-protocol/harness";
 import { FileStateStore } from "scoped-execution-protocol/state";
 
 function annotations(tools) {
@@ -104,6 +106,16 @@ try {
     k.call("source", {}, { grant: limited, quotedCostUsd: 0.01 }),
     (e) => e.code === "HARD_RAIL:mission_grant",
   );
+  const skill = join(root, "notes");
+  await mkdir(skill);
+  await writeFile(
+    join(skill, "SKILL.md"),
+    'Task\n```sxp-policy\n{"max_effect":"read"}\n```\n',
+  );
+  await writeFile(
+    join(root, "AGENTS.md"),
+    '```sxp-policy\n{"allowed_tools":["Read"]}\n```\n',
+  );
   const reviewed = Object.fromEntries(
     await Promise.all(
       tools.map(async (t) => [
@@ -118,8 +130,11 @@ try {
   const pins = {
     version: 1,
     servers: { notes: reviewed },
-    skills: {},
+    skills: {
+      notes: { bundle_sha256: (await loadSkill(skill)).bundle_sha256 },
+    },
   };
+  await writeFile(join(root, "sxp.pins.json"), JSON.stringify(pins));
   const caller = await createGuardedKernel(
     { mcpServers: { notes: {} } },
     { pins, rpcFactory: () => (req) => s.dispatch(req, "local") },
@@ -128,6 +143,41 @@ try {
     (await caller.call("notes.lookup", { id: "T-42" })).handle.short_id,
     /^REF#/,
   );
+  const parent = await AgentKernel.fromWorkspace(root);
+  parent.registerTool({ name: "Read", fn: () => "ok" });
+  const child = await (await parent.activateSkill(skill)).fork();
+  const branch = await child.branchFrom(await child.snapshot());
+  assert.ok((await branch.call("Read", {})).handle);
+  await writeFile(join(skill, "new"), "added");
+  await assert.rejects(
+    parent.activateSkill(skill),
+    (e) => e.code === "SKILL_PIN_MISMATCH",
+  );
+  for (const [tool, expected] of [
+    ["Read", "allow"],
+    ["Edit", "deny"],
+  ]) {
+    const proc = spawnSync(
+      process.execPath,
+      [
+        resolve("node_modules/scoped-execution-protocol/dist/cli.js"),
+        "hook",
+        "pre-tool",
+        "--workspace",
+        root,
+      ],
+      {
+        encoding: "utf8",
+        input: JSON.stringify({
+          session_id: "installed",
+          tool_name: tool,
+          tool_input: { path: "notes" },
+        }),
+      },
+    );
+    assert.equal(proc.status, expected === "deny" ? 2 : 0, proc.stderr);
+    assert.equal(JSON.parse(proc.stdout).decision, expected);
+  }
   await proxy.close();
 } finally {
   await rm(root, { recursive: true, force: true });
