@@ -6,6 +6,7 @@ import math
 import os
 import sqlite3
 import threading
+import uuid
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 from .types import WireError, now_ms
 
@@ -39,7 +40,17 @@ class ScannableStateStore(StateStore, Protocol):
     def scan_prefix(self, prefix: str) -> List[Tuple[str, Any]]: ...
 
 
-class MemoryStateStore:
+class LedgerStore:
+    """Convenience operations over the atomic v2 StateStore primitives."""
+
+    def reserve_grant_spend(self, grant_id: str, delta: float, ceiling: float) -> Tuple[bool, float]:
+        return self.reserve_if_under("grant-spend:" + grant_id, delta, ceiling)
+
+    def consume_preview_lease(self, lease_id: str, expected: Any) -> bool:
+        return self.replace_if_equal("lease:" + lease_id, expected, None)
+
+
+class MemoryStateStore(LedgerStore):
     """Zero-overhead thread-safe in-memory StateStore (default).
 
     Replay nonces are bounded by `max_nonces`. When the store is full of IDs that are still inside their TTL it
@@ -153,10 +164,13 @@ class MemoryStateStore:
             return True
 
 
-class SQLiteStateStore:
+class SQLiteStateStore(LedgerStore):
     """Zero-dependency crash-durable SQLite WAL StateStore (survives worker restarts)."""
 
-    def __init__(self, db_path: str | os.PathLike[str] = "sxp_state.sqlite") -> None:
+    def __init__(self, db_path: str | os.PathLike[str] = "sxp_state.sqlite", *, max_nonces: int = DEFAULT_MAX_NONCES) -> None:
+        if type(max_nonces) is not int or max_nonces < 1:
+            raise ValueError("max_nonces must be a positive integer")
+        self.max_nonces = max_nonces
         self.db_path = str(db_path)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
@@ -264,6 +278,8 @@ class SQLiteStateStore:
                 if row is not None and (row[0] is None or t <= row[0]):
                     self._conn.execute("ROLLBACK")
                     return False
+                if self._conn.execute("SELECT COUNT(*) FROM kv WHERE k GLOB 'nonce:*'").fetchone()[0] >= self.max_nonces:
+                    raise WireError("REPLAY_CAPACITY_EXCEEDED", "The replay window is full.")
                 self._conn.execute("INSERT OR REPLACE INTO kv (k, v, exp_ms) VALUES (?, '1', ?)", (k, t + ttl_ms))
                 self._conn.execute("COMMIT")
                 return True
@@ -274,3 +290,35 @@ class SQLiteStateStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+
+def verify_state_store_contract(store: StateStore, *, reopen=None, replay_capacity=None) -> None:
+    """Exercise an isolated test store. Supply a reopen factory for durability checks."""
+    prefix = uuid.uuid4().hex
+    lease, spend, held = (kind + ":" + prefix for kind in ("lease", "grant-spend", "uncertain"))
+    record = {"target": "test", "held": 2}
+    store.set(lease, "pending")
+    store.set(held, record)
+    if not store.replace_if_equal(lease, "pending", None) or store.replace_if_equal(lease, "pending", None):
+        raise AssertionError("Lease consumption must be single use")
+    if store.reserve_if_under(spend, 2, 3) != (True, 2) or store.reserve_if_under(spend, 2, 3)[0]:
+        raise AssertionError("Grant spend exceeded ceiling")
+    if not store.check_and_mark_nonce(prefix) or store.check_and_mark_nonce(prefix):
+        raise AssertionError("Replay accepted")
+    if replay_capacity is not None:
+        for i in range(1, replay_capacity):
+            store.check_and_mark_nonce(prefix + str(i))
+        try:
+            store.check_and_mark_nonce(prefix + "-overflow")
+        except WireError as exc:
+            if exc.code != "REPLAY_CAPACITY_EXCEEDED":
+                raise
+        else:
+            raise AssertionError("Replay capacity failed open")
+    view = reopen() if reopen else store
+    try:
+        if view.get(held) != record or view.get(spend) != 2 or view.get(lease) is not None or view.check_and_mark_nonce(prefix):
+            raise AssertionError("Committed ledger state lost")
+    finally:
+        if reopen and hasattr(view, "close"):
+            view.close()

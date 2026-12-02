@@ -10,7 +10,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** in
 
 ## Version 1 compatibility
 
-The 1.x compatibility contract covers the 28 Python `sxp.__all__` exports, documented public SDK, policy (`sxp.policy`) and bridge methods, the TypeScript `scoped-execution-protocol`, `scoped-execution-protocol/policy` and `scoped-execution-protocol/bridges` entry points, the core envelope, canonical bytes, and REF formats. Patch and minor releases preserve these interfaces for supported inputs. Additive options, profiles and diagnostic codes may appear in minor releases. Private helpers, stack traces and human-readable error text are implementation details.
+The 2.x compatibility contract covers the 28 Python `sxp.__all__` exports, documented public SDK, policy (`sxp.policy`) and bridge methods, the TypeScript `scoped-execution-protocol`, `scoped-execution-protocol/policy` and `scoped-execution-protocol/bridges` entry points, the core envelope, canonical bytes, and REF formats. Patch and minor releases preserve these interfaces for supported inputs. Additive options, profiles and diagnostic codes may appear in minor releases. Private helpers, stack traces and human-readable error text are implementation details.
 
 Version 1.0 uses the 0.7 wire profile `sxp:core/0.1`, signature input and REF prefixes. Peers negotiate profiles independently of SDK release numbers. The shared vectors pin UTF-8 canonical bytes, including a supplementary-plane key whose order differs under RFC 8785. Implementations MUST preserve these bytes across 1.x. A future incompatible identity encoding requires a new format discriminator. Older policy-bearing REFs retain their identities.
 

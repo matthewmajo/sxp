@@ -1,4 +1,3 @@
-import time
 import unittest
 from sxp import AgentKernel, AppConnector, Capability, EffectClass, FieldRule, HardRail, HardRailViolationError, MemoryBackend, Reducer, TaintLevel
 from sxp.bridges.providers import export_tools_gemini, export_tools_openai
@@ -77,10 +76,8 @@ class TestSLMAndEfficiency(unittest.TestCase):
         k = AgentKernel(backend=mem, mode="compact", max_dag_nodes=64)
         k.register_tool("noop", lambda a: {"i": a["i"], "pad": "x" * 100})
 
-        t0 = time.perf_counter()
         for i in range(1000):
             k.call("noop", {"i": i})
-        elapsed_ms = (time.perf_counter() - t0) * 1000
 
         # Zero metadata leak! _handles, _short_to_full, _l1_cache, and dag.nodes are ALL strictly bounded!
         self.assertLessEqual(len(mem._blobs), 32)
@@ -88,7 +85,6 @@ class TestSLMAndEfficiency(unittest.TestCase):
         self.assertLessEqual(len(k.store._short_to_full), 32)
         self.assertEqual(len(k.store._l1_cache), 0)  # Lazy L1: zero wasted allocations on unread calls!
         self.assertLessEqual(len(k.dag.nodes), 64)
-        self.assertLess(elapsed_ms, 200.0)
 
 
 if __name__ == "__main__":

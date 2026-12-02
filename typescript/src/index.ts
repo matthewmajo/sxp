@@ -4,7 +4,7 @@ export * from "./privacy.js";
 export { ResultProjection } from "./policy.js";
 export * from "./store.js";
 export * from "./apps.js";
-export * from "./state.js";
+export { DEFAULT_MAX_NONCES, replayCapacityExceeded, MemoryStateStore, FileStateStore, type StateStore } from "./state.js";
 export * from "./transport.js";
 export * from "./kernel.js";
 export { PendingCancelled } from "./pending.js";

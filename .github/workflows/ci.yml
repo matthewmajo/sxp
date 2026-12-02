@@ -48,6 +48,19 @@ jobs:
           npm ci
           npm test
 
+  windows-state:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+          node test/state.mjs
+
   installed-packages:
     runs-on: ubuntu-latest
     timeout-minutes: 10

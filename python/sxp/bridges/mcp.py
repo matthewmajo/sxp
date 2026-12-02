@@ -187,15 +187,16 @@ def _classify_upstream_tool(tool: Dict[str, Any], *, trust_upstream_annotations:
     return effect
 
 
-def effect_to_mcp_annotations(effect: EffectClass) -> Dict[str, bool]:
-    """Emit MCP 2025-06-18 ToolAnnotations from an SXP EffectClass."""
-    if effect == EffectClass.READ:
-        return {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    if effect == EffectClass.IDEMPOTENT:
-        return {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    if effect == EffectClass.IRREVERSIBLE:
-        return {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True}
-    return {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+def effect_to_mcp_annotations(effect: EffectClass = EffectClass.UNVERIFIED_WRITE, *, open_world: Optional[bool] = None) -> Dict[str, bool]:
+    if open_world is not None and type(open_world) is not bool:
+        raise ValueError("open_world must be a boolean")
+    read = effect == EffectClass.READ
+    return {
+        "readOnlyHint": read,
+        "destructiveHint": effect not in (EffectClass.READ, EffectClass.IDEMPOTENT, EffectClass.SOFT_HOLD, EffectClass.BEST_EFFORT_UNDO),
+        "idempotentHint": read or effect == EffectClass.IDEMPOTENT,
+        "openWorldHint": not read if open_world is None else open_world,
+    }
 
 
 def _sse_messages(lines: Iterable[str]) -> Iterable[Dict[str, Any]]:
@@ -755,8 +756,8 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             ]
             note = (f" Apps: {'; '.join(app_lines)}." if app_lines else "") + (f" Direct targets: {', '.join(flat_targets)}." if flat_targets else "")
             tools = [
-                {"name": "sxp_inspect", "description": "Inspect a REF# catalog/result or app:// URI (view='fields' or 'raw')." + note, "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}, "view": {"type": "string", "enum": ["fields", "raw"]}, "keys": {"type": "array", "items": {"type": "string"}}}, "required": ["ref", "view"]}},
-                {"name": "sxp_call", "description": "Invoke any target/app action with optional preview=true and confirm_token." + note, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "args": {"type": "object"}, "preview": {"type": "boolean"}, "confirm_token": {"type": "string"}}, "required": ["target", "args"]}},
+                {"name": "sxp_inspect", "annotations": effect_to_mcp_annotations(EffectClass.READ), "description": "Inspect a REF# catalog/result or app:// URI (view='fields' or 'raw')." + note, "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}, "view": {"type": "string", "enum": ["fields", "raw"]}, "keys": {"type": "array", "items": {"type": "string"}}}, "required": ["ref", "view"]}},
+                {"name": "sxp_call", "annotations": effect_to_mcp_annotations(), "description": "Invoke any target/app action with optional preview=true and confirm_token." + note, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "args": {"type": "object"}, "preview": {"type": "boolean"}, "confirm_token": {"type": "string"}}, "required": ["target", "args"]}},
             ]
         else:
             tools = [

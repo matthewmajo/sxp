@@ -87,17 +87,14 @@ export function mapMcpAnnotationsToEffect(
   return defaultMutating ? "unverified_write" : "read";
 }
 
-export function effectToMcpAnnotations(effect: EffectClass): Record<string, boolean> {
-  if (effect === "read") {
-    return { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-  }
-  if (effect === "idempotent") {
-    return { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-  }
-  if (effect === "irreversible") {
-    return { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
-  }
-  return { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+export function effectToMcpAnnotations(effect: EffectClass = "unverified_write", openWorld?: boolean): Record<string, boolean> {
+  if (openWorld !== undefined && typeof openWorld !== "boolean") throw new TypeError("openWorld must be a boolean");
+  return {
+    readOnlyHint: effect === "read",
+    destructiveHint: !["read", "idempotent", "soft_hold", "best_effort_undo"].includes(effect),
+    idempotentHint: effect === "read" || effect === "idempotent",
+    openWorldHint: openWorld ?? effect !== "read",
+  };
 }
 
 /** Validate the host's own tool -> effect map. It is the one input here that is trusted, so a typo is an error. */
@@ -330,8 +327,8 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
         jsonrpc: "2.0", id: request.id,
         result: {
           tools: [
-            { name: "sxp_inspect", description: `Inspect a REF# catalog/result or app:// URI.${note}`, inputSchema: { type: "object", properties: { ref: { type: "string" }, view: { type: "string", enum: ["fields", "raw"] } }, required: ["ref", "view"] } },
-            { name: "sxp_call", description: `Invoke any target/app action with optional preview=true.${note}`, inputSchema: { type: "object", properties: { target: { type: "string" }, args: { type: "object" }, preview: { type: "boolean" }, confirm_token: { type: "string" } }, required: ["target", "args"] } },
+            { name: "sxp_inspect", annotations: effectToMcpAnnotations("read"), description: `Inspect a REF# catalog/result or app:// URI.${note}`, inputSchema: { type: "object", properties: { ref: { type: "string" }, view: { type: "string", enum: ["fields", "raw"] } }, required: ["ref", "view"] } },
+            { name: "sxp_call", annotations: effectToMcpAnnotations(), description: `Invoke any target/app action with optional preview=true.${note}`, inputSchema: { type: "object", properties: { target: { type: "string" }, args: { type: "object" }, preview: { type: "boolean" }, confirm_token: { type: "string" } }, required: ["target", "args"] } },
           ],
         },
       };
