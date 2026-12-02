@@ -14,6 +14,7 @@ from .budget import Budget, BudgetAccount
 from .canonical import canonical_bytes, content_hash
 from .dag import CausalDAG
 from .effects import EffectCoordinator
+from .grants import GrantBounds, GrantVerifier, micros
 from .pending import CANCELLED, COMPLETED, FAILED, RUNNING, PendingCall, start_task, start_thread
 from .policy import ResultProjection
 from .privacy import DEFAULT_CLEARANCE, DEFAULT_POLICY, Clearance, DataPolicy, FieldRule, Reducer, VerifiedSpan
@@ -128,6 +129,9 @@ class _CallContext:
     sender_l0_hint: Optional[str]
     current_ms: Optional[int]
     suppress_preview: bool
+    grant: Optional[dict] = None
+    bounds: Optional[GrantBounds] = None
+    quoted_micros: int = 0
     idem_key: Optional[Tuple[str, str, str]] = None
     args_hash: Optional[str] = None
     spec: Optional[TargetSpec] = None
@@ -179,9 +183,13 @@ class AgentKernel:
         catalog_budget_chars: int = 4096,
         preview_budget_chars: int = 512,
         enable_branching: bool = True,
+        grant_verifier: Optional[GrantVerifier] = None,
+        grant_context: Optional[Callable[[str, dict], dict]] = None,
         on_approval: Optional[Callable[[Dict[str, Any]], bool]] = None,
         catalog_ttl_ms: Optional[int] = None,
     ) -> None:
+        self.grant_verifier = grant_verifier
+        self.grant_context = grant_context
         self.on_approval = on_approval
         self._mcp_clients = []
         self.agent_id = agent_id
@@ -1387,6 +1395,18 @@ class AgentKernel:
 
     def _begin_call(self, ctx: _CallContext, idempotency_key: Optional[str]) -> Optional[Dict[str, Any]]:
         """Reserve the idempotency key. Returns the stored result when this call is a replay."""
+        if ctx.grant is not None:
+            if self.grant_verifier is None:
+                raise SXPError("INVALID_GRANT", "No verifier configured")
+            ctx.bounds = self.grant_verifier(ctx.grant)
+            spec = self.targets.get(ctx.target)
+            if spec is None:
+                raise SXPError("UNKNOWN_TARGET", "Unknown target")
+            context = self.grant_context(ctx.target, deepcopy(ctx.args)) if self.grant_context else {}
+            ctx.bounds.authorize(ctx.target, spec.effect, self.substrate, context.get("paths"))
+            ctx.quoted_micros = max(ctx.cost_micros, micros(context.get("quoted_cost_usd", ctx.args.get("amount", 0))))
+            ctx.namespace = content_hash({"domain": "sxp-grant-call-v1", "grant": ctx.grant, "namespace": ctx.namespace or ctx.branch,
+                                          "quoted_micros": ctx.quoted_micros})
         ctx.idem_key, ctx.args_hash, replay = self._begin_idempotency(
             ctx.target, ctx.args, idempotency_key, ctx.preview, ctx.branch, ctx.namespace,
             ctx.scope, ctx.inbound_taint, ctx.profile_payload, ctx.current_ms, ctx.confirm_token,
@@ -1396,26 +1416,35 @@ class AgentKernel:
     def _wants_auto_preview(self, ctx: _CallContext) -> bool:
         spec = self.targets.get(ctx.target)
         tainted = self.dag.branch_taint.get(ctx.branch, False) or (self._branch_capabilities[ctx.branch].taint == TaintLevel.UNTRUSTED_DATA)
-        return (not ctx.internal and ctx.inbound_taint is None and spec is not None and not ctx.preview
+        return (not ctx.bounds and not ctx.internal and ctx.inbound_taint is None and spec is not None and not ctx.preview
                 and ctx.confirm_token is None and self._can_auto_commit_bounded(spec, tainted))
 
     def _admit_call(self, ctx: _CallContext) -> Optional[Dict[str, Any]]:
         """Authorize, charge budget, consume the lease and reserve rails. Returns a result for previews."""
         lease_scope = ctx.namespace or ctx.branch
         spec = self.targets.get(ctx.target)
-        if (self.on_approval and spec and not ctx.preview and not ctx.confirm_token
-                and self._confirmation_required(spec, ctx.branch)):
-            from dataclasses import replace
-            preview = self._admit_call(replace(ctx, preview=True, suppress_preview=True))
-            lease = preview["lease"]
-            try:
-                if self.on_approval({**lease.to_public_dict(), "args": deepcopy(ctx.args)}) is not True:
-                    raise SXPError("APPROVAL_DENIED", "Operator declined this call.")
-                self.approve_preview(lease.confirm_token)
-            except BaseException:
-                self.reject_preview(lease.confirm_token)
-                raise
-            ctx.confirm_token = lease.confirm_token
+        threshold = ctx.bounds is not None and ctx.quoted_micros > ctx.bounds.preview_micros
+        if not ctx.preview and not ctx.confirm_token and spec and (threshold or self._confirmation_required(spec, ctx.branch)):
+            covered = (ctx.bounds is not None and not threshold and not spec.requires_human_approval
+                       and not self._rail_requires_human_approval(spec.effect) and not self.dag.branch_taint.get(ctx.branch))
+            if threshold and not self.on_approval:
+                raise SXPError("PREVIEW_REQUIRED", "Grant requires an approved preview for this quote.")
+            if self.on_approval or covered:
+                from dataclasses import replace
+                preview = self._admit_call(replace(ctx, preview=True, suppress_preview=True, tokens_cost=0, cost_micros=0))
+                lease = preview["lease"]
+                try:
+                    if not covered:
+                        if self.on_approval({**lease.to_public_dict(), "args": deepcopy(ctx.args), "quoted_cost_usd": ctx.quoted_micros / 1e6}) is not True:
+                            raise SXPError("APPROVAL_DENIED", "Operator declined this call.")
+                        self.approve_preview(lease.confirm_token)
+                except BaseException:
+                    self.reject_preview(lease.confirm_token)
+                    raise
+                ctx.confirm_token = lease.confirm_token
+        if threshold and not ctx.preview and not self.effects.is_human_approved(
+                ctx.confirm_token, ctx.target, ctx.args, self._branch_capabilities[ctx.branch].subject, lease_scope):
+            raise SXPError("HUMAN_APPROVAL_REQUIRED", "Grant threshold requires an approved preview")
         try:
             spec, _, cap, branch_policy, branch_tainted, rail_increments = self._preflight(
                 ctx.target, ctx.args, preview=ctx.preview, confirm_token=ctx.confirm_token, scope=ctx.scope,
@@ -1439,6 +1468,8 @@ class AgentKernel:
                 ctx.confirm_token, action=ctx.target, args=ctx.args, current_state=state_obj,
                 caller_subject=cap.subject, caller_branch=lease_scope, current_ms=ctx.current_ms,
             )
+        if ctx.bounds and ctx.quoted_micros:
+            rail_increments["mission_grant"] = ("grant-micros:" + ctx.bounds.grant_id, ctx.quoted_micros, ctx.bounds.ceiling_micros, None)
         ctx.rail_increments = rail_increments
         return None
 
@@ -1454,6 +1485,8 @@ class AgentKernel:
                 self._sync_uncertain()  # holds from before a restart count toward the ceiling, and another worker may have reconciled some
             if len(self._uncertain) >= _MAX_UNCERTAIN:
                 raise SXPError("UNCERTAIN_CAPACITY", "Too many calls have an unreconciled outcome.", "Check the external system, then reconcile_spend() each receipt.")
+        if ctx.grant is not None:
+            self.grant_verifier(ctx.grant)  # approval or credential resolution may have outlived the grant
         self._reserve_rails(ctx.rail_increments)
         ctx.reservations = ctx.rail_increments
 
@@ -1751,9 +1784,10 @@ class AgentKernel:
         _suppress_preview: bool = False,
         _branch: Optional[str] = None,
         _idempotency_namespace: Optional[str] = None,
+        grant: Optional[dict] = None,
     ) -> Dict[str, Any]:
         ctx = _CallContext(
-            target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
+            grant=deepcopy(grant), target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
             namespace=_idempotency_namespace, internal=_branch is not None, preview=preview,
             confirm_token=confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros,
             teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload,
@@ -1804,10 +1838,11 @@ class AgentKernel:
         _suppress_preview: bool = False,
         _branch: Optional[str] = None,
         _idempotency_namespace: Optional[str] = None,
+        grant: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Async-native guarded call for asyncio Python stacks (FastAPI, Playwright, async SDKs)."""
         ctx = _CallContext(
-            target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
+            grant=deepcopy(grant), target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
             namespace=_idempotency_namespace, internal=_branch is not None, preview=preview,
             confirm_token=confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros,
             teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload,
@@ -1948,7 +1983,7 @@ class AgentKernel:
     def _call_inbound(
         self, bridge: str, namespace: str, target: str, args: Dict[str, Any], *,
         preview: bool, confirm_token: Optional[str], capability: Capability,
-        scope: Optional[str] = None, idempotency_key: Optional[str] = None,
+        scope: Optional[str] = None, idempotency_key: Optional[str] = None, grant=None,
     ) -> Dict[str, Any]:
         prefix = f"_{bridge}_{namespace}_"
         branch = f"_{bridge}_{secrets.token_hex(12)}"
@@ -1960,7 +1995,7 @@ class AgentKernel:
         try:
             return self.call(
                 target, args, preview=preview, confirm_token=confirm_token, scope=scope,
-                idempotency_key=idempotency_key, _branch=branch, _idempotency_namespace=prefix,
+                idempotency_key=idempotency_key, grant=grant, _branch=branch, _idempotency_namespace=prefix,
             )
         finally:
             self._request_budgets.pop(branch, None)

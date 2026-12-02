@@ -849,7 +849,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
                         or not kernel.state_store.replace_if_equal(key, form, None)):
                     raise ValueError("Invalid or expired input response.")
                 call_args = {**call_args, **fields}
-            res = kernel._call_inbound("mcp", namespace, name, call_args, preview=preview, confirm_token=confirm_token, capability=cap)
+            res = kernel._call_inbound("mcp", namespace, name, call_args, preview=preview, confirm_token=confirm_token, capability=cap, grant=params.get("grant"))
             if res.get("paused_for_elicitation") and modern:
                 caps = params.get("_meta", {}).get(_META + "clientCapabilities", {})
                 elicitation = caps.get("elicitation") if isinstance(caps, dict) else None

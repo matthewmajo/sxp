@@ -423,7 +423,7 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
       }
       let res;
       try {
-        res = await kernel.callInbound("mcp", namespace, name, args, { preview, confirmToken, capability: cap });
+        res = await kernel.callInbound("mcp", namespace, name, args, { preview, confirmToken, capability: cap, grant: params.grant as import("../grants.js").Grant | undefined });
       } catch (err) {
         const failure: Record<string, unknown> = { isError: true, content: [{ type: "text", text: err instanceof SXPError ? err.message : "Tool execution failed." }] };
         // AUTH_REQUIRED / INSUFFICIENT_SCOPE: tell the client which consent to request.
