@@ -796,7 +796,7 @@ def _dispatch_mcp(kernel, method, params, req_id, caller_clearance, progressive_
             ]
         else:
             tools = [
-                {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect),
+                {"name": n, "description": s.description, "inputSchema": s.input_schema, "annotations": effect_to_mcp_annotations(s.effect, open_world=s.open_world),
                  "_meta": {"io.sxp/effect": s.effect.value, "io.sxp/policy": s.output_policy.to_dict()}}
                 for n, s in kernel.targets.items()
                 if kernel.metadata_visible_to(s, clearance)
@@ -979,3 +979,6 @@ def serve_mcp_stdio(
             out.flush()
             handled += 1
     return handled
+
+from .provider import McpServer, TenantRouter, serve_mcp_http
+from .descriptors import sign_transfer_descriptor, verify_transfer_descriptor

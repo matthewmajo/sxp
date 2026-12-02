@@ -378,7 +378,7 @@ async function dispatchMcp(kernel: AgentKernel, request: McpRequest, opts: McpOp
       name: t.name,
       description: t.description,
       inputSchema: t.inputSchema,
-      annotations: effectToMcpAnnotations(t.effect),
+      annotations: effectToMcpAnnotations(t.effect, kernel.targets.get(t.name)?.openWorld),
       _meta: { "io.sxp/effect": t.effect, "io.sxp/policy": kernel.targets.get(t.name)?.outputPolicy ?? DEFAULT_POLICY },
     }));
     return { jsonrpc: "2.0", id: request.id, result: { tools } };

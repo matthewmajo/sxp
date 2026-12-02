@@ -13,6 +13,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import sys
 import threading
 import urllib.parse
@@ -22,7 +23,7 @@ from ..kernel import AgentKernel
 from ..privacy import Clearance
 from ..security import Capability
 from ..transport import MAX_FRAME_BYTES
-from ..types import DataClassification, EffectClass
+from ..types import DataClassification, EffectClass, SXPError
 from .pins import read_pins, tty_approval
 from .mcp import connect_mcp_config, handle_inbound_mcp_jsonrpc
 
@@ -227,9 +228,10 @@ class McpGuardHttpServer:
         allowed_hosts: tuple,
         timeout_s: float,
     ) -> None:
-        if bearer_token == "" or (bearer_token is None and not allow_unauthenticated):
+        delegated = getattr(proxy, "authenticates", False)
+        if bearer_token == "" or (bearer_token is None and not allow_unauthenticated and not delegated):
             raise ValueError("Provide a bearer token or explicitly allow unauthenticated requests.")
-        if not _is_loopback(host) and (bearer_token is None or not allowed_hosts):
+        if not _is_loopback(host) and ((bearer_token is None and not delegated) or not allowed_hosts):
             raise ValueError("A non-loopback bind requires a bearer token and explicit allowed_hosts.")
         if not path.startswith("/") or any(ord(c) < 0x21 for c in path):
             raise ValueError("Invalid endpoint path.")
@@ -311,6 +313,21 @@ class McpGuardHttpServer:
                     if response is None:
                         return self._reply(202)
                     self._reply(200, parent.proxy.frame(response))
+                except SXPError as exc:
+                    if exc.code not in ("AUTH_REQUIRED", "INSUFFICIENT_SCOPE"):
+                        return self._refuse(400, "Request refused.")
+                    challenge = "Bearer"
+                    metadata = getattr(parent.proxy, "resource_metadata", None)
+                    scopes = [s for s in getattr(exc, "required_scopes", ()) if re.fullmatch(r"[A-Za-z0-9:._/-]+", s)]
+                    attrs = []
+                    if metadata:
+                        attrs.append(f'resource_metadata="{metadata}"')
+                    if scopes:
+                        attrs.append('scope="' + " ".join(scopes) + '"')
+                    if exc.code == "INSUFFICIENT_SCOPE":
+                        attrs.append('error="insufficient_scope"')
+                    self._refuse(401 if exc.code == "AUTH_REQUIRED" else 403, exc.code,
+                                 WWW_Authenticate=challenge + (" " + ", ".join(attrs) if attrs else ""))
                 except (TimeoutError, ConnectionError, OSError):
                     self.close_connection = True
                 except Exception:

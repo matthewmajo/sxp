@@ -892,5 +892,67 @@
         }
       ]
     }
+  ],
+  "signed_descriptors": [
+    {
+      "domain": "sxp-preview-lease-v1",
+      "key_hex": "7378702d636f6e666f726d616e63652d6b6579",
+      "now": 1000,
+      "fields": {
+        "lease_id": "l",
+        "grant_id": "g",
+        "principal": "user",
+        "tool": "write",
+        "args_sha256": "f88dc23140167049f0bf0da72fdd3adba2ab99b108cebab8d03e0372e267c799",
+        "quoted_cost_usd": 2,
+        "idempotency_key": "k",
+        "exp": 1050
+      },
+      "expected": {
+        "lease_id": "l",
+        "grant_id": "g",
+        "principal": "user",
+        "tool": "write",
+        "args_sha256": "f88dc23140167049f0bf0da72fdd3adba2ab99b108cebab8d03e0372e267c799",
+        "quoted_cost_usd": 2,
+        "idempotency_key": "k",
+        "exp": 1050,
+        "mac": "7081e831215a397a15036de472b18ad72030e4cb5dfe73252ff5985c2639c0a1"
+      },
+      "args": {
+        "amount": 2
+      }
+    },
+    {
+      "domain": "sxp-transfer-v1",
+      "key_hex": "7378702d636f6e666f726d616e63652d6b6579",
+      "now": 1000,
+      "fields": {
+        "grant_id": "g",
+        "content_sha256": "1c10280ae4896d6710029861a37102abbbbcdbe498a260e5a5ca45f19e2e0ab5",
+        "policy": {
+          "classification": "confidential"
+        },
+        "allowed_origins": [
+          "https://example.org"
+        ],
+        "exp": 1060
+      },
+      "expected": {
+        "grant_id": "g",
+        "content_sha256": "1c10280ae4896d6710029861a37102abbbbcdbe498a260e5a5ca45f19e2e0ab5",
+        "policy": {
+          "classification": "confidential"
+        },
+        "allowed_origins": [
+          "https://example.org"
+        ],
+        "exp": 1060,
+        "mac": "1effe4759ec63a555e56885f618eb944e0182a72b3d5da8d37f51aee05e25d2c"
+      },
+      "content": {
+        "n": 7
+      }
+    }
   ]
 }

@@ -360,9 +360,12 @@ class SXPHttpServer:
         max_frame_bytes: int = MAX_FRAME_BYTES,
         allow_unsigned: bool = False,
         freshness_window_ms: Optional[int] = None,
+        server_profile: bool = False,
     ) -> None:
         if signing_secret == b"" or (signing_secret is None and not allow_unsigned):
             raise ValueError("Provide a wire signing secret or explicitly enable unsigned requests.")
+        if server_profile and replay_guard is None:
+            replay_guard = ReplayGuard(state_store=kernel.state_store, ttl_ms=max(300_000, 2 * (freshness_window_ms or 0)))
         if freshness_window_ms is not None:
             if type(freshness_window_ms) is not int or freshness_window_ms < 1:
                 raise ValueError("freshness_window_ms must be a positive integer.")

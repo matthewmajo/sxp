@@ -94,6 +94,9 @@ class TargetSpec:
     result_projection: Optional[ResultProjection] = None
     preview_requires_effect: bool = False
     long_running: bool = False
+    retain_for_pipe: bool = False
+    accepts_ref: bool = False
+    open_world: Optional[bool] = None
     _accepts_credential: bool = False
     _accepts_progress: bool = False
 
@@ -131,6 +134,8 @@ class _CallContext:
     suppress_preview: bool
     grant: Optional[dict] = None
     bounds: Optional[GrantBounds] = None
+    provider_hold: Optional[tuple] = None
+    resolved_args: Optional[dict] = None
     quoted_micros: int = 0
     idem_key: Optional[Tuple[str, str, str]] = None
     args_hash: Optional[str] = None
@@ -486,6 +491,9 @@ class AgentKernel:
         result_projection: Optional[ResultProjection] = None,
         preview_requires_effect: bool = False,
         long_running: bool = False,
+        retain_for_pipe: bool = False,
+        accepts_ref: bool = False,
+        open_world: Optional[bool] = None,
     ) -> None:
         if isinstance(name_or_spec, dict):
             s = name_or_spec
@@ -518,7 +526,7 @@ class AgentKernel:
             raise ValueError("Only read and idempotent tools can be long_running.")
 
         spec = TargetSpec(
-            name=name_or_spec,
+            name=name_or_spec, retain_for_pipe=retain_for_pipe, accepts_ref=accepts_ref, open_world=open_world,
             fn=fn,
             effect=effect,
             untrusted=untrusted,
@@ -534,7 +542,7 @@ class AgentKernel:
             required_scopes=list(required_scopes or []),
             requires_human_approval=requires_human_approval,
             hidden_from_flat_prefix=hidden_from_flat_prefix,
-            sink_clearance=sink_clearance if sink_clearance is not None else DEFAULT_CLEARANCE,
+            sink_clearance=sink_clearance if sink_clearance is not None else (_INTERNAL_CLEARANCE if accepts_ref else DEFAULT_CLEARANCE),
             output_policy=output_policy if output_policy is not None else DEFAULT_POLICY,
             metadata_policy=metadata_policy,
             declared_purpose=declared_purpose,
@@ -1116,6 +1124,7 @@ class AgentKernel:
         current_ms: Optional[int],
         branch: str,
         lease_scope: str,
+        resolved_args: Optional[dict] = None,
     ) -> Tuple[TargetSpec, str, Capability, DataPolicy, bool, Dict[str, tuple]]:
         approved = bool(not preview and confirm_token and self.effects.is_human_approved(
             confirm_token, target, args, self._branch_capabilities[branch].subject, lease_scope,
@@ -1135,7 +1144,7 @@ class AgentKernel:
         rail_increments = evaluate_hard_rails(
             self.rails,
             action=target,
-            args=args,
+            args=resolved_args if resolved_args is not None else args,
             effect=spec.effect,
             branch_tainted=branch_tainted,
             is_preview=preview,
@@ -1250,7 +1259,7 @@ class AgentKernel:
             policy=self._branch_policies[branch],
             provenance=explicit_prov,
             sender_l0_hint=sender_l0_hint,
-            schema_keys=spec.schema_keys,
+            schema_keys=spec.schema_keys, retain_for_pipe=spec.retain_for_pipe,
             short_id=short_id,
         )
         if explicit_prov is None:
@@ -1393,8 +1402,31 @@ class AgentKernel:
     # The guarded call is split into shared stages so `call` and `acall` differ only in how the
     # handler is invoked. Every authorization, rail, lease and audit decision lives in these stages.
 
+    def _resolve_refs(self, value, spec, branch):
+        if isinstance(value, dict):
+            return {k: self._resolve_refs(v, spec, branch) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._resolve_refs(v, spec, branch) for v in value]
+        if not isinstance(value, str) or not value.startswith(("REF#", "sxp-ref://")):
+            return value
+        ref = value.removeprefix("sxp-ref://")
+        handle = self.store.get_handle(ref)
+        if handle is None or handle.is_expired():
+            raise SXPError("UNKNOWN_REF", "Unknown or expired reference")
+        clearance = self._branch_capabilities[branch].clearance.intersect(self.substrate_clearance).intersect(spec.sink_clearance)
+        clearance.permits(handle.policy, context_label="reference sink", declared_purpose=spec.declared_purpose)
+        raw = self.store._pipe_input(ref, clearance)
+        self._branch_policies[branch] = self._branch_policies[branch].merge_watermark(handle.policy)
+        if handle.taint == TaintLevel.UNTRUSTED_DATA:
+            self._shed_branch_taint(branch)
+            self.dag.branch_taint[branch] = True
+        return raw
+
     def _begin_call(self, ctx: _CallContext, idempotency_key: Optional[str]) -> Optional[Dict[str, Any]]:
         """Reserve the idempotency key. Returns the stored result when this call is a replay."""
+        spec = self.targets.get(ctx.target)
+        if spec and spec.accepts_ref:
+            ctx.resolved_args = self._resolve_refs(ctx.args, spec, ctx.branch)
         if ctx.grant is not None:
             if self.grant_verifier is None:
                 raise SXPError("INVALID_GRANT", "No verifier configured")
@@ -1402,9 +1434,10 @@ class AgentKernel:
             spec = self.targets.get(ctx.target)
             if spec is None:
                 raise SXPError("UNKNOWN_TARGET", "Unknown target")
-            context = self.grant_context(ctx.target, deepcopy(ctx.args)) if self.grant_context else {}
+            inputs = ctx.resolved_args if ctx.resolved_args is not None else ctx.args
+            context = self.grant_context(ctx.target, deepcopy(inputs)) if self.grant_context else {}
             ctx.bounds.authorize(ctx.target, spec.effect, self.substrate, context.get("paths"))
-            ctx.quoted_micros = max(ctx.cost_micros, micros(context.get("quoted_cost_usd", ctx.args.get("amount", 0))))
+            ctx.quoted_micros = max(ctx.quoted_micros, ctx.cost_micros, micros(context.get("quoted_cost_usd", inputs.get("amount", 0))))
             ctx.namespace = content_hash({"domain": "sxp-grant-call-v1", "grant": ctx.grant, "namespace": ctx.namespace or ctx.branch,
                                           "quoted_micros": ctx.quoted_micros})
         ctx.idem_key, ctx.args_hash, replay = self._begin_idempotency(
@@ -1450,7 +1483,7 @@ class AgentKernel:
                 ctx.target, ctx.args, preview=ctx.preview, confirm_token=ctx.confirm_token, scope=ctx.scope,
                 tokens_cost=ctx.tokens_cost, cost_micros=ctx.cost_micros, teardown=ctx.teardown,
                 inbound_taint=ctx.inbound_taint, profile_payload=ctx.profile_payload, current_ms=ctx.current_ms,
-                branch=ctx.branch, lease_scope=lease_scope,
+                branch=ctx.branch, lease_scope=lease_scope, resolved_args=ctx.resolved_args,
             )
         except Exception as exc:
             self._record_audit("call.blocked", branch=ctx.branch, target=ctx.target, status=getattr(exc, "code", type(exc).__name__))
@@ -1470,6 +1503,8 @@ class AgentKernel:
             )
         if ctx.bounds and ctx.quoted_micros:
             rail_increments["mission_grant"] = ("grant-micros:" + ctx.bounds.grant_id, ctx.quoted_micros, ctx.bounds.ceiling_micros, None)
+        if ctx.provider_hold and ctx.provider_hold[1]:
+            rail_increments["provider_micros"] = (*ctx.provider_hold[:3], None)
         ctx.rail_increments = rail_increments
         return None
 
@@ -1493,9 +1528,10 @@ class AgentKernel:
     @staticmethod
     def _invoke_handler(ctx: _CallContext) -> Any:
         spec = ctx.spec
+        args = ctx.resolved_args if ctx.resolved_args is not None else ctx.args
         if ctx.credential is not None and spec._accepts_credential:
-            return spec.fn(ctx.args, credential=ctx.credential)
-        return spec.fn(ctx.args)
+            return spec.fn(args, credential=ctx.credential)
+        return spec.fn(args)
 
     def _hold_uncertain(self, ctx: _CallContext, code: str) -> Optional[str]:
         """Keep a failed call's reservation counted against the cap and issue a receipt for the host to reconcile.
@@ -1506,7 +1542,7 @@ class AgentKernel:
         counter, so a durable store keeps both across a restart.
         """
         holds = [{"rail": rid, "key": key, "amount": amount} for rid, (key, amount, _, _) in (ctx.reservations or {}).items() if amount > 0]
-        if not holds:
+        if not holds and not (ctx.provider_hold and ctx.provider_hold[3]):
             return None
         receipt = "spd_" + secrets.token_hex(12)
         record = {
@@ -1785,9 +1821,11 @@ class AgentKernel:
         _branch: Optional[str] = None,
         _idempotency_namespace: Optional[str] = None,
         grant: Optional[dict] = None,
+        quoted_cost_usd: float = 0,
+        _provider_hold: Optional[tuple] = None,
     ) -> Dict[str, Any]:
         ctx = _CallContext(
-            grant=deepcopy(grant), target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
+            provider_hold=_provider_hold, quoted_micros=micros(quoted_cost_usd), grant=deepcopy(grant), target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
             namespace=_idempotency_namespace, internal=_branch is not None, preview=preview,
             confirm_token=confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros,
             teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload,
@@ -1839,10 +1877,12 @@ class AgentKernel:
         _branch: Optional[str] = None,
         _idempotency_namespace: Optional[str] = None,
         grant: Optional[dict] = None,
+        quoted_cost_usd: float = 0,
+        _provider_hold: Optional[tuple] = None,
     ) -> Dict[str, Any]:
         """Async-native guarded call for asyncio Python stacks (FastAPI, Playwright, async SDKs)."""
         ctx = _CallContext(
-            grant=deepcopy(grant), target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
+            provider_hold=_provider_hold, quoted_micros=micros(quoted_cost_usd), grant=deepcopy(grant), target=target, args=deepcopy(args), branch=self.active_branch if _branch is None else _branch,
             namespace=_idempotency_namespace, internal=_branch is not None, preview=preview,
             confirm_token=confirm_token, scope=scope, tokens_cost=tokens_cost, cost_micros=cost_micros,
             teardown=teardown, inbound_taint=inbound_taint, profile_payload=profile_payload,

@@ -1,0 +1,71 @@
+"""Portable signed JSON descriptors. Verification only authenticates metadata."""
+import hashlib
+import hmac
+import re
+import time
+from urllib.parse import urlsplit
+from ..canonical import canonical_bytes
+from ..grants import micros
+from ..privacy import DataPolicy
+from ..types import SXPError
+
+PREVIEW = "sxp-preview-lease-v1"
+TRANSFER = "sxp-transfer-v1"
+_FIELDS = {
+    PREVIEW: {"lease_id", "grant_id", "principal", "tool", "args_sha256", "quoted_cost_usd", "idempotency_key", "exp"},
+    TRANSFER: {"grant_id", "content_sha256", "policy", "allowed_origins", "exp"},
+}
+
+
+def digest(domain, **fields):
+    return hashlib.sha256(canonical_bytes({"domain": domain, **fields})).hexdigest()
+
+
+def _validate(domain, fields, now):
+    if set(fields) != _FIELDS[domain] or type(fields["exp"]) is not int or not now < fields["exp"] <= now + 300:
+        raise SXPError("INVALID_DESCRIPTOR", "Invalid fields or expired descriptor")
+    key = "args_sha256" if domain == PREVIEW else "content_sha256"
+    if not isinstance(fields[key], str) or not re.fullmatch("[0-9a-f]{64}", fields[key]):
+        raise SXPError("INVALID_DESCRIPTOR", "Invalid digest")
+    if domain == PREVIEW:
+        micros(fields["quoted_cost_usd"])
+        strings = ("lease_id", "principal", "tool", "idempotency_key")
+        if fields["grant_id"] is not None:
+            strings += ("grant_id",)
+    else:
+        strings = ("grant_id",)
+        DataPolicy.from_dict(fields["policy"])
+        origins = fields["allowed_origins"]
+        if not isinstance(origins, list) or not origins or not all(isinstance(x, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?", x) and urlsplit(x).hostname for x in origins):
+            raise SXPError("INVALID_DESCRIPTOR", "Invalid HTTPS origin list")
+    if not all(isinstance(fields[k], str) and 0 < len(fields[k]) <= 1024 for k in strings):
+        raise SXPError("INVALID_DESCRIPTOR", "Invalid descriptor identity")
+
+
+def sign(key, domain, fields, *, now=None):
+    if not isinstance(key, bytes) or not key:
+        raise ValueError("Signing key required")
+    _validate(domain, fields, time.time() if now is None else now)
+    mac = hmac.new(key, canonical_bytes({"domain": domain, **fields}), hashlib.sha256).hexdigest()
+    return {**fields, "mac": mac}
+
+
+def verify_signed(key, domain, token, *, now=None):
+    if not isinstance(token, dict):
+        raise SXPError("INVALID_DESCRIPTOR", "Malformed descriptor")
+    fields = {k: v for k, v in token.items() if k != "mac"}
+    expected = sign(key, domain, fields, now=now)
+    if not isinstance(token.get("mac"), str) or not re.fullmatch("[a-f0-9]{64}", token["mac"]) or not hmac.compare_digest(expected["mac"], token["mac"]):
+        raise SXPError("INVALID_DESCRIPTOR", "Invalid descriptor signature")
+    return fields
+
+
+def sign_transfer_descriptor(key, fields, *, now=None):
+    return sign(key, TRANSFER, fields, now=now)
+
+
+def verify_transfer_descriptor(key, token, *, grant_id, origin, now=None):
+    fields = verify_signed(key, TRANSFER, token, now=now)
+    if fields["grant_id"] != grant_id or origin not in fields["allowed_origins"]:
+        raise SXPError("INVALID_DESCRIPTOR", "Grant or origin mismatch")
+    return fields

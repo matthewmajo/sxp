@@ -80,6 +80,19 @@ export abstract class LedgerStore {
       return total;
     }, true);
   }
+  async issuePreview(id: string, binding: string, exp: number) {
+    await this.transaction(entries => {
+      let live = 0;
+      for (const [key, value] of entries) {
+        if (!key.startsWith("mrtr:")) continue;
+        const record = value as {exp: number};
+        if (record.exp <= Date.now() / 1000) entries.delete(key);
+        else live++;
+      }
+      if (live >= 4096 || entries.has("mrtr:" + id)) throw new SXPError("LEASE_CAPACITY", "Too many outstanding previews");
+      entries.set("mrtr:" + id, {binding, exp});
+    }, true);
+  }
   reserveGrantSpend(grantId: string, delta: number, ceiling: number) {
     return this.reserveIfUnder("grant-spend:" + grantId, delta, ceiling);
   }
