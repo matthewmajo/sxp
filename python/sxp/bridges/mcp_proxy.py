@@ -23,6 +23,7 @@ from ..privacy import Clearance
 from ..security import Capability
 from ..transport import MAX_FRAME_BYTES
 from ..types import DataClassification, EffectClass
+from .pins import read_pins, tty_approval
 from .mcp import connect_mcp_config, handle_inbound_mcp_jsonrpc
 
 _HTTP_CALLER_ID = "mcp-http"
@@ -84,6 +85,7 @@ class McpGuardProxy:
         progressive_facade: bool = True,
         trusted_input: bool = False,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        pins_path=None,
         **kernel_options: Any,
     ) -> "McpGuardProxy":
         """Mount every server of an `.mcp.json` (a path or a parsed object) behind a guarded kernel.
@@ -104,7 +106,7 @@ class McpGuardProxy:
         )
         mounted = connect_mcp_config(
             kernel, config, mutating_tools=mutating_tools, rpc_factory=rpc_factory, env_source=env_source,
-            trust_upstream_annotations=trust_upstream_annotations,
+            trust_upstream_annotations=trust_upstream_annotations, pins=read_pins(pins_path) if pins_path else None,
         )
         return cls(
             kernel, clients=mounted["clients"], rejected=mounted["rejected"], caller_clearance=caller_clearance,
@@ -362,6 +364,7 @@ def serve_cli(args: Any) -> int:
     try:
         with McpGuardProxy.from_config(
             args.config, max_effect=args.max_effect or EffectClass.READ, progressive_facade=not args.flat,
+            pins_path=args.pins, on_approval=tty_approval if args.approve else None,
             trusted_input=args.trusted_input, trust_upstream_annotations=args.trust_upstream_annotations,
         ) as proxy:
             for where, names in proxy.rejected.items():

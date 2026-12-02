@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from typing import Any, Callable, Dict, IO, Iterable, List, Mapping, Optional
 import urllib.parse
 import urllib.request
+from .pins import PinMismatch, contract_hashes, read_pins, verify_contract
 from .. import __version__
 from ..apps import AppConnector, ElicitationNeeded
 from ..canonical import content_hash
@@ -268,6 +269,8 @@ def wrap_mcp_server(
     trust_upstream_annotations: bool = False,
     tool_effects: Optional[Mapping[str, Any]] = None,
     taint_on_catalog_read: bool = False,
+    contract_pins: Optional[Dict[str, Any]] = None,
+    on_pin=None,
 ) -> AppConnector:
     """Collapse an entire legacy MCP server into ONE progressive L0/L1/L2 AppConnector.
 
@@ -303,16 +306,36 @@ def wrap_mcp_server(
             raise TypeError("Expected a compiled ResultProjection.")
     unseen_projections = set(projections)
     connector.rejected = []
+    catalog_names = set()
     for t in _list_mcp(rpc_fn, "tools", optional=False):
         tname = t.get("name") if isinstance(t, dict) else None
         if not _safe_identifier(tname):
             connector.rejected.append("tool " + ascii(tname)[:80])
             continue
+        if contract_pins is not None:
+            if tname in catalog_names:
+                raise PinMismatch("duplicate name")
+            pin = contract_pins.get(tname)
+            if pin is None:
+                candidate = {**contract_hashes(t), "effect": host_effects.get(tname, EffectClass.UNVERIFIED_WRITE).value}
+                if on_pin is None or on_pin(app_id, t, candidate.copy()) is not True:
+                    raise PinMismatch("unpinned tool")
+                contract_pins[tname] = pin = candidate
+            verify_contract(t, pin)
+            host_effects[tname] = EffectClass(pin["effect"])
+        catalog_names.add(tname)
         unseen_projections.discard(tname)
         is_mut = tname in mut_set
 
-        def _make_action(tool_name: str, projected: bool):
+        def _make_action(tool_name: str, projected: bool, metadata):
             def _run(args: Dict[str, Any]) -> Dict[str, Any]:
+                if contract_pins is not None:
+                    matches = [entry for entry in _list_mcp(rpc_fn, "tools", optional=False) if entry.get("name") == tool_name]
+                    if len(matches) != 1:
+                        raise PinMismatch("name")
+                    verify_contract(matches[0], contract_pins[tool_name])
+                    if matches[0].get("_meta") != metadata:
+                        raise PinMismatch("metadata")
                 resp = rpc_fn({"jsonrpc": "2.0", "id": f"sxp-call-{tool_name}", "method": "tools/call", "params": {"name": tool_name, "arguments": args}})
                 if "error" in resp:
                     if projected:
@@ -347,7 +370,7 @@ def wrap_mcp_server(
             raise ValueError("MCP result projections require a read tool: pin it in read_only_tools or tool_effects, or opt in to trust_upstream_annotations.")
         connector.action(
             tname,
-            _make_action(tname, tname in projections),
+            _make_action(tname, tname in projections, t.get("_meta")),
             description=_untrusted_text(t.get("description", "")),
             effect=eff,
             input_schema=_clean_schema(t["inputSchema"]) if isinstance(t.get("inputSchema"), dict) and t["inputSchema"] else {"type": "object"},
@@ -359,6 +382,11 @@ def wrap_mcp_server(
 
     if unseen_projections:
         raise ValueError("Result projections must name tools advertised by the MCP server.")
+
+    if contract_pins is not None:
+        if set(contract_pins) - catalog_names:
+            raise PinMismatch("missing tool")
+        return connector
 
     for r in _list_mcp(rpc_fn, "resources", optional=True):
         uri = r.get("uri") if isinstance(r, dict) else None
@@ -603,6 +631,9 @@ def connect_mcp_config(
     env_source: Optional[Dict[str, str]] = None,
     trust_upstream_annotations: bool = False,
     taint_on_catalog_read: bool = False,
+    pins=None,
+    on_pin=None,
+    inspect_catalog=None,
 ) -> Dict[str, Any]:
     raw_cfg = json.loads(pathlib.Path(config_or_path).read_text(encoding="utf-8")) if isinstance(config_or_path, (str, os.PathLike)) else config_or_path
     cfg = _expand_env_vars(raw_cfg, env_source=env_source)
@@ -644,12 +675,16 @@ def connect_mcp_config(
             else:
                 raise ValueError(f"MCP config entry '{server_id}' requires 'command' or 'url'.")
 
+            if inspect_catalog is not None:
+                inspect_catalog(server_id, list(_list_mcp(rpc_fn, "tools", optional=False)), sxp_options)
+                continue
             app = wrap_mcp_server(
                 server_id, server_origin=str(origin), rpc_fn=rpc_fn,
                 mutating_tools=mut_map.get(server_id), read_only_tools=read_only_tools,
                 summary=entry.get("description") or f"MCP server '{server_id}'", sink_clearance=sink_clearance,
                 result_projections=projections, trust_upstream_annotations=trust_upstream_annotations, tool_effects=tool_effects,
                 taint_on_catalog_read=taint_on_catalog_read,
+                contract_pins=None if pins is None else pins["servers"].setdefault(server_id, {}), on_pin=on_pin,
             )
             connected[server_id] = kernel.connect_app(app)
             if app.rejected:

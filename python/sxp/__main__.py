@@ -102,6 +102,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="sxp", description="SXP (Scoped Execution Protocol) CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    for action in ("pin", "wrap"):
+        cmd = sub.add_parser(action, help="Review and pin upstream MCP tool contracts")
+        cmd.add_argument("config")
+        cmd.add_argument("--pins")
+        if action == "wrap":
+            cmd.add_argument("--host", choices=["cursor", "claude"], required=True)
+
     p_cfg = sub.add_parser("host-config", help="Print drop-in JSON config for Cursor, VS Code, Claude Desktop, or Claude Code")
     p_cfg.add_argument("--host", choices=["cursor", "vscode", "vscode-legacy", "claude-desktop", "claude-code"], default="cursor")
     p_cfg.add_argument("--name", default="sxp")
@@ -114,6 +121,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_srv.add_argument("--progressive", action="store_true")
 
     p_prx = sub.add_parser("proxy", help="Proxy all servers in an existing .mcp.json behind one SXP gateway (stdio, or Streamable HTTP with --http)")
+    p_prx.add_argument("--approve", choices=["tty"])
+    p_prx.add_argument("--pins")
     p_prx.add_argument("--config", required=True)
     p_prx.add_argument("--progressive", action="store_true", default=True)
     p_prx.add_argument("--flat", action="store_true")
@@ -136,6 +145,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         command.add_argument("input", type=Path)
 
     args = parser.parse_args(argv)
+    if args.cmd in {"pin", "wrap"}:
+        from .bridges.pins import pin_command
+        try:
+            return pin_command(args)
+        except (ValueError, OSError, SXPError) as exc:
+            parser.error(str(exc))
     if args.cmd in {"explain", "test"}:
         try:
             return _projection_command(args.cmd, args.policy, args.input)

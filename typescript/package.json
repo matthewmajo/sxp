@@ -42,7 +42,7 @@
     "./state": { "types": "./dist/state.d.ts", "import": "./dist/state.js" },
     "./policy": { "types": "./dist/policy.d.ts", "import": "./dist/policy.js" }
   },
-  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "tsc --noEmit && npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs && node test/features.mjs && node test/boundaries.mjs && node test/surfaces.mjs && node test/state.mjs" },
+  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "tsc --noEmit && npm run build && node test/conformance.mjs && node test/kernel.mjs && node test/lifecycle.mjs && node test/features.mjs && node test/boundaries.mjs && node test/surfaces.mjs && node test/state.mjs && node test/pins.mjs" },
   "dependencies": {},
   "devDependencies": { "typescript": "5.9.3" }
 }

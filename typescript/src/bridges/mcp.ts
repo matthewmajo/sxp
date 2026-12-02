@@ -1,8 +1,9 @@
 import { AppConnector, ElicitationNeeded } from "../apps.js";
-import { attenuateCapability, type AgentKernel } from "../kernel.js";
+import { attenuateCapability, AgentKernel } from "../kernel.js";
 import { canAccessPolicy, checkClearance, DEFAULT_CLEARANCE, DEFAULT_POLICY, mergePolicyWatermark, intersectClearance } from "../privacy.js";
 import { CLASSIFICATION_RANK, EFFECT_RANK, ScopeError, SXPError, SXP_VERSION, type Clearance, type DataPolicy, type EffectClass } from "../types.js";
-import { contentHash } from "../canonical.js";
+import { contractHashes, PinMismatch, verifyContract, type Pins, type ContractPin } from "./pins.js";
+import { canonicalJson, contentHash } from "../canonical.js";
 import { MAX_FRAME_BYTES, readFrame } from "../transport.js";
 import { ResultProjection } from "../policy.js";
 
@@ -142,11 +143,14 @@ export class McpConnector extends AppConnector {
  * `readOnlyHint: false` is at least `unverified_write`); its `readOnlyHint: true` and `idempotentHint: true` never lower a
  * tool. A host pin is a floor, not a ceiling, for the same reason.
  */
+type PinApproval = (server: string, tool: Record<string, unknown>, pin: ContractPin) => boolean | Promise<boolean>;
 export async function wrapMcpServer(
   appId: string,
   opts: {
     serverOrigin: string;
     rpcFn: (req: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
+    contractPins?: Record<string, ContractPin>;
+    onPin?: PinApproval;
     mutatingTools?: string[];
     readOnlyTools?: string[];
     /** The host's own tool -> effect map. Authoritative as a starting point; a server's hints can only raise it. */
@@ -171,8 +175,22 @@ export async function wrapMcpServer(
     taintOnCatalogRead: opts.taintOnCatalogRead,
   });
 
-  const toolsResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-tools", method: "tools/list", params: {} });
-  const advertised = ((toolsResp.result as Record<string, unknown> | undefined)?.tools as unknown[] | undefined) ?? [];
+  async function catalog() {
+    const result: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const reply = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-tools", method: "tools/list", params: cursor ? { cursor } : {} });
+      const page = object(reply.result);
+      if (!Array.isArray(page.tools)) throw Error("Invalid tools/list response");
+      result.push(...page.tools.map(object));
+      cursor = page.nextCursor as string | undefined;
+      if (cursor && (typeof cursor !== "string" || seen.has(cursor))) throw Error("Invalid MCP cursor");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return result;
+  }
+  const advertised = await catalog();
   const toolsList: Array<Record<string, unknown>> = [];
   for (const entry of advertised) {
     const name = object(entry).name;
@@ -191,6 +209,19 @@ export async function wrapMcpServer(
   }
   for (const t of toolsList) {
     const tname = String(t.name);
+    if (opts.contractPins) {
+      if (toolNames.size !== toolsList.length) throw new PinMismatch("duplicate name");
+      let pin = Object.hasOwn(opts.contractPins, tname) ? opts.contractPins[tname] : undefined;
+      if (!pin) {
+        pin = { ...await contractHashes(t), effect: hostEffects.get(tname) ?? "unverified_write" };
+        if (!opts.onPin || await opts.onPin(appId, structuredClone(t), { ...pin }) !== true) throw new PinMismatch("unpinned tool");
+        Object.defineProperty(opts.contractPins, tname, {value: pin, enumerable: true, configurable: true});
+      }
+      await verifyContract(t, pin);
+      if (!Object.hasOwn(EFFECT_RANK, pin.effect)) throw new PinMismatch("effect");
+      hostEffects.set(tname, pin.effect);
+    }
+    const mountedMeta = canonicalJson(t._meta ?? null);
     const mapped = classifyUpstreamTool(t, opts.trustUpstreamAnnotations === true, hostEffects.get(tname));
     let eff = mutSet.has(tname) && EFFECT_RANK[mapped] < EFFECT_RANK.unverified_write ? "unverified_write" : mapped;
     const declared = object(t._meta)["io.sxp/effect"];
@@ -217,6 +248,12 @@ export async function wrapMcpServer(
       externalEgress: eff !== "read",
       sinkClearance: { ...DEFAULT_CLEARANCE, max_classification: "internal" },
       fn: async (args) => {
+        if (opts.contractPins) {
+          const matches = (await catalog()).filter(t => t.name === tname);
+          if (matches.length !== 1) throw new PinMismatch("name");
+          await verifyContract(matches[0], opts.contractPins[tname]);
+          if (canonicalJson(matches[0]._meta ?? null) !== mountedMeta) throw new PinMismatch("metadata");
+        }
         const resp = await opts.rpcFn({
           jsonrpc: "2.0",
           id: `sxp-call-${tname}`,
@@ -234,6 +271,10 @@ export async function wrapMcpServer(
     });
   }
 
+  if (opts.contractPins) {
+    if (Object.keys(opts.contractPins).some(name => !toolNames.has(name))) throw new PinMismatch("missing tool");
+    return connector;
+  }
   const resResp = await opts.rpcFn({ jsonrpc: "2.0", id: "sxp-init-res", method: "resources/list", params: {} });
   const resList = ((resResp.result as Record<string, unknown> | undefined)?.resources as unknown[] | undefined) ?? [];
   for (const entry of resList) {
@@ -534,6 +575,8 @@ export async function connectMcpConfig(
   kernel: AgentKernel,
   config: { mcpServers?: Record<string, Record<string, unknown>>; servers?: Record<string, Record<string, unknown>> },
   opts?: {
+    pins?: Pins;
+    onPin?: PinApproval;
     rpcFactory?: (serverId: string, entry: Record<string, unknown>) => (req: { jsonrpc: "2.0"; id: unknown; method: string; params?: Record<string, unknown> }) => Promise<Record<string, unknown>>;
     /** Believe each server's own `readOnlyHint` / `idempotentHint` to run its tools below `unverified_write`. Off by default: only tools pinned in `sxp.readOnlyTools` or `sxp.toolEffects` do. */
     trustUpstreamAnnotations?: boolean;
@@ -568,8 +611,12 @@ export async function connectMcpConfig(
     if (projectionConfigs !== undefined && projectionConfigs !== object(projectionConfigs)) {
       throw new TypeError("MCP resultProjections must be an object keyed by tool name.");
     }
+    if (opts?.pins && !Object.hasOwn(opts.pins.servers, serverId))
+      Object.defineProperty(opts.pins.servers, serverId, { value: Object.create(null), enumerable: true });
     const app = await wrapMcpServer(serverId, {
       serverOrigin: String(entry.url ?? serverId),
+      contractPins: opts?.pins ? (Object.hasOwn(opts.pins.servers, serverId) ? opts.pins.servers[serverId] : Object.create(null)) : undefined,
+      onPin: opts?.onPin,
       rpcFn: (req) => rpcFn(req as Parameters<typeof rpcFn>[0]),
       readOnlyTools: readOnlyTools as string[] | undefined,
       toolEffects: toolEffects as Record<string, EffectClass> | undefined,
@@ -581,4 +628,43 @@ export async function connectMcpConfig(
     connected[serverId] = await kernel.connectApp(app);
   }
   return connected;
+}
+
+export async function createGuardedKernel(config: Parameters<typeof connectMcpConfig>[1] | string, opts: {
+  preset?: "read_only" | "guarded_dev"; maxSpendUsd?: number; pinsPath?: string; pins?: Pins;
+  onApproval?: (preview: Record<string, unknown>) => boolean | Promise<boolean>; onPin?: PinApproval;
+  rpcFactory?: NonNullable<Parameters<typeof connectMcpConfig>[2]>["rpcFactory"];
+} = {}): Promise<AgentKernel> {
+  const preset = opts.preset ?? "read_only";
+  const ceiling = preset === "read_only" ? 0 : opts.maxSpendUsd;
+  if (!["read_only", "guarded_dev"].includes(preset) || ceiling === undefined || !Number.isFinite(ceiling) || ceiling < 0)
+    throw new RangeError("guarded_dev requires an explicit spend ceiling");
+  const location = opts.pinsPath ?? (typeof config === "string" ? config.replace(/[^/\\]+$/, "sxp.pins.json") : "sxp.pins.json");
+  let pins = opts.pins && structuredClone(opts.pins);
+  if (!pins) {
+    try { pins = JSON.parse(await (await import("node:fs/promises")).readFile(location, "utf8")); }
+    catch (err) {
+      if ((err as { code?: string }).code !== "ENOENT") throw err;
+      if (!opts.onPin) throw new PinMismatch("missing pins file");
+      pins = { version: 1, servers: {}, skills: {} };
+    }
+  }
+  if (pins?.version !== 1 || object(pins.servers) !== pins.servers || object(pins.skills) !== pins.skills) throw new PinMismatch("invalid pins file");
+  const kernel = new AgentKernel({ onApproval: opts.onApproval, rails: [
+    { id: "max_spend", kind: "max_numeric_arg", description: "Cumulative USD", params: { field: "amount", max: ceiling, min_effect_rank: 0 } },
+    { id: "human", kind: "require_human_approval", description: "Approve irreversible calls", params: {} },
+    { id: "taint", kind: "block_tainted_egress", description: "Block tainted egress", params: {} },
+  ] });
+  kernel.capability = { ...kernel.capability, max_effect: preset === "guarded_dev" ? "irreversible" : "read" };
+  if (typeof config === "string") config = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
+  await connectMcpConfig(kernel, config as Parameters<typeof connectMcpConfig>[1], { pins, onPin: opts.onPin, rpcFactory: opts.rpcFactory, taintOnCatalogRead: true });
+  if (opts.onPin && !opts.pins) {
+    const fs = await import("node:fs/promises");
+    const temp = location + "." + crypto.randomUUID() + ".tmp";
+    try {
+      await fs.writeFile(temp, JSON.stringify(pins, null, 2), {flag: "wx"});
+      await fs.rename(temp, location);
+    } finally { await fs.unlink(temp).catch(() => undefined); }
+  }
+  return kernel;
 }

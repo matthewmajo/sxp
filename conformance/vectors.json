@@ -751,5 +751,31 @@
       {"name": "negative", "payload": {"iat_ms": -1}, "expected": "STALE_ENVELOPE"},
       {"name": "beyond_safe_integer", "payload": {"iat_ms": 9007199254740993}, "expected": "STALE_ENVELOPE"}
     ]
-  }
+  },
+  "tool_contracts": [
+    {
+      "tool": {
+        "name": "lookup",
+        "description": "Look up a café",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "annotations": {
+          "destructiveHint": false,
+          "readOnlyHint": true
+        }
+      },
+      "expected": {
+        "contract_sha256": "a7618e2c708404f4282f236d1bbb7dd5eced53e3ada75aee495334fccc800f52",
+        "description_sha256": "7a38cf1fe073ee9b301d0c4b99784b8e2112baa6f39e137b5280d90144aca2f4",
+        "schema_sha256": "1b4be17d0d7b70e8b37a8d991d40c93eae31617343b2f0fb7828fac565a36c48",
+        "annotations_sha256": "c9eb0a9ddaf78097dd5f420312fb5433277a983f7c94380fa7bccaf0417a8462"
+      }
+    }
+  ]
 }
