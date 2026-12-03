@@ -39,6 +39,7 @@ declare module "node:process" {
   export function cwd(): string;
 }
 declare module "node:crypto" {
+  export function createHmac(algorithm: string, key: Uint8Array): {update(s: string): {digest(format: "hex"): string}};
   export function createHash(algorithm:string): {update(s:string):{digest(format:"hex"):string}};
 }
 declare module "node:process" {

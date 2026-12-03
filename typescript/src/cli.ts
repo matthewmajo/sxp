@@ -38,7 +38,7 @@ async function main() {
         .split(sep)
         .join("/") || ".";
     Object.defineProperty(pins.skills, key, {
-      value: { bundle_sha256: skill.bundle_sha256 },
+      value: { hash_alg: skill.hash_alg, bundle_sha256: skill.bundle_sha256 },
       enumerable: true,
       configurable: true,
     });

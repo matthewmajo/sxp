@@ -22,13 +22,15 @@ def contract_hashes(tool):
         raise PinMismatch("invalid contract")
     def digest(domain, **fields):
         return content_hash({"domain": domain, **fields}).removeprefix("sha256:")
-    result = {"contract_sha256": digest("sxp-tool-contract-v1", **contract)}
+    result = {"hash_alg": "sha256", "contract_sha256": digest("sxp-tool-contract-v1", **contract)}
     for label, field in (("description", "description"), ("schema", "inputSchema"), ("annotations", "annotations")):
         result[label + "_sha256"] = digest("sxp-tool-" + label + "-v1", value=contract[field])
     return result
 
 
-def verify_contract(tool, expected):
+def verify_contract(tool, expected, *, allowed_algs=("sha256",)):
+    if not isinstance(expected, dict) or expected.get("hash_alg") != "sha256" or "sha256" not in allowed_algs:
+        raise PinMismatch("hash_alg")
     actual = contract_hashes(tool)
     changed = [k.removesuffix("_sha256") for k, value in actual.items() if expected.get(k) != value]
     if changed:

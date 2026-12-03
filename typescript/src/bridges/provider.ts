@@ -61,13 +61,28 @@ function refIds(kernel: AgentKernel, value: unknown): unknown {
 export class McpServer {
   readonly kernel: AgentKernel;
   private readonly key: Uint8Array;
+  private readonly keyRing: Readonly<Record<string, Uint8Array>>;
+  private readonly alg: string;
+  private readonly kid: string;
+  private readonly allowedAlgs: readonly string[];
   private readonly ceiling: number;
   private readonly tools = new Map<string, Tool>();
-  constructor(private opts: {kernel?: AgentKernel; signingKey?: Uint8Array; maxSpendUsd?: number; ttlMs?: number} = {}) {
+  constructor(private opts: {kernel?: AgentKernel; signingKey?: Uint8Array; maxSpendUsd?: number; ttlMs?: number;
+    alg?: string; kid?: string; allowedAlgs?: readonly string[]; keyRing?: Readonly<Record<string, Uint8Array>>} = {}) {
     this.kernel = opts.kernel ?? new AgentKernel();
     if (!opts.kernel) this.kernel.capability = { ...this.kernel.capability, max_effect: "irreversible" };
-    this.key = new Uint8Array(opts.signingKey ?? crypto.getRandomValues(new Uint8Array(32)));
-    if (!this.key.length) throw TypeError("Signing key required");
+    this.alg = opts.alg ?? "hmac-sha256";
+    this.kid = opts.kid ?? "default";
+    const allowedAlgs = opts.allowedAlgs ?? ["hmac-sha256"];
+    if (this.alg !== "hmac-sha256" || !Array.isArray(allowedAlgs) || !allowedAlgs.includes(this.alg) ||
+        typeof this.kid !== "string" || !this.kid) throw TypeError("Invalid signing algorithm or key ID");
+    this.allowedAlgs = [...allowedAlgs];
+    const keyRing = opts.keyRing ?? {[this.kid]: opts.signingKey ?? crypto.getRandomValues(new Uint8Array(32))};
+    this.keyRing = Object.fromEntries(Object.entries(keyRing).map(([id, key]) =>
+      [id, key instanceof Uint8Array ? new Uint8Array(key) : key]));
+    const selected = Object.hasOwn(this.keyRing, this.kid) ? this.keyRing[this.kid] : undefined;
+    if (!(selected instanceof Uint8Array) || selected.byteLength < 32) throw TypeError("Active signing key must contain at least 32 bytes");
+    this.key = selected;
     this.ceiling = micros(opts.maxSpendUsd ?? 0);
   }
   tool<A extends Obj>(name: string, options: { effect?: EffectClass | "write"; openWorld?: boolean; redactFields?: string[];
@@ -124,13 +139,14 @@ export class McpServer {
         const summary = (spec.preview?.(structuredClone(args)) ?? ("Preview " + name + " with effect " + spec.effect + ".")).slice(0, 512);
         const binding = await digest("sxp-preview-binding-v1", {tenant, grant: grant ?? null, effect: spec.effect, schema: spec.inputSchema, policy: {...DEFAULT_POLICY,...spec.policy}, state: await contentHash({args}), summary, inputs: this.kernel.targets.get(name)?.acceptsRef ? refIds(this.kernel, args) : args});
         if (!resume) {
-          const lease = await sign(this.key, PREVIEW, {...fields, lease_id: crypto.randomUUID(), idempotency_key: crypto.randomUUID(), exp: Math.floor(Date.now()/1000) + 60});
+          const lease = await sign(this.key, PREVIEW, {...fields, lease_id: crypto.randomUUID(), idempotency_key: crypto.randomUUID(), exp: Math.floor(Date.now()/1000) + 60}, undefined, {alg: this.alg, kid: this.kid});
           await this.kernel.stateStore.issuePreview(String(lease.lease_id), binding, Number(lease.exp));
           const form = {mode: "form", message: ("Approve " + name + " for USD " + amount + "? " + summary).slice(0, 768),
             requestedSchema: {type: "object", properties: {}}};
           return {...reply, result: {resultType: "input_required", inputRequests: {approval: {method: "elicitation/create", params: form}}, requestState: lease}};
         }
-        const lease = await verifySigned(this.key, PREVIEW, params.requestState as Obj);
+        const lease = await verifySigned(undefined, PREVIEW, params.requestState as Obj, undefined,
+          {allowedAlgs: this.allowedAlgs, keyRing: this.keyRing});
         if (Object.entries(fields).some(([k,v]) => lease[k] !== v) || !['{"approval":{"action":"accept"}}', '{"approval":{"action":"accept","content":{}}}'].includes(canonicalJson(params.inputResponses ?? null)) ||
             !await this.kernel.stateStore.replaceIfEqual("mrtr:" + lease.lease_id, {binding, exp:lease.exp}, null)) throw new SXPError("INVALID_PREVIEW", "Invalid or consumed preview");
         this.kernel.approvePreview(confirmToken);

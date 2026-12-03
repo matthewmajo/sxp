@@ -17,6 +17,7 @@ from ..security import Capability
 from ..types import (AuthRequiredError, DataClassification, EffectClass, NotCommittedError,
                      SXPError)
 from .descriptors import PREVIEW, digest, sign, verify_signed
+from ..transport import MAX_FRAME_BYTES
 
 
 def _type_schema(hint):
@@ -100,12 +101,20 @@ def _ref_ids(kernel, value):
 
 
 class McpServer:
-    def __init__(self, kernel=None, *, signing_key=None, max_spend_usd=0, ttl_ms=0):
+    def __init__(self, kernel=None, *, signing_key=None, max_spend_usd=0, ttl_ms=0,
+                 alg="hmac-sha256", kid="default", allowed_algs=("hmac-sha256",), key_ring=None):
         self.kernel = kernel or AgentKernel(capability=Capability(max_effect=EffectClass.IRREVERSIBLE,
             clearance=Clearance(max_classification=DataClassification.INTERNAL)))
-        self.signing_key = secrets.token_bytes(32) if signing_key is None else signing_key
-        if not isinstance(self.signing_key, bytes) or not self.signing_key:
-            raise ValueError("A nonempty signing key is required")
+        if (alg != "hmac-sha256" or not isinstance(allowed_algs, (tuple, list, set, frozenset))
+                or alg not in allowed_algs or not isinstance(kid, str) or not kid):
+            raise ValueError("Invalid signing algorithm or key ID")
+        self.alg, self.kid, self.allowed_algs = alg, kid, tuple(allowed_algs)
+        if key_ring is None:
+            key_ring = {kid: secrets.token_bytes(32) if signing_key is None else signing_key}
+        self.key_ring = dict(key_ring)
+        self.signing_key = self.key_ring.get(kid)
+        if not isinstance(self.signing_key, bytes) or len(self.signing_key) < 32:
+            raise ValueError("Active signing key must contain at least 32 bytes")
         self.ceiling = micros(max_spend_usd)
         self.ttl_ms = ttl_ms
         self._tools = {}
@@ -191,13 +200,14 @@ class McpServer:
                                  inputs=_ref_ids(self.kernel, args) if spec.accepts_ref else args)
                 if not resume:
                     lease = sign(self.signing_key, PREVIEW, {**fields, "lease_id": secrets.token_hex(16),
-                        "idempotency_key": secrets.token_hex(16), "exp": int(time.time()) + 60})
+                        "idempotency_key": secrets.token_hex(16), "exp": int(time.time()) + 60}, alg=self.alg, kid=self.kid)
                     self.kernel.state_store.set("mrtr:" + lease["lease_id"], binding, ttl_ms=60_000)
                     form = {"mode": "form", "message": f"Approve {name} for USD {amount}? {summary}"[:768],
                             "requestedSchema": {"type": "object", "properties": {}}}
                     return {**reply, "result": {"resultType": "input_required", "inputRequests": {
                         "approval": {"method": "elicitation/create", "params": form}}, "requestState": lease}}
-                lease = verify_signed(self.signing_key, PREVIEW, params.get("requestState"))
+                lease = verify_signed(None, PREVIEW, params.get("requestState"),
+                                      allowed_algs=self.allowed_algs, key_ring=self.key_ring)
                 if (any(lease[k] != v for k, v in fields.items()) or params.get("inputResponses") not in (
                         {"approval": {"action": "accept"}}, {"approval": {"action": "accept", "content": {}}})
                         or not self.kernel.state_store.replace_if_equal("mrtr:" + lease["lease_id"], binding, None)):
@@ -250,7 +260,7 @@ class TenantRouter:
             self.pool.clear()
 
 
-def serve_mcp_http(server, *, host="127.0.0.1", port=0, resource_metadata=None, **options):
+def serve_mcp_http(server, *, host="127.0.0.1", port=0, resource_metadata=None, max_frame_bytes=MAX_FRAME_BYTES, **options):
     from .mcp_proxy import McpGuardProxy
     class ProviderProxy(McpGuardProxy):
         def handle(self, message, *, headers=None, caller_id=None):
@@ -270,7 +280,7 @@ def serve_mcp_http(server, *, host="127.0.0.1", port=0, resource_metadata=None, 
                         "data": {"receipt": getattr(exc, "receipt", None)}}}
             except (TypeError, ValueError, KeyError):
                 return {"jsonrpc": "2.0", "id": None, "error": {"code": -32602, "message": "Invalid request"}}
-    proxy = ProviderProxy(server.kernel if isinstance(server, McpServer) else server)
+    proxy = ProviderProxy(server.kernel if isinstance(server, McpServer) else server, max_frame_bytes=max_frame_bytes)
     if resource_metadata and not re.fullmatch(r'https://[^"\\\s]+', resource_metadata):
         raise ValueError("Expected an HTTPS resource metadata URL")
     proxy.resource_metadata = resource_metadata

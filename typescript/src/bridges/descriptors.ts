@@ -4,10 +4,13 @@ import { CLASSIFICATION_RANK, SXPError } from "../types.js";
 export const PREVIEW = "sxp-preview-lease-v1", TRANSFER = "sxp-transfer-v1";
 type Domain = typeof PREVIEW | typeof TRANSFER;
 type Fields = Record<string, unknown>;
+type VerificationOptions = {allowedAlgs?: readonly string[]; keyRing?: Readonly<Record<string, Uint8Array>>};
 export function digest(domain: string, fields: Fields) { return sha256Hex(canonicalJson({domain, ...fields})); }
 function invalid(): never { throw new SXPError("INVALID_DESCRIPTOR", "Invalid, mismatched or expired descriptor"); }
 
-export async function sign(key: Uint8Array, domain: Domain, fields: Fields, now = Date.now()/1000): Promise<Fields> {
+export async function sign(key: Uint8Array, domain: Domain, fields: Fields, now = Date.now()/1000,
+  {alg = "hmac-sha256", kid = "default"} = {}): Promise<Fields> {
+  if (alg !== "hmac-sha256" || typeof kid !== "string" || !kid || !(key instanceof Uint8Array) || key.byteLength < 32) invalid();
   fields = structuredClone(fields);
   const names = domain === PREVIEW ? ["lease_id", "grant_id", "principal", "tool", "args_sha256", "quoted_cost_usd", "idempotency_key", "exp"]
     : ["grant_id", "content_sha256", "policy", "allowed_origins", "exp"];
@@ -24,17 +27,26 @@ export async function sign(key: Uint8Array, domain: Domain, fields: Fields, now 
     if (!Array.isArray(fields.allowed_origins) || !fields.allowed_origins.length ||
         fields.allowed_origins.some(v => typeof v !== "string" || !/^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?$/.test(v))) invalid();
   } else micros(fields.quoted_cost_usd);
-  return {...fields, mac: await mac(key, {domain, ...fields})};
+  const signed = {...fields, alg, kid};
+  return {...signed, mac: await mac(key, {domain, ...signed})};
 }
-export async function verifySigned(key: Uint8Array, domain: Domain, token: Fields, now = Date.now()/1000) {
-  const {mac: provided, ...fields} = structuredClone(token);
-  const expected = await sign(key, domain, fields, now);
+export async function verifySigned(key: Uint8Array | undefined, domain: Domain, token: Fields, now = Date.now()/1000,
+  {allowedAlgs = ["hmac-sha256"], keyRing}: VerificationOptions = {}) {
+  if (!token || typeof token !== "object" || Array.isArray(token)) invalid();
+  const {mac: provided, alg, kid, ...fields} = structuredClone(token);
+  if (alg !== "hmac-sha256" || !Array.isArray(allowedAlgs) || !allowedAlgs.includes(alg) || typeof kid !== "string" || !kid) invalid();
+  const selected = keyRing ? (Object.hasOwn(keyRing, kid) ? keyRing[kid] : undefined) : (kid === "default" ? key : undefined);
+  if (!(selected instanceof Uint8Array) || selected.byteLength < 32) invalid();
+  const expected = await sign(selected, domain, fields, now, {alg, kid});
   if (typeof provided !== "string" || !sameMac(provided, String(expected.mac))) invalid();
-  return fields;
+  return {...fields, alg, kid} as Fields;
 }
-export function signTransferDescriptor(key: Uint8Array, fields: Fields, now?: number) { return sign(key, TRANSFER, fields, now); }
-export async function verifyTransferDescriptor(key: Uint8Array, token: Fields, opts: {grantId: string; origin: string; now?: number}) {
-  const fields = await verifySigned(key, TRANSFER, token, opts.now);
+export function signTransferDescriptor(key: Uint8Array, fields: Fields, now?: number, opts?: {alg?: string; kid?: string}) {
+  return sign(key, TRANSFER, fields, now, opts);
+}
+export async function verifyTransferDescriptor(key: Uint8Array | undefined, token: Fields,
+  opts: VerificationOptions & {grantId: string; origin: string; now?: number}) {
+  const fields = await verifySigned(key, TRANSFER, token, opts.now, opts);
   if (fields.grant_id !== opts.grantId || !(fields.allowed_origins as string[]).includes(opts.origin)) invalid();
   return fields;
 }

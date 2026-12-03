@@ -291,6 +291,7 @@ export async function loadSkill(input: string) {
   return {
     path: root,
     files,
+    hash_alg: "sha256" as const,
     bundle_sha256: await sha256Hex(
       canonicalJson({ domain: "sxp-skill-bundle-v1", files }),
     ),
@@ -300,7 +301,7 @@ export async function loadSkill(input: string) {
     ),
   };
 }
-export async function pinnedSkill(input: string, pinsPath: string) {
+export async function pinnedSkill(input: string, pinsPath: string, allowedAlgs: readonly string[] = ["sha256"]) {
   try {
     const skill = await loadSkill(input);
     const key =
@@ -309,7 +310,8 @@ export async function pinnedSkill(input: string, pinsPath: string) {
         .split(path.sep)
         .join("/") || ".";
     const pin = (await readPins(pinsPath)).skills[key] as Obj;
-    if (pin?.bundle_sha256 !== skill.bundle_sha256) denied("Unpinned bundle");
+    if (pin?.hash_alg !== skill.hash_alg || !allowedAlgs.includes(skill.hash_alg) || pin.bundle_sha256 !== skill.bundle_sha256)
+      denied("Unpinned bundle");
     return skill;
   } catch {
     throw new SXPError(
@@ -436,7 +438,7 @@ interface HookRecord {
 export async function hookDecision(
   stage: "pre-tool" | "post-tool",
   payload: Obj,
-  opts: { workspace: string; pinsPath: string; store: LedgerStore },
+  opts: { workspace: string; pinsPath: string; store: LedgerStore; allowedAlgs?: readonly string[] },
 ) {
   const policies = await workspacePolicies(opts.workspace);
   const pins = await readPins(opts.pinsPath);
@@ -461,7 +463,7 @@ export async function hookDecision(
       payload.skill_path as string,
     );
     policies.push(
-      ...(await pinnedSkill(path.join(opts.workspace, relative), opts.pinsPath))
+      ...(await pinnedSkill(path.join(opts.workspace, relative), opts.pinsPath, opts.allowedAlgs))
         .policies,
     );
   }
@@ -495,7 +497,7 @@ export async function hookDecision(
           (payload.contract as Obj).name !== name
         )
           denied("Pinned MCP contract required. Run: sxp pin <config>");
-        await verifyContract(payload.contract as Obj, pin);
+        await verifyContract(payload.contract as Obj, pin, opts.allowedAlgs);
         effect = pin.effect;
         if (!Object.hasOwn(EFFECT_RANK, effect))
           denied("Invalid pinned effect");

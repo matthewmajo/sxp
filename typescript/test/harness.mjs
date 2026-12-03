@@ -85,14 +85,11 @@ try {
   const skill = await loadSkill(bundle);
   assert.deepEqual(skill.files, v.files);
   assert.equal(skill.bundle_sha256, v.bundle_sha256);
-  await writeFile(
-    join(root, "sxp.pins.json"),
-    JSON.stringify({
-      version: 1,
-      servers: {},
-      skills: { notes: { bundle_sha256: v.bundle_sha256 } },
-    }),
-  );
+  assert.equal(skill.hash_alg, vectors.crypto_agility.pin_hash_alg);
+  const skillPin = {hash_alg:skill.hash_alg, bundle_sha256:skill.bundle_sha256};
+  const pins = {version:1, servers:{}, skills:{notes:skillPin}};
+  const location = join(root, "sxp.pins.json");
+  await writeFile(location, JSON.stringify(pins));
   await writeFile(
     join(root, "AGENTS.md"),
     'rules\n```sxp-policy\n{"allowed_tools":["read","Read","Edit"],"max_spend_usd":1,"redact_fields":["secret"]}\n```\n',
@@ -100,6 +97,15 @@ try {
   const workspace = await AgentKernel.fromWorkspace(root);
   workspace.registerTool({ name: "read", fn: (a) => a });
   workspace.registerTool({ name: "other", fn: (a) => a });
+  for (const alg of vectors.crypto_agility.reject_pin_hash_algs) {
+    if (alg === null) delete skillPin.hash_alg;
+    else skillPin.hash_alg = alg;
+    await writeFile(location, JSON.stringify(pins));
+    await assert.rejects(workspace.activateSkill(bundle), {code:"SKILL_PIN_MISMATCH"});
+  }
+  skillPin.hash_alg = skill.hash_alg;
+  await writeFile(location, JSON.stringify(pins));
+  await assert.rejects(workspace.activateSkill(bundle, {allowedAlgs:[]}), {code:"SKILL_PIN_MISMATCH"});
   const scoped = await workspace.activateSkill(bundle);
   await scoped.call("read", {});
   await assert.rejects(scoped.call("other", {}));

@@ -131,7 +131,7 @@ try {
     version: 1,
     servers: { notes: reviewed },
     skills: {
-      notes: { bundle_sha256: (await loadSkill(skill)).bundle_sha256 },
+      notes: { hash_alg: "sha256", bundle_sha256: (await loadSkill(skill)).bundle_sha256 },
     },
   };
   await writeFile(join(root, "sxp.pins.json"), JSON.stringify(pins));
