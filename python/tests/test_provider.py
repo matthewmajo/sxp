@@ -12,13 +12,30 @@ from sxp.types import SXPError
 class ProviderTests(unittest.TestCase):
     def test_signed_vectors(self):
         vectors = json.loads((Path(__file__).parents[2] / "conformance/vectors.json").read_text())
+        crypto = vectors["crypto_agility"]
+        key = bytes.fromhex(crypto["key_hex"])
+        alg, kid = crypto["alg"], crypto["kid"]
+        ring = {"default": key, kid: key}
         for v in vectors["signed_descriptors"]:
-            key, domain, now = bytes.fromhex(v["key_hex"]), v["domain"], v["now"]
-            token = sign(key, domain, v["fields"], now=now)
-            self.assertEqual(token, v["expected"])
-            self.assertEqual(verify_signed(key, domain, token, now=now), v["fields"])
+            domain, now = v["domain"], v["now"]
+            token = sign(key, domain, v["fields"], now=now, alg=alg, kid=kid)
+            fields = {**v["fields"], "alg": alg, "kid": kid}
+            self.assertEqual(token, {**fields, "mac": crypto["descriptor_macs"][domain]})
+            self.assertEqual(verify_signed(None, domain, token, now=now, key_ring=ring), fields)
             with self.assertRaises(SXPError):
-                verify_signed(key, domain, token, now=1100)
+                verify_signed(key, domain, v["expected"], now=now)
+            with self.assertRaises(SXPError):
+                sign(bytes.fromhex(v["key_hex"]), domain, v["fields"], now=now)
+            with self.assertRaises(SXPError):
+                verify_signed(None, domain, token, now=1100, key_ring=ring)
+            for case in crypto["reject"]:
+                with self.subTest(domain=domain, case=case["name"]):
+                    changed = {**token, **case.get("fields", {})}
+                    changed.pop(case.get("omit"), None)
+                    keys = {**ring, kid: key[:case.get("key_bytes", len(key))]}
+                    with self.assertRaises(SXPError):
+                        verify_signed(None, domain, changed, now=now, key_ring=keys,
+                                      allowed_algs=case.get("allowed_algs", [alg]))
             if domain == PREVIEW:
                 self.assertEqual(digest("sxp-args-v1", args=v["args"]), token["args_sha256"])
             else:
@@ -43,7 +60,8 @@ class ProviderTests(unittest.TestCase):
             calls, servers = [], []
             for store in stores:
                 kernel = AgentKernel(state_store=store, capability=Capability(max_effect=EffectClass.IRREVERSIBLE))
-                server = McpServer(kernel, signing_key=b"fixture", max_spend_usd=2)
+                keys = {"default": b"a" * 32, "rotation-2": b"b" * 32}
+                server = McpServer(kernel, key_ring=keys, kid="rotation-2" if servers else "default", max_spend_usd=2)
                 @server.tool(effect="write", quote=lambda _: 2)
                 def send(count: int):
                     calls.append(count)
@@ -73,7 +91,7 @@ class ProviderTests(unittest.TestCase):
         state = __import__("sxp").MemoryStateStore()
         def make():
             server = McpServer(AgentKernel(state_store=state, capability=Capability(max_effect=EffectClass.IRREVERSIBLE)),
-                               signing_key=b"shared")
+                               signing_key=b"s" * 32)
             @server.tool(effect="irreversible")
             def commit(message: str):
                 return message
@@ -93,6 +111,42 @@ class ProviderTests(unittest.TestCase):
         params.update(requestState=paused["requestState"], inputResponses={"approval":{"action":"accept","content":{}}})
         self.assertIn("structuredContent", post(b)["result"])
         self.assertIn("error", post(a))
+
+    def test_http_passes_large_signatures_to_grant_verifier(self):
+        import urllib.error
+        import urllib.request
+        from sxp.bridges.mcp import serve_mcp_http
+        from sxp.grants import GrantBounds
+
+        sample = {"alg": "host-signature", "kid": "test", "sig": "ab" * 50_000,
+                  "grant_id": "large", "mission_id": "m", "aud": "provider", "caveats": []}
+
+        def verifier(token):
+            self.assertEqual(token, sample)
+            return GrantBounds("large", 0, 0, EffectClass.READ, [])
+
+        server = McpServer(AgentKernel(grant_verifier=verifier))
+
+        @server.tool(effect="read")
+        def lookup():
+            return "ok"
+
+        request = {"id": 1, "method": "tools/call", "params": {"name": "lookup", "grant": sample}}
+        for limit, expected in ((128 * 1024, 200), (64 * 1024, 413)):
+            http = serve_mcp_http(server, bearer_token="test", max_frame_bytes=limit)
+            try:
+                post = urllib.request.Request(http.url, data=json.dumps(request).encode(),
+                                              headers={"Authorization": "Bearer test", "Content-Type": "application/json"})
+                if expected == 200:
+                    with urllib.request.urlopen(post) as response:
+                        self.assertIn("structuredContent", json.load(response)["result"])
+                else:
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(post)
+                    with err.exception as response:
+                        self.assertEqual(response.code, expected)
+            finally:
+                http.close()
 
     def test_ref_pipe(self):
         clear = Clearance(max_classification=DataClassification.CONFIDENTIAL)

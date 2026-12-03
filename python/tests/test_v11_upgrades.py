@@ -232,14 +232,14 @@ class TestV11Upgrades(unittest.TestCase):
             finally:
                 s2.close()
 
-        # Pluggable signature_verifier seam (e.g. asymmetric ed25519 stub)
-        cap = Capability(allowed_actions={"*"}, max_effect=EffectClass.READ, signature="ed25519:valid-sig")
-        kv = AgentKernel(capability=cap, signature_verifier=lambda data, sig: sig == "ed25519:valid-sig")
+        # Pluggable signature_verifier seam (e.g. algorithm-agile verifier stub)
+        cap = Capability(allowed_actions={"*"}, max_effect=EffectClass.READ, signature="host-signature:valid-sig")
+        kv = AgentKernel(capability=cap, signature_verifier=lambda data, sig: sig == "host-signature:valid-sig")
         kv.register_tool("remote_read", lambda _: {"ok": True}, cross_boundary=True)
         self.assertEqual(kv.store.get_l2(kv.call("remote_read", {})["handle"].short_id), {"ok": True})
 
-        bad_cap = Capability(allowed_actions={"*"}, max_effect=EffectClass.READ, signature="ed25519:forged")
-        kv_bad = AgentKernel(capability=bad_cap, signature_verifier=lambda data, sig: sig == "ed25519:valid-sig")
+        bad_cap = Capability(allowed_actions={"*"}, max_effect=EffectClass.READ, signature="host-signature:forged")
+        kv_bad = AgentKernel(capability=bad_cap, signature_verifier=lambda data, sig: sig == "host-signature:valid-sig")
         kv_bad.register_tool("remote_read", lambda _: {"ok": True}, cross_boundary=True)
         with self.assertRaises(SXPError) as sctx:
             kv_bad.call("remote_read", {})

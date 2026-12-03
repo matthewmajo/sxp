@@ -1892,9 +1892,9 @@ export class AgentKernel {
     await k.applyPolicies(await workspacePolicies(root));
     return k;
   }
-  async activateSkill(input:string,opts:{pinsPath?:string}={}) {
+  async activateSkill(input:string,opts:{pinsPath?:string; allowedAlgs?:readonly string[]}={}) {
     const {pinnedSkill}=await import("./harness.js");
-    const skill=await pinnedSkill(input,opts.pinsPath ?? this.pinsPath ?? "sxp.pins.json");
+    const skill=await pinnedSkill(input,opts.pinsPath ?? this.pinsPath ?? "sxp.pins.json",opts.allowedAlgs);
     const child=await this.fork({label:"skill-"+skill.bundle_sha256.slice(0,12)});
     child.workspace=this.workspace ?? skill.path;
     await child.applyPolicies(skill.policies);

@@ -1078,7 +1078,7 @@ class AgentKernel:
             c["max_effect"] = min(bounds.max_effect, EffectClass(c["max_effect"]), key=lambda e:e.rank).value
         return c
 
-    def activate_skill(self, path, *, pins_path=None):
+    def activate_skill(self, path, *, pins_path=None, allowed_algs=("sha256",)):
         from pathlib import Path
         from .bridges.pins import read_pins
         from .harness import load_skill, skill_key, policy_caveat
@@ -1087,9 +1087,10 @@ class AgentKernel:
         try:
             skill = load_skill(path)
             pin = read_pins(location)["skills"][skill_key(skill, location)]
-            if pin["bundle_sha256"] != skill["bundle_sha256"]:
+            if (pin.get("hash_alg") != skill["hash_alg"] or skill["hash_alg"] not in allowed_algs
+                    or pin.get("bundle_sha256") != skill["bundle_sha256"]):
                 raise ValueError("changed")
-        except (OSError, ValueError, KeyError, SXPError) as exc:
+        except (OSError, AttributeError, ValueError, KeyError, SXPError) as exc:
             raise SXPError("SKILL_PIN_MISMATCH", "Unpinned or modified skill bundle") from exc
         child = self.fork(label="skill-" + skill["bundle_sha256"][:12])
         child._workspace = self._workspace or Path(skill["path"])

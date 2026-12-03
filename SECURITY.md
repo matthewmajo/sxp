@@ -1,5 +1,11 @@
 # Security Policy
 
+## Cryptographic algorithms
+
+Core uses HMAC-SHA256 and SHA-256 and implements no RSA or elliptic-curve primitives. Mission grants, portable preview leases and transfer descriptors carry signed `alg` and `kid` fields. The built-in verifiers enforce an algorithm allowlist and a 32-byte minimum HMAC key length. Tool and skill pins require `hash_alg: "sha256"`.
+
+Hosts can supply a `GrantVerifier` that checks its own algorithm allowlist and keys, for example for ML-DSA, SLH-DSA or a hybrid scheme. MCP sends the grant in the JSON body. The configurable frame limit defaults to 16 MiB, which accommodates post-quantum signature encodings. HTTP deployments should terminate TLS 1.3 and use hybrid post-quantum key exchange where supported.
+
 ## Threat Model Summary
 
 SXP enforces five structural security boundaries below the model reasoning layer:

@@ -1028,5 +1028,64 @@
       },
       "sha256": "b91794a4b62617b90d09e8d0e2d4c4ed9e1f916641e841af6601952ab68efd78"
     }
-  ]
+  ],
+  "crypto_agility": {
+    "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "alg": "hmac-sha256",
+    "kid": "rotation-2",
+    "grant_chain": [
+      "95b92bf8eaff9ed06c376b5ae57ba0aba0492b3e062aa9c625e7420f0e386eb3",
+      "d32e22f1596f653b7ee165ef31f5f800c55113cdb2841b190bfc15ab16e4677f",
+      "c64c68d35710df4903195eafb7928c4fcfc56452b0770fec5a1fbc6573183ca6"
+    ],
+    "unknown_caveat_sig": "0a890f6c52072c3f9297c250784f2c32212b27a279b347146d300544e180b28d",
+    "descriptor_macs": {
+      "sxp-preview-lease-v1": "dd0b2ae41de2b659969feb33d48eb04c56b920922afbd7a8f0b8b1ffc8d32429",
+      "sxp-transfer-v1": "4127d5c3a51539f70516b3dbe4dd754fef4061a5669839ee57a1eacd311f33c7"
+    },
+    "reject": [
+      {
+        "name": "unknown algorithm despite allowlist",
+        "fields": {
+          "alg": "unimplemented"
+        },
+        "allowed_algs": [
+          "unimplemented"
+        ]
+      },
+      {
+        "name": "disabled HMAC",
+        "allowed_algs": []
+      },
+      {
+        "name": "unknown key ID",
+        "fields": {
+          "kid": "retired"
+        }
+      },
+      {
+        "name": "swapped known key ID",
+        "fields": {
+          "kid": "default"
+        }
+      },
+      {
+        "name": "missing algorithm",
+        "omit": "alg"
+      },
+      {
+        "name": "missing key ID",
+        "omit": "kid"
+      },
+      {
+        "name": "short verification key",
+        "key_bytes": 31
+      }
+    ],
+    "pin_hash_alg": "sha256",
+    "reject_pin_hash_algs": [
+      "unimplemented",
+      null
+    ]
+  }
 }

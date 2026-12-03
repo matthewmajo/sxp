@@ -6,10 +6,11 @@ export interface Caveat {
   tools?: string[]; allowed_paths?: string[]; allowed_substrates?: string[];
 }
 type Identity = { grant_id: string; mission_id: string; aud: string };
-export interface Grant extends Identity { sig: string; caveats: Caveat[] }
+export interface Grant extends Identity { alg: string; kid: string; sig: string; caveats: Caveat[] }
 export interface GrantBounds {
   grantId: string; ceilingMicros: number; previewMicros: number; maxEffect: EffectClass; caveats: Caveat[];
 }
+/** Verify a JSON grant, including its algorithm and key ID, under host policy. */
 export type GrantVerifier = (grant: Grant) => GrantBounds | Promise<GrantBounds>;
 function invalid(reason: string): never { throw new SXPError("INVALID_GRANT", reason); }
 export function micros(amount: unknown): number {
@@ -41,16 +42,16 @@ function identity(g: Identity) {
   return result;
 }
 function structure(g: Grant) {
-  if (!g || typeof g !== "object" || Object.keys(g).sort().join(",") !== "aud,caveats,grant_id,mission_id,sig"
+  if (!g || typeof g !== "object" || Object.keys(g).sort().join(",") !== "alg,aud,caveats,grant_id,kid,mission_id,sig"
+      || g.alg !== "hmac-sha256" || typeof g.kid !== "string" || !g.kid
       || typeof g.sig !== "string" || !/^[a-f0-9]{64}$/.test(g.sig) || !Array.isArray(g.caveats) || g.caveats.length > 64) invalid("Malformed grant");
   identity(g); g.caveats.forEach(caveat);
 }
 export function fromHex(sig: string) { return Uint8Array.from(sig.match(/../g)!, pair => parseInt(pair, 16)); }
 export async function mac(key: Uint8Array, payload: Record<string, unknown>): Promise<string> {
-  if (!key.byteLength) invalid("Missing key");
-  const imported = await crypto.subtle.importKey("raw", new Uint8Array(key), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
-  const bytes = await crypto.subtle.sign("HMAC", imported, new TextEncoder().encode(canonicalJson(payload)));
-  return [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, "0")).join("");
+  if (!(key instanceof Uint8Array) || key.byteLength < 32) invalid("MAC key must contain at least 32 bytes");
+  const { createHmac } = await import("node:crypto");
+  return createHmac("sha256", key).update(canonicalJson(payload)).digest("hex");
 }
 export function sameMac(a: string, b: string) {
   if (a.length !== 64 || b.length !== 64) return false;
@@ -58,8 +59,9 @@ export function sameMac(a: string, b: string) {
   for (let i = 0; i < 64; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
-export async function mint(rootKey: Uint8Array, id: Identity): Promise<Grant> {
-  const fields = identity(id);
+export async function mint(rootKey: Uint8Array, id: Identity, {alg = "hmac-sha256", kid = "default"} = {}): Promise<Grant> {
+  if (alg !== "hmac-sha256" || typeof kid !== "string" || !kid) invalid("Invalid grant algorithm or key ID");
+  const fields = {...identity(id), alg, kid};
   return {...fields, caveats: [], sig: await mac(rootKey, {domain: "sxp-grant-v1", ...fields})};
 }
 export async function attenuate(grant: Grant, c: Caveat): Promise<Grant> {
@@ -71,12 +73,19 @@ export async function attenuate(grant: Grant, c: Caveat): Promise<Grant> {
       if (c[k] !== undefined && prev[k] !== undefined && c[k]! > prev[k]!) invalid("Attenuation widens " + k);
     if (c.max_effect && prev.max_effect && EFFECT_RANK[c.max_effect] > EFFECT_RANK[prev.max_effect]) invalid("Attenuation widens effect");
   }
-  return {...grant, caveats: [...grant.caveats, c], sig: await mac(fromHex(grant.sig), {domain: "sxp-grant-caveat-v1", caveat: c})};
+  return {...grant, caveats: [...grant.caveats, c], sig: await mac(fromHex(grant.sig), {domain: "sxp-grant-caveat-v1", alg: grant.alg, kid: grant.kid, caveat: c})};
 }
-export async function verify(g: Grant, rootKey: Uint8Array, opts: {aud: string; mission_id: string; now?: number}): Promise<GrantBounds> {
+export async function verify(g: Grant, rootKey: Uint8Array | undefined, opts: {aud: string; mission_id: string; now?: number;
+  allowedAlgs?: readonly string[]; keyRing?: Readonly<Record<string, Uint8Array>>}): Promise<GrantBounds> {
   g = structuredClone(g); structure(g);
-  let {sig} = await mint(rootKey, g);
-  for (const c of g.caveats) sig = await mac(fromHex(sig), {domain: "sxp-grant-caveat-v1", caveat: c});
+  const {alg, kid} = g;
+  const allowedAlgs = opts.allowedAlgs ?? ["hmac-sha256"];
+  if (!Array.isArray(allowedAlgs) || !allowedAlgs.includes(alg)) invalid("Grant algorithm disallowed");
+  const ring = opts.keyRing;
+  const key = ring ? (Object.hasOwn(ring, kid) ? ring[kid] : undefined) : (kid === "default" ? rootKey : undefined);
+  if (!(key instanceof Uint8Array) || key.byteLength < 32) invalid("Unknown grant key ID or key shorter than 32 bytes");
+  let {sig} = await mint(key, g, {alg, kid});
+  for (const c of g.caveats) sig = await mac(fromHex(sig), {domain: "sxp-grant-caveat-v1", alg, kid, caveat: c});
   if (!sameMac(sig, g.sig) || opts.aud !== g.aud || opts.mission_id !== g.mission_id) invalid("Signature, audience or mission mismatch");
   const bounds: GrantBounds = {grantId: g.grant_id, ceilingMicros: Number.MAX_SAFE_INTEGER,
     previewMicros: Number.MAX_SAFE_INTEGER, maxEffect: "irreversible", caveats: g.caveats};

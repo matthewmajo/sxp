@@ -103,7 +103,7 @@ def smoke(root):
     pins = {
         "version": 1,
         "servers": {"notes": reviewed},
-        "skills": {"notes": {"bundle_sha256": load_skill(skill)["bundle_sha256"]}},
+        "skills": {"notes": {"hash_alg": "sha256", "bundle_sha256": load_skill(skill)["bundle_sha256"]}},
     }
     (root / "sxp.pins.json").write_text(json.dumps(pins))
     token = secrets.token_urlsafe(24)

@@ -42,30 +42,40 @@ def _validate(domain, fields, now):
         raise SXPError("INVALID_DESCRIPTOR", "Invalid descriptor identity")
 
 
-def sign(key, domain, fields, *, now=None):
-    if not isinstance(key, bytes) or not key:
-        raise ValueError("Signing key required")
+def sign(key, domain, fields, *, now=None, alg="hmac-sha256", kid="default"):
+    if alg != "hmac-sha256" or not isinstance(kid, str) or not kid:
+        raise SXPError("INVALID_DESCRIPTOR", "Invalid descriptor algorithm or key ID")
+    if not isinstance(key, bytes) or len(key) < 32:
+        raise SXPError("INVALID_DESCRIPTOR", "Signing key must contain at least 32 bytes")
     _validate(domain, fields, time.time() if now is None else now)
-    mac = hmac.new(key, canonical_bytes({"domain": domain, **fields}), hashlib.sha256).hexdigest()
-    return {**fields, "mac": mac}
+    signed = {**fields, "alg": alg, "kid": kid}
+    mac = hmac.new(key, canonical_bytes({"domain": domain, **signed}), hashlib.sha256).hexdigest()
+    return {**signed, "mac": mac}
 
 
-def verify_signed(key, domain, token, *, now=None):
+def verify_signed(key, domain, token, *, now=None, allowed_algs=("hmac-sha256",), key_ring=None):
     if not isinstance(token, dict):
         raise SXPError("INVALID_DESCRIPTOR", "Malformed descriptor")
-    fields = {k: v for k, v in token.items() if k != "mac"}
-    expected = sign(key, domain, fields, now=now)
-    if not isinstance(token.get("mac"), str) or not re.fullmatch("[a-f0-9]{64}", token["mac"]) or not hmac.compare_digest(expected["mac"], token["mac"]):
+    alg, kid, mac = token.get("alg"), token.get("kid"), token.get("mac")
+    if (alg != "hmac-sha256" or not isinstance(allowed_algs, (tuple, list, set, frozenset))
+            or alg not in allowed_algs or not isinstance(kid, str) or not kid):
+        raise SXPError("INVALID_DESCRIPTOR", "Invalid descriptor algorithm or key ID")
+    selected = key_ring.get(kid) if key_ring is not None else (key if kid == "default" else None)
+    if not isinstance(selected, bytes) or len(selected) < 32:
+        raise SXPError("INVALID_DESCRIPTOR", "Unknown descriptor key ID or key shorter than 32 bytes")
+    fields = {k: v for k, v in token.items() if k not in ("mac", "alg", "kid")}
+    expected = sign(selected, domain, fields, now=now, alg=alg, kid=kid)
+    if not isinstance(mac, str) or not re.fullmatch("[a-f0-9]{64}", mac) or not hmac.compare_digest(expected["mac"], mac):
         raise SXPError("INVALID_DESCRIPTOR", "Invalid descriptor signature")
-    return fields
+    return {**fields, "alg": alg, "kid": kid}
 
 
-def sign_transfer_descriptor(key, fields, *, now=None):
-    return sign(key, TRANSFER, fields, now=now)
+def sign_transfer_descriptor(key, fields, *, now=None, alg="hmac-sha256", kid="default"):
+    return sign(key, TRANSFER, fields, now=now, alg=alg, kid=kid)
 
 
-def verify_transfer_descriptor(key, token, *, grant_id, origin, now=None):
-    fields = verify_signed(key, TRANSFER, token, now=now)
+def verify_transfer_descriptor(key, token, *, grant_id, origin, now=None, allowed_algs=("hmac-sha256",), key_ring=None):
+    fields = verify_signed(key, TRANSFER, token, now=now, allowed_algs=allowed_algs, key_ring=key_ring)
     if fields["grant_id"] != grant_id or origin not in fields["allowed_origins"]:
         raise SXPError("INVALID_DESCRIPTOR", "Grant or origin mismatch")
     return fields

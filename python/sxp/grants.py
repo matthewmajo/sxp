@@ -62,9 +62,11 @@ def _identity(grant):
 
 
 def _structure(grant):
-    if not isinstance(grant, dict) or set(grant) != {"grant_id", "mission_id", "aud", "caveats", "sig"}:
+    if not isinstance(grant, dict) or set(grant) != {"grant_id", "mission_id", "aud", "alg", "kid", "caveats", "sig"}:
         raise invalid("Malformed grant")
     _identity(grant)
+    if grant["alg"] != "hmac-sha256" or not isinstance(grant["kid"], str) or not grant["kid"]:
+        raise invalid("Invalid grant algorithm or key ID")
     if not isinstance(grant["sig"], str) or not re.fullmatch("[0-9a-f]{64}", grant["sig"]):
         raise invalid("Malformed grant signature")
     if not isinstance(grant["caveats"], list) or len(grant["caveats"]) > 64:
@@ -77,11 +79,14 @@ def _mac(key, domain, **fields):
     return hmac.new(key, canonical_bytes({"domain": domain, **fields}), hashlib.sha256).hexdigest()
 
 
-def mint(root_key, *, grant_id, mission_id, aud):
+def mint(root_key, *, grant_id, mission_id, aud, alg="hmac-sha256", kid="default"):
     identity = _identity(dict(grant_id=grant_id, mission_id=mission_id, aud=aud))
-    if not isinstance(root_key, bytes) or not root_key:
-        raise invalid("Missing root key")
-    return {**identity, "caveats": [], "sig": _mac(root_key, "sxp-grant-v1", **identity)}
+    if alg != "hmac-sha256" or not isinstance(kid, str) or not kid:
+        raise invalid("Invalid grant algorithm or key ID")
+    if not isinstance(root_key, bytes) or len(root_key) < 32:
+        raise invalid("Grant signing key must contain at least 32 bytes")
+    fields = {**identity, "alg": alg, "kid": kid}
+    return {**fields, "caveats": [], "sig": _mac(root_key, "sxp-grant-v1", **fields)}
 
 
 def attenuate(grant, caveat):
@@ -96,7 +101,7 @@ def attenuate(grant, caveat):
             if key == "max_effect" and EffectClass(caveat[key]).rank > EffectClass(previous[key]).rank:
                 raise invalid("Attenuation widens max_effect")
     return {**grant, "caveats": deepcopy([*grant["caveats"], caveat]),
-            "sig": _mac(bytes.fromhex(grant["sig"]), "sxp-grant-caveat-v1", caveat=caveat)}
+            "sig": _mac(bytes.fromhex(grant["sig"]), "sxp-grant-caveat-v1", alg=grant["alg"], kid=grant["kid"], caveat=caveat)}
 
 
 def matches(pattern, value):
@@ -129,15 +134,23 @@ class GrantBounds:
 
 
 class GrantVerifier(Protocol):
+    """Verify a JSON grant, including its algorithm and key ID, under host policy."""
+
     def __call__(self, grant: dict) -> GrantBounds: ...
 
 
-def verify(grant, root_key, *, aud, mission_id, now=None):
+def verify(grant, root_key=None, *, aud, mission_id, now=None, allowed_algs=("hmac-sha256",), key_ring=None):
     _structure(grant)
     identity = _identity(grant)
-    sig = mint(root_key, **identity)["sig"]
+    alg, kid = grant["alg"], grant["kid"]
+    if not isinstance(allowed_algs, (tuple, list, set, frozenset)) or alg not in allowed_algs:
+        raise invalid("Grant algorithm disallowed")
+    key = key_ring.get(kid) if key_ring is not None else (root_key if kid == "default" else None)
+    if not isinstance(key, bytes) or len(key) < 32:
+        raise invalid("Unknown grant key ID or key shorter than 32 bytes")
+    sig = mint(key, **identity, alg=alg, kid=kid)["sig"]
     for c in grant["caveats"]:
-        sig = _mac(bytes.fromhex(sig), "sxp-grant-caveat-v1", caveat=c)
+        sig = _mac(bytes.fromhex(sig), "sxp-grant-caveat-v1", alg=alg, kid=kid, caveat=c)
     if not hmac.compare_digest(sig, grant["sig"]) or identity["aud"] != aud or identity["mission_id"] != mission_id:
         raise invalid("Signature, audience or mission mismatch")
     current = time.time() if now is None else now

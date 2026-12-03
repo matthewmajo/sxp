@@ -108,18 +108,29 @@ class HarnessTests(unittest.TestCase):
                 (skill["files"], skill["bundle_sha256"]),
                 (vector["files"], vector["bundle_sha256"]),
             )
-            (root / "sxp.pins.json").write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "servers": {},
-                        "skills": {"notes": {"bundle_sha256": skill["bundle_sha256"]}},
-                    }
-                )
-            )
+            crypto = VECTORS["crypto_agility"]
+            self.assertEqual(skill["hash_alg"], crypto["pin_hash_alg"])
+            pin = {"hash_alg": skill["hash_alg"], "bundle_sha256": skill["bundle_sha256"]}
+            pins = {"version": 1, "servers": {}, "skills": {"notes": pin}}
+            location = root / "sxp.pins.json"
+            location.write_text(json.dumps(pins))
             k = AgentKernel.from_workspace(root)
             k.register_tool("read", lambda a: a)
             k.register_tool("other", lambda a: a)
+            for alg in crypto["reject_pin_hash_algs"]:
+                if alg is None:
+                    pin.pop("hash_alg")
+                else:
+                    pin["hash_alg"] = alg
+                location.write_text(json.dumps(pins))
+                with self.assertRaises(SXPError) as err:
+                    k.activate_skill(bundle)
+                self.assertEqual(err.exception.code, "SKILL_PIN_MISMATCH")
+            pin["hash_alg"] = skill["hash_alg"]
+            location.write_text(json.dumps(pins))
+            with self.assertRaises(SXPError) as err:
+                k.activate_skill(bundle, allowed_algs=[])
+            self.assertEqual(err.exception.code, "SKILL_PIN_MISMATCH")
             child = k.activate_skill(bundle)
             child.call("read", {})
             with self.assertRaises(SXPError):

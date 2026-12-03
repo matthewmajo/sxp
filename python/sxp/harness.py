@@ -234,6 +234,7 @@ def load_skill(path):
     ).removeprefix("sha256:")
     return {
         "path": str(root),
+        "hash_alg": "sha256",
         "bundle_sha256": bundle,
         "files": files,
         "policies": _load_policies(root, "SKILL.md", "sxp.skill.json", documents),
@@ -351,6 +352,7 @@ def pin_skill(path, location):
             {
                 "files": skill["files"],
                 "policy": skill["policies"],
+                "hash_alg": skill["hash_alg"],
                 "bundle_sha256": skill["bundle_sha256"],
             }
         ),
@@ -362,13 +364,14 @@ def pin_skill(path, location):
     if sys.stdin.readline().strip() != "yes":
         return 1
     pins["skills"][skill_key(skill, location)] = {
-        "bundle_sha256": skill["bundle_sha256"]
+        "hash_alg": skill["hash_alg"],
+        "bundle_sha256": skill["bundle_sha256"],
     }
     write_pins(location, pins)
     return 0
 
 
-def hook_decision(stage, payload, *, workspace, pins_path, store):
+def hook_decision(stage, payload, *, workspace, pins_path, store, allowed_algs=("sha256",)):
     from .bridges.mcp import _classify_upstream_tool
     from .bridges.pins import read_pins, verify_contract
 
@@ -396,13 +399,12 @@ def hook_decision(stage, payload, *, workspace, pins_path, store):
         path = confined_path(root, origin)
         try:
             skill = load_skill(root / path)
-            if (
-                pins["skills"][skill_key(skill, pins_path)]["bundle_sha256"]
-                != skill["bundle_sha256"]
-            ):
+            pin = pins["skills"][skill_key(skill, pins_path)]
+            if (pin.get("hash_alg") != skill["hash_alg"] or skill["hash_alg"] not in allowed_algs
+                    or pin.get("bundle_sha256") != skill["bundle_sha256"]):
                 raise ValueError()
             policies += skill["policies"]
-        except (OSError, KeyError, ValueError, SXPError):
+        except (OSError, AttributeError, KeyError, ValueError, SXPError):
             raise SXPError("SKILL_PIN_MISMATCH", "Unpinned or changed skill") from None
     ref = None
     if stage == "post-tool":
@@ -439,7 +441,7 @@ def hook_decision(stage, payload, *, workspace, pins_path, store):
                         raise denied(
                             "Pinned MCP contract required. Run: sxp pin <config>"
                         )
-                    verify_contract(payload["contract"], pin)
+                    verify_contract(payload["contract"], pin, allowed_algs=allowed_algs)
                     effect = _classify_upstream_tool(
                         payload["contract"], trust_upstream_annotations=False, host_effect=EffectClass(pin["effect"])
                     )
